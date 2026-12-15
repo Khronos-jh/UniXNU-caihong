@@ -61,11 +61,18 @@ impl CacheOwnershipTracker {
         gpu_access: u32,
         is_verified_managed_nocopy: bool,
     ) -> CacheAction {
-        let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
+        // Check cheap descriptor/flag early-outs BEFORE probing `self.owners` HashMap.
+        if is_verified_managed_nocopy {
+            return CacheAction::None;
+        }
         let needs_clean = (desc.visibility.capability_flags
             & visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
             != 0
             || desc.visibility.coherency_mode == CoherencyMode::HostImportExplicitMaint as u32;
+        if !needs_clean && (gpu_access & ACCESS_WRITE) == 0 {
+            return CacheAction::None;
+        }
+        let owner = self.owners.get(&desc.token.id).copied().unwrap_or(CacheOwner::Clean);
 
         // Non-IOSurface host-imported buffers (`newBufferWithBytesNoCopy:` & buffer-backed
         // textures) are CPU write-back cached and GPU non-cacheable on Adreno 740/750. Metal
@@ -80,10 +87,6 @@ impl CacheOwnershipTracker {
         // strictly to Phase 3 (under `d.inner` lock: `root_cleaned_cpu_gen` updates ONLY AFTER
         // `backend.make_gpu_visible` returns `Ok(())`, and `GpuDirty` updates ONLY AFTER
         // `backend.submit` returns `Ok(fence)`), so aborted/failed commits never corrupt state.
-        if is_verified_managed_nocopy {
-            return CacheAction::None;
-        }
-
         let is_non_iosurface_host_import = needs_clean
             && desc.token.kind != native_metal_schema::ResourceKind::ExternalIoSurface as u16;
         let action = if needs_clean
@@ -633,6 +636,11 @@ impl HazardTracker {
         }
     }
 
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.root_states.is_empty() && self.heap_states.is_empty()
+    }
+
     pub fn record_access(
         &mut self,
         registry: &ResourceRegistry,
@@ -668,6 +676,19 @@ impl HazardTracker {
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
         self.record_access_inner(registry, token, stage_mask, access_mask, true, false)
+    }
+
+    /// Record an access into hazard history without emitting or clearing any barrier — used when
+    /// committing deferred `MTLDispatchTypeConcurrent` compute encoder accesses into history at
+    /// encoder end so subsequent encoders synchronize against all concurrent compute writes.
+    pub fn push_access_only(
+        &mut self,
+        registry: &ResourceRegistry,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+    ) {
+        let _ = self.record_access_inner(registry, token, stage_mask, access_mask, false, true);
     }
 
     fn record_access_inner(

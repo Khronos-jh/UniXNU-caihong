@@ -10,6 +10,7 @@ static unsigned padA750CpReady;
 static unsigned padA750CpPhase;
 static uint32_t padA750CpGxClock, padA750CpGxGmuClock;
 static uint32_t padA750CpCgcStatus;
+static uint32_t padA750GbifCxBefore, padA750GbifCxAfter, padA750GbifQsb0Before, padA750GbifQsb0After;
 static int32_t padA750CpScmInit, padA750CpScmAvailability, padA750CpScmAperture;
 static uint32_t padA750CpScmApertureSupported;
 static NativeAdrenoRing padA750CpRing;
@@ -25,7 +26,7 @@ static constexpr uint32_t kPadGmuRegPwrColKeepalive = 0x1f8c3u;
 static constexpr uint32_t kPadGmuRegGfxPwrClkStatus = 0x1f8d0u;
 static constexpr uint32_t kPadGmuRegCxBusyStatus = 0x23b0cu;
 static constexpr uint32_t kPadGmuRegAhbFenceStatusClr = 0x23b14u;
-static uint32_t padA750IfpcState, padA750IfpcHfiError, padA750IfpcActive;
+static uint32_t padA750IfpcState, padA750IfpcHfiError, padA750IfpcActive, padA750IfpcPaused;
 static uint64_t padA750IfpcCount;
 static uint32_t padA750GfxPwrClkStatus;
 static IOSimpleLock *padA750KeepaliveLock;
@@ -62,9 +63,8 @@ static void padA750KeepaliveSet(bool on)
     }
 }
 
-__attribute__((unused)) static bool padA750GxAwake()
+__attribute__((unused)) static bool padA750GxAwakeRaw()
 {
-    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) return true;
     uint32_t fenceCtrl = 1u, pwrClk = 3u;
     if (padReadA750GmuCoreReg(REG_GMU_AO_AHB_FENCE_CTRL, fenceCtrl) || fenceCtrl != 0u)
         return false;
@@ -72,6 +72,12 @@ __attribute__((unused)) static bool padA750GxAwake()
         return false;
     // Stock KGSL adreno_gen7_gmu.c: GX_GDSC_POWER_OFF=BIT(0), GX_CLK_OFF=BIT(1).
     return (pwrClk & 3u) == 0u;
+}
+
+__attribute__((unused)) static bool padA750GxAwake()
+{
+    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) return true;
+    return padA750GxAwakeRaw();
 }
 
 static bool padA750OobGpuSet()
@@ -93,15 +99,14 @@ static bool padA750OobGpuSet()
     }
     (void)padWriteA750GmuCoreReg(REG_GMU_GMU2HOST_INTR_CLR, kOobGpuAck);
     if (ok) {
-        uint32_t fenceCtrl = 1u;
-        for (unsigned poll = 0; poll < 500; ++poll) {
-            if (!padReadA750GmuCoreReg(REG_GMU_AO_AHB_FENCE_CTRL, fenceCtrl) && fenceCtrl == 0u)
-                break;
+        for (unsigned poll = 0; poll < 1000; ++poll) {
+            if (padA750GxAwakeRaw())
+                return true;
             IODelay(10);
         }
-        ok = (fenceCtrl == 0u);
+        return false;
     }
-    return ok;
+    return false;
 }
 
 __attribute__((unused)) static void padA750OobGpuClear()
@@ -186,6 +191,10 @@ static int padReadA750Cp(void *cookie, uint32_t reg, uint32_t *value)
     return io.read32(io.cookie, ShengGmuGpu, reg * 4, value);
 }
 
+#if defined(XNU_PAD_A750_GRAPHICS)
+static void padNotifyGpuSubmit();
+#endif
+
 static int padWriteA750Cp(void *cookie, uint32_t reg, uint32_t value)
 {
     const auto &io = *static_cast<const ShengGmuIo *>(cookie);
@@ -203,7 +212,13 @@ static int padWriteA750Cp(void *cookie, uint32_t reg, uint32_t value)
         padA750KeepaliveSet(false);
         return rc;
     }
-    return io.write32(io.cookie, ShengGmuGpu, reg * 4, value);
+    const int rc = io.write32(io.cookie, ShengGmuGpu, reg * 4, value);
+#if defined(XNU_PAD_A750_GRAPHICS)
+    if (!rc && reg == PAD_CP_CP_RB_WPTR) {
+        padNotifyGpuSubmit();
+    }
+#endif
+    return rc;
 }
 
 struct PadA750CpObservation {
@@ -280,7 +295,7 @@ static IOReturn padEnableA750CpClockGating(const ShengGmuIo &io)
 // page-table walks. Each slice's capacity is split across the four banks.
 struct PadGpuCacheState {
     unsigned stage;
-    uint32_t version, banks, config, ways, writeMask, before, after, route[2], bank, offset, observed;
+    uint32_t version, banks, config, ways, wrscEn, writeMask, before, after, route[2], bank, offset, observed;
 };
 static PadGpuCacheState padGpuCache, padGpuHtwCache;
 enum class PadGpuSlice : unsigned { Graphics = 9, TableWalk = 11 };
@@ -333,9 +348,12 @@ static void padActivateGpuSlice(PadGpuCacheState &s, PadGpuSlice client)
             if ((s.observed == UINT32_MAX && regs[j] != 0xf30) ||
                 (i && original[j] != s.observed)) return;
             original[j] = s.observed;
-            wanted[j] = !walk && regs[j] == 0xf2c ? s.observed | bit : s.observed & ~bit;
+            // Stock sm8650_data[] (llcc-qcom.c) enables BOTH write_scid_en (0xf20)
+            // and write_scid_cacheable_en (0xf2c) for LLCC_GPU (SCID 9).
+            wanted[j] = !walk && (regs[j] == 0xf20 || regs[j] == 0xf2c) ? s.observed | bit : s.observed & ~bit;
             if (!empty && s.observed != wanted[j]) return;
         }
+        s.wrscEn = original[6];
         s.writeMask = original[count - 1];
         active &= (s.before & 3) == 1;
     }
@@ -358,6 +376,7 @@ static void padActivateGpuSlice(PadGpuCacheState &s, PadGpuSlice client)
             const auto at = bank->getVirtualAddress();
             s.config = read32(at, 4 + slice * 8);
             s.ways = read32(at, 0x100 + slice * 4);
+            s.wrscEn = read32(at, 0xf20);
             s.writeMask = read32(at, 0xf2c);
             verified &= s.config == attr && s.ways == 0xffffff;
             for (unsigned j = 0; j < count; ++j) {
@@ -459,6 +478,24 @@ static IOReturn padInitializeA750Cp(PadA750CpObservation &seen, bool restarting 
     constexpr uint64_t kUcheTrapBase = 0x1fffffffff000ull;
     constexpr uint64_t kGmemBase = 16u << 20;
     constexpr uint64_t kGmemBytes = 3u << 20;
+    // Stock OnePlus gen7_9_1 (adreno-gpulist.h gen7_0_0_gbif_regs + adreno_gen7.c:702,856):
+    // program GBIF_QSB_SIDE0..3 = 0x00071620 and GBIF_CX_CONFIG[31:29] = 1.
+    constexpr uint32_t kGbifCxConfig = 0x3c00u;
+    constexpr uint32_t kGbifQsbSide0 = 0x3c03u;
+    constexpr uint32_t kGbifQsbSideVal = 0x00071620u;
+    uint32_t qsbBefore = 0, qsbAfter = 0, cxBefore = 0, cxAfter = 0;
+    if (rd(kGbifQsbSide0, qsbBefore) ||
+        wr(kGbifQsbSide0 + 0u, kGbifQsbSideVal) || wr(kGbifQsbSide0 + 1u, kGbifQsbSideVal) ||
+        wr(kGbifQsbSide0 + 2u, kGbifQsbSideVal) || wr(kGbifQsbSide0 + 3u, kGbifQsbSideVal) ||
+        rd(kGbifQsbSide0, qsbAfter) ||
+        rd(kGbifCxConfig, cxBefore) ||
+        wr(kGbifCxConfig, (cxBefore & ~(7u << 29)) | (1u << 29)) ||
+        rd(kGbifCxConfig, cxAfter))
+        return kIOReturnIOError;
+    __atomic_store_n(&padA750GbifQsb0Before, qsbBefore, __ATOMIC_RELEASE);
+    __atomic_store_n(&padA750GbifQsb0After, qsbAfter, __ATOMIC_RELEASE);
+    __atomic_store_n(&padA750GbifCxBefore, cxBefore, __ATOMIC_RELEASE);
+    __atomic_store_n(&padA750GbifCxAfter, cxAfter, __ATOMIC_RELEASE);
     if (wr(PAD_CP_RBBM_INT_0_MASK, 0) || wr(PAD_CP_GBIF_HALT, 0) || wr(PAD_CP_RBBM_GBIF_HALT, 0) ||
         wr(PAD_CP_RBBM_GBIF_CLIENT_QOS_CNTL, 0x02120212) || wr(PAD_CP_UCHE_GBIF_GX_CONFIG, 0x010240e0) ||
         wr(PAD_CP_RBBM_PERFCTR_GPU_BUSY_MASKED, UINT32_MAX) ||

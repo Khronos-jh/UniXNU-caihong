@@ -7,6 +7,8 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include "GeniI2c.h"
 
+extern "C" volatile int32_t opd2404_backlight_service_stats[8] __attribute__((weak_import));
+
 namespace {
 struct Engine {
     uint32_t branch, firmware, interface, clock, scl, status, dma, tx, rx, gsi, pins[2], level, original, failure, irq;
@@ -134,9 +136,10 @@ bool readLevels(Bus (&buses)[2], Levels &out) {
 uint32_t packed(const Levels &levels, unsigned i) {
     return (uint32_t(levels.value[2][i]) << 16) | (uint32_t(levels.value[1][i]) << 8) | levels.value[0][i];
 }
-bool program(Bus (&buses)[2], const Levels &desired, bool waking, Handoff &state) {
+bool program(Bus (&buses)[2], const Levels &desired, bool waking, bool writeEnable, Handoff &state) {
     bool ok = true;
-    for (unsigned r = 0; r < 3; ++r) {
+    const unsigned regCount = writeEnable ? 3u : 2u;
+    for (unsigned r = 0; r < regCount; ++r) {
         if (waking && r == 2) IOSleep(20);
         for (unsigned i = 0; i < 2; ++i) {
             uint8_t value = desired.value[r][i];
@@ -228,7 +231,11 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                         awake = current;
                         awakeKnown = true;
                     } else if (op == kOpPowerOff || op == kOpPowerOn) {
-                        result = -22;
+                        // Fall back to safe default awake state instead of failing power PM
+                        // if brightness was adjusted before the first display sleep cycle.
+                        const uint32_t lvl = state.currentLevel ? state.currentLevel : 1024u;
+                        fillLevel(awake, lvl > 2047u ? 2047u : lvl, 0x4fu);
+                        awakeKnown = true;
                     }
                 }
             }
@@ -254,7 +261,8 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                     }
                     if (!panelOff) {
                         const bool needWake = (clamped > 0) && restoreNeeded;
-                        if (program(buses, desired, needWake, state)) {
+                        const bool writeEnable = needWake || (clamped == 0);
+                        if (program(buses, desired, needWake, writeEnable, state)) {
                             if (clamped > 0) restoreNeeded = false;
                             else restoreNeeded = true;
                             ++levelSets;
@@ -269,17 +277,17 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                     restoreNeeded = true;
                     panelOff = true;
                     Levels dark{};
-                    if (program(buses, dark, false, state)) {
+                    if (program(buses, dark, false, true, state)) {
                         ++sleeps;
                         result = 0;
                     } else {
-                        bool restored = program(buses, awake, true, state);
+                        bool restored = program(buses, awake, true, true, state);
                         if (restored) { restoreNeeded = false; panelOff = false; }
                         result = restored ? -5 : -121;
                     }
                 } else if (op == kOpPowerOn) {
                     panelOff = false;
-                    bool restored = program(buses, awake, true, state);
+                    bool restored = program(buses, awake, true, true, state);
                     if (restored) {
                         restoreNeeded = false;
                         ++wakes;
@@ -363,6 +371,13 @@ extern "C" int opd2404_backlight_set_level(uint32_t level) {
 }
 
 extern "C" int opd2404_backlight_step(int32_t direction) {
+    // When native macOS AppleARMBacklight service (stage 4) is active, macOS handles
+    // HID Consumer 0x006f/0x0070 natively via corebrightnessd -> PadBacklightService.
+    // Stepping KTZ8866 directly here as well causes a double-write brightness flicker.
+    if (&opd2404_backlight_service_stats &&
+        __atomic_load_n(&opd2404_backlight_service_stats[0], __ATOMIC_ACQUIRE) >= 4) {
+        return 0;
+    }
     // 16 perceptual steps across KTZ8866 11-bit range (32..2047)
     static const uint16_t kSteps[] = {
         32, 64, 112, 176, 256, 352, 480, 624,
@@ -400,6 +415,16 @@ extern "C" unsigned opd2404_backlight_report(char *out, size_t room) {
             e.interface, e.clock, e.scl, e.status, e.dma, e.tx, e.rx, e.gsi, e.pins[0], e.pins[1], e.original, e.level, s.on, s.sleeps, s.wakes, s.sets, s.pending, e.failure, e.irq);
         if (n < 0 || static_cast<size_t>(n) >= room - used) break;
         used += static_cast<unsigned>(n);
+    }
+    if (&opd2404_backlight_service_stats && used + 64 < room) {
+        int n = snprintf(out + used, room - used,
+            "OPD2404 backlight-svc: stage=%d reqs=%d last=%d fade=%d nits=%#x rc=%d writes=%d init=%d\n",
+            opd2404_backlight_service_stats[0], opd2404_backlight_service_stats[1],
+            opd2404_backlight_service_stats[2], opd2404_backlight_service_stats[3],
+            static_cast<unsigned>(opd2404_backlight_service_stats[4]),
+            opd2404_backlight_service_stats[5], opd2404_backlight_service_stats[6],
+            opd2404_backlight_service_stats[7]);
+        if (n > 0 && static_cast<size_t>(n) < room - used) used += static_cast<unsigned>(n);
     }
     return used;
 }

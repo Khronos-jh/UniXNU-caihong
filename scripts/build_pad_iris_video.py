@@ -32,7 +32,7 @@ def board_objects(tree, namespace):
         shutil.rmtree(stage)
     for sub in ("include", "src", "kernel", "shim"):
         shutil.copytree(SHENG_IRIS / sub, stage / sub)
-    for patch_name in ("caihong-hfi-queues.patch", "caihong-vpu33.patch"):
+    for patch_name in ("caihong-hfi-queues.patch", "caihong-vpu33.patch", "caihong-codec-fixes.patch", "caihong-av1-decode.patch"):
         subprocess.run(
             ["patch", "--batch", "--fuzz=0", "-p1", "-i", DEVICE / "patches/iris33" / patch_name],
             cwd=stage,

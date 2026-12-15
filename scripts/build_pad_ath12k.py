@@ -168,6 +168,89 @@ if dp_rx_source.count(old_dp_rx_find) != 1:
     raise SystemExit("Review ath12k dp_rx.c peer_id == 0 lookup check")
 board_dp_rx = output / "opd2404" / dp_rx_path.name
 board_dp_rx.write_text(dp_rx_source.replace(old_dp_rx_find, new_dp_rx_find, 1))
+
+# OPD2404 / WCN7850 5 GHz band preference on SSID-only join (nw_mainline.c):
+# Dual-band routers have 6-10 dB higher RSSI on 2.4 GHz than 5 GHz, causing raw RSSI
+# selection to pin ui.frequency to 2.4 GHz 20 MHz. Apply a +20 dB preference for
+# strong 5 GHz BSSes (>= -78 dBm) so mac80211/ath12k negotiates 5 GHz 11ac/11ax 80/160 MHz.
+mainline_path = Path("src/nw_mainline.c")
+mainline_source = (module / mainline_path).read_text()
+old_join_pick = """  int best_signal = -200;
+  for (unsigned i = 0; i < bss_count; i++) {
+    const struct nw_bss_info *bss = &bsses[i];
+    if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
+        (address && !ether_addr_equal(address, bss->bssid)) || bss->signal_dbm <= best_signal) continue;
+    best_signal = bss->signal_dbm; ui.frequency = bss->freq_mhz;
+  }"""
+new_join_pick = """  int best_score = -400;
+  for (unsigned i = 0; i < bss_count; i++) {
+    const struct nw_bss_info *bss = &bsses[i];
+    if (bss->ssid_len != length || memcmp(bss->ssid, ssid, length) ||
+        (address && !ether_addr_equal(address, bss->bssid))) continue;
+    int score = bss->signal_dbm;
+    if (!address && bss->freq_mhz >= 4900 && bss->signal_dbm >= -78) score += 20;
+    if (score <= best_score) continue;
+    best_score = score; ui.frequency = bss->freq_mhz;
+  }"""
+if mainline_source.count(old_join_pick) != 1:
+    raise SystemExit("Review nw_mainline.c 5 GHz join preference block")
+board_mainline = output / "opd2404" / mainline_path.name
+board_mainline.write_text(mainline_source.replace(old_join_pick, new_join_pick, 1))
+
+# OPD2404 / WCN7850 live PHY mode, channel width, wiphy channels & country code (nw_wifi.c):
+wifi_c_path = Path("src/nw_wifi.c")
+wifi_c_source = (module / wifi_c_path).read_text()
+old_link_state_tail = """  struct nw_wifi_status updated; nw_wifi_status_get(&updated);
+  snprintf(text, size, "freq %u rssi %d tx %u.%u Mbps flags %x mcs %u nss %u bw-code %u gi %u",
+           state.freq_mhz, updated.signal_dbm, rate / 10, rate % 10, info.txrate.flags, info.txrate.mcs,
+           info.txrate.nss, info.txrate.bw, info.txrate.he_gi);
+}"""
+new_link_state_tail = """  __atomic_store_n(&opd2404_phy_flags, (u32)info.txrate.flags, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_bw, (u32)info.txrate.bw, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_nss, (u32)info.txrate.nss, __ATOMIC_RELAXED);
+  __atomic_store_n(&opd2404_phy_mcs, (u32)info.txrate.mcs, __ATOMIC_RELAXED);
+  struct nw_wifi_status updated; nw_wifi_status_get(&updated);
+  snprintf(text, size, "freq %u rssi %d tx %u.%u Mbps flags %x mcs %u nss %u bw-code %u gi %u",
+           state.freq_mhz, updated.signal_dbm, rate / 10, rate % 10, info.txrate.flags, info.txrate.mcs,
+           info.txrate.nss, info.txrate.bw, info.txrate.he_gi);
+}
+void opd2404_wifi_phy_info(uint32_t *flags, uint32_t *bw, uint32_t *nss, uint32_t *mcs) {
+  if (flags) *flags = __atomic_load_n(&opd2404_phy_flags, __ATOMIC_RELAXED);
+  if (bw)    *bw    = __atomic_load_n(&opd2404_phy_bw, __ATOMIC_RELAXED);
+  if (nss)   *nss   = __atomic_load_n(&opd2404_phy_nss, __ATOMIC_RELAXED);
+  if (mcs)   *mcs   = __atomic_load_n(&opd2404_phy_mcs, __ATOMIC_RELAXED);
+}
+unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, unsigned max_count) {
+  if (!out_mhz || !max_count || !g_hw || !g_hw->wiphy) return 0;
+  unsigned n = 0;
+  static const enum nl80211_band bands[] = { NL80211_BAND_2GHZ, NL80211_BAND_5GHZ };
+  for (unsigned bi = 0; bi < 2 && n < max_count; bi++) {
+    struct ieee80211_supported_band *sb = g_hw->wiphy->bands[bands[bi]];
+    if (!sb) continue;
+    for (int i = 0; i < sb->n_channels && n < max_count; i++) {
+      const struct ieee80211_channel *ch = &sb->channels[i];
+      if (ch->flags & IEEE80211_CHAN_DISABLED) continue;
+      if (ch->center_freq < 2412 || ch->center_freq > 5885) continue;
+      out_mhz[n++] = (uint16_t)ch->center_freq;
+    }
+  }
+  return n;
+}
+int opd2404_wifi_set_country(const char cc[2]) {
+  if (!g_hw || !g_hw->wiphy || !cc) return -ENODEV;
+  if (cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z') return -EINVAL;
+  char alpha2[3] = { cc[0], cc[1], 0 };
+  return regulatory_hint(g_hw->wiphy, alpha2);
+}"""
+old_link_state_head = "void nw_wifi_link_state(char *text, int size) {"
+new_link_state_head = "static u32 opd2404_phy_flags, opd2404_phy_bw, opd2404_phy_nss, opd2404_phy_mcs;\nvoid nw_wifi_link_state(char *text, int size) {"
+if wifi_c_source.count(old_link_state_head) != 1 or wifi_c_source.count(old_link_state_tail) != 1:
+    raise SystemExit("Review nw_wifi.c link_state block")
+board_wifi_c = output / "opd2404" / wifi_c_path.name
+board_wifi_c.write_text(
+    wifi_c_source.replace(old_link_state_head, new_link_state_head, 1)
+                 .replace(old_link_state_tail, new_link_state_tail, 1)
+)
 source = recipe.read_text()
 replacements = {
     "subprocess.run(['xcrun', '-f', 'clang'], check=True, capture_output=True, text=True).stdout.strip()": repr(str(compiler)),
@@ -191,8 +274,16 @@ overrides = (
     f"        src = Path({str(board_dp_peer)!r})\n"
     f"    elif src == module / {dp_rx_path.as_posix()!r}:\n"
     f"        src = Path({str(board_dp_rx)!r})\n"
+    f"    elif src == module / {mainline_path.as_posix()!r}:\n"
+    f"        src = Path({str(board_mainline)!r})\n"
+    f"    elif src == module / {wifi_c_path.as_posix()!r}:\n"
+    f"        src = Path({str(board_wifi_c)!r})\n"
 )
 source = source.replace(job, overrides + job)
+source = source.replace(
+    "keep.add('_nw_wifi_set_platform')",
+    "keep.update({'_nw_wifi_set_platform', '_opd2404_wifi_phy_info', '_opd2404_wifi_supported_freqs', '_opd2404_wifi_set_country'})",
+)
 os.environ.update(UNIXNU_XNU_ARCH="arm64e", UNIXNU_IOS_VERSION="27.0", UNIXNU_TOOLCHAIN=str(prefix))
 sys.path.insert(0, str(root / "sources/UniXNU/scripts"))
 sys.argv = [str(recipe), str(module), str(output)]

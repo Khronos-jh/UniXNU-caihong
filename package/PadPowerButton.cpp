@@ -15,16 +15,19 @@
 
 extern "C" IOReturn opd2404_wake_key_send(bool) __attribute__((weak_import));
 extern "C" IOReturn opd2404_volume_keys_send(bool, bool) __attribute__((weak_import));
+extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
+extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
 
 namespace {
 constexpr unsigned kPonPpid = 0x013u;
 constexpr unsigned kVolDownPpid = 0x18du;
 
-unsigned stage, samples, presses, wakes, errors;
+unsigned stage, samples, presses, wakes, sleeps, errors;
 unsigned hidDowns, hidUps;
 unsigned volUpPresses, volDownPresses, volHidSends, volErrors;
 int ponApid = -1, volDownApid = -1;
 unsigned liveMask = 0;
+volatile int32_t gKeepAwake = 0;
 
 OSSharedPtr<IOMemoryMap> mapRegion(uint64_t address, size_t bytes, bool observer = false)
 {
@@ -84,13 +87,14 @@ void monitor(IOService *display)
     bool sentUp = false, sentDown = false;
     unsigned keepAwake = 0;
     PE_parse_boot_argn("opd2404-keepawake", &keepAwake, sizeof(keepAwake));
+    __atomic_store_n(&gKeepAwake, keepAwake ? 1 : 0, __ATOMIC_RELEASE);
     unsigned keepTicks = 0;
 
     while (true) {
-        if (keepAwake == 1u && (++keepTicks >= 1200u)) {
+        if (__atomic_load_n(&gKeepAwake, __ATOMIC_ACQUIRE) != 0 && (++keepTicks >= 1200u)) {
             keepTicks = 0;
-            if (auto *root = IOService::getPMRootDomain()) {
-                root->requestUserActive(display, "Opd2404KeepAwake");
+            if ((!opd2404_gop_asleep || !opd2404_gop_asleep()) && IOService::getPMRootDomain()) {
+                IOService::getPMRootDomain()->requestUserActive(display, "Opd2404KeepAwake");
             }
         }
         uint8_t ponStatus = 0;
@@ -134,13 +138,29 @@ void monitor(IOService *display)
             } else if (pwrArmed) {
                 pwrArmed = false;
                 __atomic_add_fetch(&presses, 1, __ATOMIC_RELAXED);
-                if (!hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(true) == kIOReturnSuccess) {
-                    hidPwrDown = true;
-                    __atomic_add_fetch(&hidDowns, 1u, __ATOMIC_RELAXED);
-                }
-                if (auto *root = IOService::getPMRootDomain()) {
-                    root->requestUserActive(display, "PowerButton");
+                const bool asleep = opd2404_gop_asleep && opd2404_gop_asleep();
+                if (asleep) {
+                    if (!hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(true) == kIOReturnSuccess) {
+                        hidPwrDown = true;
+                        __atomic_add_fetch(&hidDowns, 1u, __ATOMIC_RELAXED);
+                    }
+                    if (opd2404_display_sleep_request) opd2404_display_sleep_request(false);
+                    if (auto *root = IOService::getPMRootDomain()) {
+                        root->requestUserActive(display, "PowerButton");
+                    }
                     __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+                } else if (opd2404_display_sleep_request) {
+                    opd2404_display_sleep_request(true);
+                    __atomic_add_fetch(&sleeps, 1, __ATOMIC_RELAXED);
+                } else {
+                    if (!hidPwrDown && opd2404_wake_key_send && opd2404_wake_key_send(true) == kIOReturnSuccess) {
+                        hidPwrDown = true;
+                        __atomic_add_fetch(&hidDowns, 1u, __ATOMIC_RELAXED);
+                    }
+                    if (auto *root = IOService::getPMRootDomain()) {
+                        root->requestUserActive(display, "PowerButton");
+                        __atomic_add_fetch(&wakes, 1, __ATOMIC_RELAXED);
+                    }
                 }
             }
         }
@@ -222,13 +242,23 @@ extern "C" int opd2404_volume_key_pulse(int which)
     return 0;
 }
 
+extern "C" int opd2404_keepawake_get(void)
+{
+    return __atomic_load_n(&gKeepAwake, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2404_keepawake_set(int enable)
+{
+    __atomic_store_n(&gKeepAwake, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
 extern "C" unsigned opd2404_power_button_report(char *out, size_t size)
 {
     const unsigned current = __atomic_load_n(&stage, __ATOMIC_ACQUIRE);
     if (!current || !size) return 0;
     const int n = snprintf(out, size,
         "OPD2404 buttons: stage=%u pon_apid=0x%x vd_apid=0x%x mask=0x%x samples=%u errors=%u "
-        "pwr=%u wakes=%u hid=%u/%u vol_up=%u vol_down=%u vol_hid=%u vol_err=%u\n",
+        "pwr=%u wakes=%u sleeps=%u keepawake=%d hid=%u/%u vol_up=%u vol_down=%u vol_hid=%u vol_err=%u\n",
         current,
         static_cast<unsigned>(__atomic_load_n(&ponApid, __ATOMIC_ACQUIRE)),
         static_cast<unsigned>(__atomic_load_n(&volDownApid, __ATOMIC_ACQUIRE)),
@@ -237,6 +267,8 @@ extern "C" unsigned opd2404_power_button_report(char *out, size_t size)
         __atomic_load_n(&errors, __ATOMIC_RELAXED),
         __atomic_load_n(&presses, __ATOMIC_RELAXED),
         __atomic_load_n(&wakes, __ATOMIC_RELAXED),
+        __atomic_load_n(&sleeps, __ATOMIC_RELAXED),
+        __atomic_load_n(&gKeepAwake, __ATOMIC_ACQUIRE),
         __atomic_load_n(&hidDowns, __ATOMIC_RELAXED),
         __atomic_load_n(&hidUps, __ATOMIC_RELAXED),
         __atomic_load_n(&volUpPresses, __ATOMIC_RELAXED),

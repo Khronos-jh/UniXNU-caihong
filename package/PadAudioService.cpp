@@ -6,7 +6,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
-#include "ShengAudioAbi.h"
+#include "PadAudioAbi.h"
 
 extern "C" IOBufferMemoryDescriptor *opd2404_audio_memory(uint32_t type);
 extern "C" int opd2404_audio_request(uint32_t selector);
@@ -96,6 +96,8 @@ public:
     IOReturn clientClose() override {
         opd2404_audio_request(ShengAudioStopOutput);
         opd2404_audio_request(ShengAudioStopInput);
+        opd2404_audio_request(PadAudioStopDpOutput);
+        opd2404_audio_request(PadAudioStopHphOutput);
         opd2404_audio_service_stats[2] = opd2404_audio_service_stats[2] + 1;
         terminate();
         return kIOReturnSuccess;
@@ -112,7 +114,7 @@ public:
                             IOExternalMethodDispatch *, OSObject *, void *) override {
         if (selector == ShengAudioSetHostClock && args->scalarInputCount == 1 && !args->structureInputSize)
             return setHostClock(owner, args->scalarInput[0]);
-        if (selector > ShengAudioStopInput || args->scalarInputCount || args->structureInputSize)
+        if (selector > PadAudioStopHphOutput || args->scalarInputCount || args->structureInputSize)
             return kIOReturnBadArgument;
         opd2404_audio_service_stats[3] = opd2404_audio_service_stats[3] + 1;
         if (opd2404_audio_request(selector)) {

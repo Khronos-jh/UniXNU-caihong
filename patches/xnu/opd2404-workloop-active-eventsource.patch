@@ -15,12 +15,25 @@ without altering early-boot IOPM queue scheduling on OPD2404.
 
 --- a/iokit/Kernel/IOWorkLoop.cpp
 +++ b/iokit/Kernel/IOWorkLoop.cpp
-@@ -706,6 +706,9 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+@@ -706,6 +706,22 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
  		result = false;
  	} else if (IOEventSource::kActive & inEventSource->flags) {
  		result = true;
 +	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
-+	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
++	    inEventSource->metaCast("AppleUSBRequestCompleter") ||
++	    inEventSource->metaCast("AppleUSBNCMDataPoller") ||
++	    inEventSource->metaCast("IOHIDAsyncReportQueue") ||
++	    inEventSource->metaCast("HIDMTQueueEventSource") ||
++	    inEventSource->metaCast("IOInterruptQueueEventSource") ||
++	    inEventSource->metaCast("IOServiceStateNotificationEventSource") ||
++	    inEventSource->metaCast("IOUserNetworkRxCompletionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkRxSubmissionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkTxCompletionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkTxSubmissionQueue") ||
++	    inEventSource->metaCast("IOUserNetworkRxCompletionQueueCompat") ||
++	    inEventSource->metaCast("IOUserNetworkRxSubmissionQueueCompat") ||
++	    inEventSource->metaCast("IOUserNetworkTxCompletionQueueCompat") ||
++	    inEventSource->metaCast("IOUserNetworkTxSubmissionQueueCompat")) {
 +		result = true;
  	} else if (controlG) {
  		void *  ptr1;

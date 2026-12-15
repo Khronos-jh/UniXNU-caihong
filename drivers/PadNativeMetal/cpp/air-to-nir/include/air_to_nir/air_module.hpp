@@ -54,6 +54,7 @@ enum class ValueKind : uint8_t {
     ConstExprCast,
     ConstExprBinOp,
     ConstExprGep,
+    ConstInlineAsm,
     Instruction,
 };
 
@@ -66,6 +67,7 @@ struct AirConstant {
     uint32_t opcode = 0;           // ConstExpr cast/binop opcode
     uint32_t gep_src_type = 0;     // ConstExpr GEP source element type
     bool gep_inbounds = false;
+    bool is_empty_inline_asm = false;
 };
 
 struct AirGlobalVar {

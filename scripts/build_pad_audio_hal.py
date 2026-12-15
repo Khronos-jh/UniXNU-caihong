@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / ".cache/pad-metal-linux"
 SHENG = ROOT / "sources/UniXNU-sheng"
-SRC = SHENG / "hal/ShengAudioPlugIn.c"
+SRC = ROOT / "drivers/PadAudioHal/PadAudioPlugIn.c"
 OUT = ROOT / "out/power-caihong/audio-hal"
 BUNDLE_REL = "Library/Audio/Plug-Ins/HAL/OPD2404Audio.driver"
 BUNDLE_ID = "org.unixnu.opd2404.audio"
@@ -88,6 +88,7 @@ def main() -> None:
             str(bindir / "clang"),
             "-target", "arm64e-apple-macos27.0",
             "-isysroot", str(sdk),
+            "-I", str(ROOT / "package"),
             "-I", str(SHENG / "package"),
             "-O2", "-g0",
             "-Wall", "-Wextra", "-Werror",

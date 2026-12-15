@@ -337,6 +337,23 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
             return false;
         }
 
+        // Older Metal 1.x/2.0 metallibs (e.g. SDL3 precompiled Metal shaders) omit the MDSZ tag and store
+        // each function's module size inside the 20-byte Darwin LLVM bitcode wrapper (0x0B17C0DE) at mod_rel_off.
+        if (has_offt && (!has_mdsz || mod_size == 0) && mod_rel_off <= bc_sec_len &&
+            bc_sec_len - mod_rel_off >= 20u) {
+            const uint8_t *w = s + bc_sec_off + static_cast<size_t>(mod_rel_off);
+            if (le32(w) == 0x0B17C0DEu) {
+                const uint64_t bc_off_in_wrap = le32(w + 8);
+                const uint64_t bc_sz_in_wrap = le32(w + 12);
+                if (bc_off_in_wrap >= 20u && bc_sz_in_wrap > 0u &&
+                    bc_off_in_wrap <= bc_sec_len - mod_rel_off &&
+                    bc_sz_in_wrap <= (bc_sec_len - mod_rel_off) - bc_off_in_wrap) {
+                    mod_size = bc_off_in_wrap + bc_sz_in_wrap;
+                    has_mdsz = true;
+                }
+            }
+        }
+
         if (has_offt && has_mdsz && mod_size > 0) {
             if (mod_rel_off > bc_sec_len || mod_size > bc_sec_len - mod_rel_off) {
                 err = "MTLB function bitcode offset/size out of bounds";

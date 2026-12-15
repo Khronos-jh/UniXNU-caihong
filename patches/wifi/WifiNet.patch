@@ -1,15 +1,27 @@
 --- a/WifiNet.cpp
 +++ b/WifiNet.cpp
-@@ -50,6 +50,8 @@
+@@ -50,6 +50,11 @@
                                             int (*kernelRequest)(unsigned long, void *, void *, uint32_t));
  extern "C" void sheng_ethernet_wifi_link(bool up);
  extern "C" ifnet_t sheng_ethernet_ifnet(void);
 +extern "C" unsigned opd2404_receive_ethernet_batch(mbuf_t packets);
 +extern "C" void opd2404_wifi_resume_output(void);
++extern "C" void opd2404_wifi_phy_info(uint32_t *flags, uint32_t *bw, uint32_t *nss, uint32_t *mcs);
++extern "C" unsigned opd2404_wifi_supported_freqs(uint16_t *out_mhz, unsigned max_count);
++extern "C" int opd2404_wifi_set_country(const char cc[2]);
  #else
  #define SHENG_WIFI_ETHERNET 0
  #endif
-@@ -145,7 +147,7 @@
+@@ -89,7 +94,7 @@
+ // for the scan-done event.
+ enum { kScanTypeCached = 3 };
+ // events
+-enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10 };
++enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChanged = 4, kEvAssocDone = 9, kEvScanDone = 10, kEvScanCacheUpdated = 15 };
+ // results of an association, as the framework numbers them
+ enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
+ 
+@@ -145,7 +150,7 @@
  mbuf_t gRxSpare;         // spare packets of the batch being received (WiFi thread only)
  mbuf_t gRxSpareParked;   // the same list between two batches: the next batch takes it back, the traffic thread frees it once receive is quiet
  uint32_t gRxBulkAllocations, gRxAllocRetries;
@@ -18,7 +30,53 @@
  uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 64 frames
  uint32_t gTxRefused;         // frames the module's transmit queue did not take
  // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
-@@ -275,6 +277,10 @@
+@@ -177,7 +182,12 @@
+   msg.dv[0].data_length = sizeof name; msg.dv[0].data_ptr = name;
+   msg.dv[1].data_length = static_cast<uint32_t>(length); msg.dv[1].data_ptr = const_cast<void *>(payload);
+   const int error = sheng_kev_post(&msg);
+-  if (code != kEvScanDone || error) log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
++  static unsigned scanCacheLogged;
++  const bool quiet = (code == kEvScanDone) || (code == kEvScanCacheUpdated && scanCacheLogged >= 8);
++  if (!quiet || error) {
++    if (code == kEvScanCacheUpdated) scanCacheLogged++;
++    log(6, "wifi-net: event %u bytes %u -> %d", code, static_cast<unsigned>(length), error);
++  }
+ }
+ // link state for the network configuration: the interface's flags and the stack's own link events
+ void post_link(bool up) {
+@@ -245,9 +255,29 @@
+ }
+ 
+ // ---- what the module tells us ----
+-void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanCursor = 0; post_event(kEvScanDone, nullptr, 0); }
+ // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
+-thread_call_t gCachedScan;
++thread_call_t gCachedScan, gScanCacheNotify;
++// CoreWLAN / locationd delivers scan results to CLWifiLocationProvider exclusively via
++// APPLE80211_M_SCAN_CACHE_UPDATED (event 15). Post it shortly after kEvScanDone so airportd
++// finishes draining kScanResult and refreshing CWScanCache before observers query it.
++void scan_cache_notify(thread_call_param_t, thread_call_param_t) {
++  if (!gPower || __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) || nw_wifi_bss_count() <= 0) return;
++  post_event(kEvScanCacheUpdated, nullptr, 0);
++}
++void on_scan_done() {
++  __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE);
++  gScanCursor = 0;
++  post_event(kEvScanDone, nullptr, 0);
++  if (gPower && nw_wifi_bss_count() > 0) {
++    if (gScanCacheNotify) {
++      uint64_t at;
++      clock_interval_to_deadline(100, kMillisecondScale, &at);
++      thread_call_enter_delayed(gScanCacheNotify, at);
++    } else {
++      post_event(kEvScanCacheUpdated, nullptr, 0);
++    }
++  }
++}
+ void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+ void on_connect_done(int result) {
+   if (!gPower || gLinkSuppressed) {
+@@ -275,6 +305,10 @@
    gAssocResult = kAssocFailed;
    post_link_down(true, reason);
  }
@@ -29,7 +87,7 @@
  void on_link_update(const nw_wifi_status *status) {
    if (!gPower || gLinkSuppressed || status->state != NW_STA_UP || status->signal_dbm >= 0) return;
    link_event event{}; event.rssi = status->signal_dbm;
-@@ -382,15 +388,17 @@
+@@ -382,15 +416,17 @@
  }
  void flush_rx() {
    if (gRxHead) {
@@ -52,7 +110,7 @@
    }
    // The spare packets of a refill (at most 15) wait for the next batch instead of being freed and allocated again around every
    // batch of a few frames. They are parked where the traffic thread finds them: it frees them when a second passes without a batch.
-@@ -464,11 +472,11 @@
+@@ -464,11 +500,11 @@
    const uint8_t *frame = static_cast<const uint8_t *>(mbuf_data(m)); const size_t held = mbuf_len(m);
    note_frame(frame, held, false);
    if (gRxProfile) note_order(frame, held);
@@ -67,7 +125,7 @@
    if (gRxPendingPackets >= 64) flush_rx();
  }
  int flat_read(void *context, size_t offset, void *destination, size_t length) { memcpy(destination, static_cast<uint8_t *>(context) + offset, length); return 0; }
-@@ -477,19 +485,39 @@
+@@ -477,19 +513,39 @@
  
  // ---- the interface ----
  int mbuf_read(void *context, size_t offset, void *destination, size_t length) { return mbuf_copydata(static_cast<mbuf_t>(context), offset, length, destination); }
@@ -112,10 +170,109 @@
  }
  void if_event_stub(ifnet_t, const struct kev_msg *) {}
  #if SHENG_WIFI_ETHERNET
-@@ -1036,6 +1064,14 @@
+@@ -497,10 +553,16 @@
+ #endif
+ 
+ // ---- Apple80211 ----
+-void fill_channel(channel &c, uint32_t mhz) {
++void fill_channel_bw(channel &c, uint32_t mhz, uint32_t bw_code) {
+   c.version = 1;
+-  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = 0x2 | 0x10; } else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = 0x2 | 0x8; }
++  uint32_t wf = 0x2u; // 20 MHz
++  if (bw_code == 3u) wf = 0x4u;        // RATE_INFO_BW_40 -> 40 MHz
++  else if (bw_code == 4u) wf = 0x400u; // RATE_INFO_BW_80 -> 80 MHz
++  else if (bw_code == 5u || bw_code == 7u) wf = 0x800u; // RATE_INFO_BW_160/320 -> 160 MHz
++  if (mhz >= 4900) { c.channel = (mhz - 5000) / 5; c.flags = wf | 0x10u; }
++  else { c.channel = mhz == 2484 ? 14 : (mhz - 2407) / 5; c.flags = wf | 0x8u; }
+ }
++void fill_channel(channel &c, uint32_t mhz) { fill_channel_bw(c, mhz, 0u); }
+ // The time the network was heard goes out with the record: now on the clock that counts sleep, less the age (WifiScanResult.h).
+ void fill_result(scan_result &r, const nw_bss_info &b, uint32_t requestBytes) {
+   memset(&r, 0, sizeof r); r.version = 1; fill_channel(r.ch, b.freq_mhz); r.noise_known = 1; r.noise = -95; r.rssi = b.signal_dbm; r.snr = b.signal_dbm + 95;
+@@ -667,7 +729,12 @@
+       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
+       return r ? EINVAL : 0; }
+     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
+-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
++    case kCountryCode: {
++      char cc[4] = {};
++      if (rq.req_len >= 2 && !copy_in(rq, cc, 3)) (void)opd2404_wifi_set_country(cc);
++      return 0;
++    }
++    case kScanCacheClear: case kLocale: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+     default: return EOPNOTSUPP;
+     }
+@@ -679,10 +746,28 @@
+   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
+   case kPowerSave: return answer_value(rq, 0);
+   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
+-  case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40; w[2] = st.state == NW_STA_UP ? 0x8 : 0; return copy_out(rq, w, 12);
++  case kPhyMode: {
++    uint32_t flags = 0, bw = 0, nss = 0, mcs = 0;
++    opd2404_wifi_phy_info(&flags, &bw, &nss, &mcs);
++    uint32_t active = 0;
++    if (st.state == NW_STA_UP) {
++      if (flags & (0x10u | 0x80u)) active = 0x100u;     // HE (11ax) / EHT (11be)
++      else if (flags & 0x02u)      active = 0x80u;      // VHT (11ac)
++      else if (flags & 0x01u)      active = 0x10u;      // HT (11n)
++      else active = st.freq_mhz >= 4900 ? 0x2u : 0x8u;  // 11a / 11g
++    }
++    w[0] = 1; w[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x10u | 0x80u | 0x100u; w[2] = active;
++    return copy_out(rq, w, 12);
++  }
+   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
+   case kBssid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.bssid, 6);
+-  case kChannel: if (st.state < NW_STA_AUTH) return ENOENT; w[0] = 1; fill_channel(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz); return copy_out(rq, w, 16);
++  case kChannel: {
++    if (st.state < NW_STA_AUTH) return ENOENT;
++    uint32_t flags = 0, bw = 0;
++    opd2404_wifi_phy_info(&flags, &bw, nullptr, nullptr);
++    w[0] = 1; fill_channel_bw(*reinterpret_cast<channel *>(out.raw + 4), st.freq_mhz, st.state == NW_STA_UP ? bw : 0u);
++    return copy_out(rq, w, 16);
++  }
+   case kRssi: case kNoise: {   // {version, radios, unit (0: dBm), per chain[4], aggregate, extension per chain[4], its aggregate}
+     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
+     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
+@@ -694,8 +779,31 @@
+   case kAssociateResult: return answer_value(rq, static_cast<uint32_t>(gAssocResult));
+   case kSupportedChannels: case kHwSupportedChannels: {
+     out.chans.version = 1; unsigned n = 0;
+-    static const uint16_t known[] = { 2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825 };
+-    for (uint16_t f : known) { fill_channel(*reinterpret_cast<channel *>(&out.chans.list[n]), f); out.chans.list[n].flags |= 0x80; n++; }
++    uint16_t freqs[64];
++    unsigned cnt = opd2404_wifi_supported_freqs(freqs, 64);
++    if (!cnt) {
++      static const uint16_t fallback[] = {
++        2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++        5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320, 5500, 5520, 5540, 5560, 5580,
++        5600, 5620, 5640, 5660, 5680, 5700, 5720, 5745, 5765, 5785, 5805, 5825
++      };
++      cnt = sizeof(fallback) / sizeof(fallback[0]);
++      memcpy(freqs, fallback, sizeof(fallback));
++    }
++    for (unsigned i = 0; i < cnt && n < 400; ++i) {
++      const uint16_t f = freqs[i];
++      fill_channel_bw(*reinterpret_cast<channel *>(&out.chans.list[n]), f, 0u);
++      out.chans.list[n].flags |= 0x80u;
++      n++;
++      if (f >= 4900 && n + 2 <= 400) {
++        fill_channel_bw(*reinterpret_cast<channel *>(&out.chans.list[n]), f, 3u); // 40 MHz
++        out.chans.list[n].flags |= 0x80u;
++        n++;
++        fill_channel_bw(*reinterpret_cast<channel *>(&out.chans.list[n]), f, 4u); // 80 MHz
++        out.chans.list[n].flags |= 0x80u;
++        n++;
++      }
++    }
+     out.chans.count = n; return copy_out(rq, &out.chans, sizeof out.chans); }
+   case kScanResult: {
+     // A held network that has not been heard for a minute is passed over (WifiScanPolicy.h).
+@@ -1036,6 +1144,15 @@
    for (unsigned waited = 0; !(attached = sheng_ethernet_wifi_attach(ethernet_output, request, kernelRequest)) && waited < 30000; waited += 100) IOSleep(100);
    if (!attached) { log(3, "wifi-net: no Ethernet controller (ethernet=1) to carry the module's frames"); return; }
    gIf = sheng_ethernet_ifnet();
++  if (!gScanCacheNotify) gScanCacheNotify = thread_call_allocate(scan_cache_notify, nullptr);
 +  if (gIf) {
 +    struct { struct net_event_data data; } payload; memset(&payload, 0, sizeof payload);
 +    payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; snprintf(payload.data.if_name, sizeof payload.data.if_name, "en");

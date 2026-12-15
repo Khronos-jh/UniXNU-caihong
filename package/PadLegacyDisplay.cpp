@@ -6,6 +6,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/c++/OSData.h>
@@ -20,10 +21,13 @@ extern "C" void flush_dcache64(addr64_t, unsigned, int);
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void pad_external_display_static_init(void) __asm__("__GLOBAL__sub_I_PadExternalDisplay.cpp") __attribute__((weak_import));
+extern "C" IOService *pad_external_display_allocate(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
+static IOService *activeExternalDisplay,*activeExternalNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
@@ -345,6 +349,15 @@ static constexpr size_t kControllerPowerOffset = 0x21d4;
 static constexpr size_t kPanelPowerOffset = 0x21d8;
 static uint32_t apiPowerRequests[3];
 static bool logicalDisplayAsleep;
+typedef int (*Opd2404GopPowerFn)(void *, unsigned long);
+static Opd2404GopPowerFn gopPowerFn;
+extern "C" bool opd2404_dp_set_sink_power(bool on) __attribute__((weak_import));
+extern "C" IOReturn opd2404_wake_key_send(bool down) __attribute__((weak_import));
+
+extern "C" void opd2404_register_gop_power_fn(Opd2404GopPowerFn fn)
+{
+    __atomic_store_n(&gopPowerFn, fn, __ATOMIC_RELEASE);
+}
 
 void opd2404_gop_set_asleep(bool asleep)
 {
@@ -354,6 +367,28 @@ void opd2404_gop_set_asleep(bool asleep)
 bool opd2404_gop_asleep()
 {
     return __atomic_load_n(&logicalDisplayAsleep, __ATOMIC_ACQUIRE);
+}
+
+extern "C" void opd2404_display_sleep_request(bool sleep)
+{
+    auto *display = activeLegacyDisplay;
+    auto *fn = __atomic_load_n(&gopPowerFn, __ATOMIC_ACQUIRE);
+    if (display && fn) {
+        (void)fn(display, sleep ? 0UL : 1UL);
+    }
+    if (opd2404_dp_set_sink_power) {
+        (void)opd2404_dp_set_sink_power(!sleep);
+    }
+    if (!sleep) {
+        if (opd2404_wake_key_send) {
+            (void)opd2404_wake_key_send(true);
+            IOSleep(20);
+            (void)opd2404_wake_key_send(false);
+        }
+        if (auto *root = IOService::getPMRootDomain()) {
+            root->requestUserActive(display ? static_cast<IOService *>(display) : IOService::getPlatform(), "Opd2404Wake");
+        }
+    }
 }
 
 void opd2404_note_gop_power_request(unsigned long ordinal)
@@ -625,7 +660,7 @@ void native_legacy_display_probe(void) {
     if(native_legacy_stage)return;
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
-    native_legacy_display_static_init();native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+    native_legacy_display_static_init();if(pad_external_display_static_init)pad_external_display_static_init();native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     // The object has no scanout resource yet. Validate the live mode when
     // the late hook attaches the framebuffer after IOSurface becomes available.
@@ -652,7 +687,66 @@ extern "C" void opd2404_thermal_start(void) __attribute__((weak_import));
 extern "C" void opd2404_audio_start(void) __attribute__((weak_import));
 extern "C" void opd2404_camera_start(void) __attribute__((weak_import));
 extern "C" void opd2404_usb_start(void) __attribute__((weak_import));
+extern "C" void opd2404_dp_start(void) __attribute__((weak_import));
+extern "C" void opd2404_pencil_start(void) __attribute__((weak_import));
+extern "C" void opd2404_sensors_start(void) __attribute__((weak_import));
+extern "C" void opd2404_haptics_start(void) __attribute__((weak_import));
+extern "C" void opd2404_backlight_service_static_init(void) __asm__("__GLOBAL__sub_I_PadBacklightService.cpp") __attribute__((weak_import));
+extern "C" void opd2404_backlight_service_start(void) __attribute__((weak_import));
 extern "C" void opd2404_publish_monotonic_clock() __attribute__((weak_import));
+extern "C" int opd2404_ext_display_attach(void) {
+    if (activeExternalDisplay) return 0;
+    if (!pad_external_display_allocate) return -1;
+    IOService *parent = IOService::getResourceService();
+    IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!parent || !dtParent) {
+        OSSafeReleaseNULL(dtParent);
+        return -2;
+    }
+    IOService *extDisp = pad_external_display_allocate();
+    IOService *extNub = new IOService;
+    int rc = -3;
+    if (extDisp && extNub && extDisp->init() && extNub->init()) {
+        extNub->setName("PadExternalFramebuffer");
+        const char extType[] = "ext-display-subsystem";
+        OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));
+        if (extNub->attach(parent) && extNub->start(parent)) {
+            bool extDt = false;
+            if (extTypeData && extNub->setProperty("device_type", extTypeData)) {
+                extNub->setProperty("external", kOSBooleanTrue);
+                extNub->setName("dispext0", gIODTPlane);
+                extDt = extNub->attachToParent(dtParent, gIODTPlane);
+            }
+            SInt32 extScore = 0;
+            bool extAttached = false, extStarted = false;
+            if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {
+                extAttached = extDisp->attach(extNub);
+                if (extAttached) extStarted = extDisp->start(extNub);
+            }
+            if (extStarted) {
+                activeExternalDisplay = extDisp;
+                activeExternalNub = extNub;
+                extDisp = nullptr;
+                extNub = nullptr;
+                rc = 0;
+            } else {
+                IOLog("PadExternalDisplay: failed to start (dt=%u att=%u)\n",
+                      extDt ? 1u : 0u, extAttached ? 1u : 0u);
+                if (extAttached) extDisp->detach(extNub);
+                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
+                extNub->stop(parent);
+                extNub->detach(parent);
+                rc = extDt ? (extAttached ? -6 : -5) : -4;
+            }
+        }
+        OSSafeReleaseNULL(extTypeData);
+    }
+    OSSafeReleaseNULL(extDisp);
+    OSSafeReleaseNULL(extNub);
+    OSSafeReleaseNULL(dtParent);
+    return rc;
+}
+
 void native_legacy_display_late_probe(void) {
     // Calendar initialization has already selected the board's wake clock.
     if (opd2404_publish_monotonic_clock) opd2404_publish_monotonic_clock();
@@ -662,6 +756,21 @@ void native_legacy_display_late_probe(void) {
     if (opd2404_audio_start) opd2404_audio_start();
     if (opd2404_camera_start) opd2404_camera_start();
     if (opd2404_usb_start) opd2404_usb_start();
+    if (opd2404_dp_start) opd2404_dp_start();
+    if (opd2404_pencil_start) opd2404_pencil_start();
+    if (opd2404_sensors_start) opd2404_sensors_start();
+    if (opd2404_haptics_start) opd2404_haptics_start();
+    if (opd2404_backlight_service_static_init && opd2404_backlight_service_start) {
+        unsigned blSvc = 1u;
+        PE_parse_boot_argn("opd2404-backlight-svc", &blSvc, sizeof(blSvc));
+        if (blSvc) {
+            void *blHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (blHandle) {
+                opd2404_backlight_service_static_init();
+                if (!OSMetaClass::postModLoad(blHandle)) opd2404_backlight_service_start();
+            }
+        }
+    }
     if (sheng_software_aes_probe)
         sheng_software_aes_probe();
     if (native_keystore_probe)
@@ -718,7 +827,7 @@ void native_legacy_display_late_probe(void) {
                     displayTreeParent=IORegistryEntry::fromPath("/arm-io",gIODTPlane);
                     const char type[]="display-subsystem";OSData *data=OSData::withBytes(type,sizeof(type));
                     if(displayTreeParent && data && nub->setProperty("device_type",data)) {
-                        nub->setName("gop-display",gIODTPlane);dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane);
+                        nub->setName("disp0",gIODTPlane);dtAttached=nub->attachToParent(displayTreeParent,gIODTPlane);
                     }
                     OSSafeReleaseNULL(data);native_legacy_dt_attached=dtAttached;
                 }
@@ -750,6 +859,11 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
+                        {
+                            unsigned dpDisable = 0;
+                            PE_parse_boot_argn("dp-disable", &dpDisable, sizeof(dpDisable));
+                            if (!dpDisable) opd2404_ext_display_attach();
+                        }
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
                     }

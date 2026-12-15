@@ -27,6 +27,7 @@ struct PadPogoTrackpad {
     uint8_t buttons = 0;
     uint64_t startNs = 0;
     uint64_t lastMs = 0;
+    uint64_t lastPacketNs = 0;
     bool haveLastMs = false;
 
     // Fallback relative mouse state used only while MT is not yet leashed.
@@ -202,12 +203,32 @@ struct PadPogoTrackpad {
             next[n++] = active[i];
         }
 
+        const uint8_t rawFlags = p[size - 1] & 3u;
+        const uint8_t nextButton = rawFlags ? 1u : 0u;
+        const uint64_t pktNs = nowNs();
+        if (n > 0 && n == count && nextButton == buttons &&
+            lastPacketNs && (pktNs - lastPacketNs) < 6000000ULL) {
+            bool identical = true;
+            for (unsigned i = 0; i < n; ++i) {
+                bool found = false;
+                for (unsigned j = 0; j < count; ++j) {
+                    if (active[j].id == next[i].id &&
+                        active[j].x == next[i].x &&
+                        active[j].y == next[i].y) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) { identical = false; break; }
+            }
+            if (identical) return;
+        }
+        lastPacketNs = pktNs;
+
         POGO_COUNT(padFrames);
         if (n) POGO_COUNT(padContacts);
         if (count > n) __atomic_add_fetch(&pogoStats.padLifts, count - n, __ATOMIC_RELAXED);
 
-        const uint8_t rawFlags = p[size - 1] & 3u;
-        const uint8_t nextButton = rawFlags ? 1u : 0u;
         if (nextButton && !buttons) POGO_COUNT(padClicks);
 
         if (opd2404_pogo_mt_enabled(service)) {
@@ -239,7 +260,10 @@ struct PadPogoTrackpad {
                 if (n == 1) POGO_COUNT(padMoves);
                 else if (n == 2) POGO_COUNT(padScrolls);
                 else if (n >= 3) POGO_COUNT(padGestures);
-                const bool sent = sendMtFrame(service, nextButton, fingers, outCount);
+                // Space burst-drained move packets by at least 6 ms (~125 Hz Tinno scan)
+                // so FIFO catch-up bursts never compress dt to 1 ms and trigger an 8x cursor jump.
+                const bool pureMove = (n > 0 && n == count && outCount == n && nextButton == buttons);
+                const bool sent = sendMtFrame(service, nextButton, fingers, outCount, pureMove ? 6 : 1);
                 // After all fingers lift, emit a 0-contact idle frame (+10 ms) so gesture/tap timers close cleanly.
                 if (sent && n == 0 && outCount > 0)
                     (void)sendMtFrame(service, nextButton, nullptr, 0, 10);

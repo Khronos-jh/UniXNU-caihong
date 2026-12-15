@@ -69,11 +69,31 @@ extern const void *opd2404_camera_snapshot_buf(size_t *) __attribute__((weak_imp
 extern unsigned opd2404_usb_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_usb_get_role(void) __attribute__((weak_import));
 extern int opd2404_usb_set_role(int) __attribute__((weak_import));
+extern int opd2404_usb_otg_get_enable(void) __attribute__((weak_import));
+extern int opd2404_usb_otg_set_enable(int) __attribute__((weak_import));
+extern unsigned opd2404_dp_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_dp_get_control(void) __attribute__((weak_import));
+extern int opd2404_dp_set_control(int) __attribute__((weak_import));
+extern size_t opd2404_pencil_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_camera_get_focus(void) __attribute__((weak_import));
+extern int opd2404_camera_set_focus(int) __attribute__((weak_import));
+extern int opd2404_camera_get_torch(void) __attribute__((weak_import));
+extern int opd2404_camera_set_torch(int) __attribute__((weak_import));
 extern unsigned opd2404_audio_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_audio_driver_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_cpufreq_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_thermal_report(char *, size_t) __attribute__((weak_import));
 extern unsigned opd2404_power_button_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_keepawake_get(void) __attribute__((weak_import));
+extern void opd2404_keepawake_set(int) __attribute__((weak_import));
+extern bool opd2404_gop_asleep(void) __attribute__((weak_import));
+extern void opd2404_display_sleep_request(bool) __attribute__((weak_import));
+extern unsigned opd2404_sensors_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_sensors_get_hall_sleep(void) __attribute__((weak_import));
+extern void opd2404_sensors_set_hall_sleep(int) __attribute__((weak_import));
+extern unsigned opd2404_haptics_report(char *, size_t) __attribute__((weak_import));
+extern int opd2404_haptics_pulse(int) __attribute__((weak_import));
+extern unsigned opd2404_smc_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_volume_key_pulse(int) __attribute__((weak_import));
 extern unsigned opd2404_backlight_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_backlight_get_level(int32_t *) __attribute__((weak_import));
@@ -91,6 +111,10 @@ extern unsigned opd2404_wifi_sysctl_report(char *, size_t) __attribute__((weak_i
 extern unsigned opd2404_watchdog_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_watchdog_arm_sec(int) __attribute__((weak_import));
 extern int opd2404_watchdog_trigger_test(int) __attribute__((weak_import));
+extern void opd2404_pmic_wdt_disable(void) __attribute__((weak_import));
+extern void opd2404_pmic_wdt_arm_emergency(uint8_t) __attribute__((weak_import));
+extern void opd2404_pmic_sw_hard_reset(void) __attribute__((weak_import));
+extern void opd2404_sdi_disable_atomic(void) __attribute__((weak_import));
 extern unsigned opd2404_pmic_report(char *, size_t) __attribute__((weak_import));
 extern int opd2404_fastchg_get_enable(void) __attribute__((weak_import));
 extern int opd2404_fastchg_set_enable(int) __attribute__((weak_import));
@@ -206,7 +230,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_input_status, CTLTYPE_STRING | CTLFLAG_RD | C
 static int
 pad_audio_status SYSCTL_HANDLER_ARGS
 {
-    char text[1024];
+    char text[1536];
     size_t used = 0;
     text[0] = '\0';
     if (opd2404_audio_report && used + 1 < sizeof(text)) {
@@ -255,6 +279,172 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_camera_test, CTLTYPE_INT | CTLFLAG_RW | CTLFL
     NULL, 0, pad_camera_test, "I", "OPD2404 trigger live camera capture (1=front, 2=rear, 10=rear stream, 11=front stream)");
 
 static int
+pad_camera_focus SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_camera_get_focus || !opd2404_camera_set_focus) {
+        return ENODEV;
+    }
+    int pos = opd2404_camera_get_focus();
+    int error = sysctl_handle_int(oidp, &pos, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    return opd2404_camera_set_focus(pos);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_camera_focus, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_camera_focus, "I", "OPD2404 rear camera GT9772 VCM focus (-1=auto CDAF, 0..1023=manual)");
+
+static int
+pad_camera_torch SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_camera_get_torch || !opd2404_camera_set_torch) {
+        return ENODEV;
+    }
+    int pct = opd2404_camera_get_torch();
+    int error = sysctl_handle_int(oidp, &pct, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    return opd2404_camera_set_torch(pct);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_camera_torch, "I", "OPD2404 PM8550 rear LED torch brightness (0..100%)");
+
+static int
+pad_pencil_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    if (!opd2404_pencil_report || !opd2404_pencil_report(text, sizeof(text))) {
+        strlcpy(text, "pending\n", sizeof(text));
+    }
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_pencil_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_pencil_status, "A", "OPD2404 CPS8601 stylus wireless charger status");
+
+static int
+pad_sensors_status SYSCTL_HANDLER_ARGS
+{
+    char text[2048];
+    if (!opd2404_sensors_report || !opd2404_sensors_report(text, sizeof(text))) {
+        strlcpy(text, "pending\n", sizeof(text));
+    }
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_sensors_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_sensors_status, "A", "OPD2404 ADSP SSC/SEE sensors and Hall lid status");
+
+static int
+pad_hall_sleep SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_sensors_get_hall_sleep || !opd2404_sensors_set_hall_sleep) {
+        return ENODEV;
+    }
+    int en = opd2404_sensors_get_hall_sleep();
+    int error = sysctl_handle_int(oidp, &en, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    opd2404_sensors_set_hall_sleep(en);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_hall_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_hall_sleep, "I", "OPD2404 Hall magnetic cover auto display sleep/wake (0/1)");
+
+static int
+pad_haptics_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    if (!opd2404_haptics_report || !opd2404_haptics_report(text, sizeof(text))) {
+        strlcpy(text, "pending\n", sizeof(text));
+    }
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_haptics_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_haptics_status, "A", "OPD2404 PM8550B high-voltage LRA haptics status");
+
+static int
+pad_haptics_pulse SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_haptics_pulse) {
+        return ENODEV;
+    }
+    int pct = 0;
+    int error = sysctl_handle_int(oidp, &pct, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    int rc = opd2404_haptics_pulse(pct);
+    return rc == 0 ? 0 : (rc < 0 ? -rc : EIO);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_haptics_pulse, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_haptics_pulse, "I", "OPD2404 PM8550B LRA haptics pulse test (0=stop, 1..100=strength %, root only)");
+
+static int
+pad_smc_status SYSCTL_HANDLER_ARGS
+{
+    char text[512];
+    if (!opd2404_smc_report || !opd2404_smc_report(text, sizeof(text))) {
+        strlcpy(text, "pending\n", sizeof(text));
+    }
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_smc_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_smc_status, "A", "OPD2404 AppleSMC battery/thermal keys and unknown-key telemetry");
+
+static int
+pad_keepawake SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_keepawake_get || !opd2404_keepawake_set) {
+        return ENODEV;
+    }
+    int en = opd2404_keepawake_get();
+    int error = sysctl_handle_int(oidp, &en, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    opd2404_keepawake_set(en);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_keepawake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_keepawake, "I", "OPD2404 keep-awake assertion toggle (0/1)");
+
+static int
+pad_display_sleep SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_gop_asleep || !opd2404_display_sleep_request) {
+        return ENODEV;
+    }
+    int asleep = opd2404_gop_asleep() ? 1 : 0;
+    int error = sysctl_handle_int(oidp, &asleep, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    opd2404_display_sleep_request(asleep != 0);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_display_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_display_sleep, "I", "OPD2404 display sleep state (0=awake, 1=asleep)");
+
+static int
 pad_camera_frame SYSCTL_HANDLER_ARGS
 {
     if (!opd2404_camera_snapshot_buf) {
@@ -300,6 +490,56 @@ pad_usb_role SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_usb_role, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, pad_usb_role, "I", "OPD2404 USB role override (0=auto, 1=device, 2=host, 3=off)");
+
+static int
+pad_usb_otg SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_usb_otg_get_enable || !opd2404_usb_otg_set_enable) {
+        return ENODEV;
+    }
+    int en = opd2404_usb_otg_get_enable();
+    int error = sysctl_handle_int(oidp, &en, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    return opd2404_usb_otg_set_enable(en);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_usb_otg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_usb_otg, "I", "OPD2404 Type-C OTG/DRP enable (0=sink-only, 1=DRP/OTG)");
+
+static int
+pad_dp_status SYSCTL_HANDLER_ARGS
+{
+    char text[2048];
+    if (!opd2404_dp_report || !opd2404_dp_report(text, sizeof(text))) {
+        strlcpy(text, "pending\n", sizeof(text));
+    }
+    return SYSCTL_OUT(req, text, strlen(text) + 1);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_dp_status, "A", "OPD2404 DisplayPort AltMode controller status");
+
+static int
+pad_dp_ctrl SYSCTL_HANDLER_ARGS
+{
+    if (!opd2404_dp_get_control || !opd2404_dp_set_control) {
+        return ENODEV;
+    }
+    int cmd = opd2404_dp_get_control();
+    int error = sysctl_handle_int(oidp, &cmd, 0, req);
+    if (error || !req->newptr) {
+        return error;
+    }
+    if (proc_suser(current_proc()) != 0) {
+        return EPERM;
+    }
+    return opd2404_dp_set_control(cmd) == 0 ? 0 : EINVAL;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dp_ctrl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dp_ctrl, "I", "OPD2404 DisplayPort control (root only)");
 
 static int
 pad_charger_status SYSCTL_HANDLER_ARGS
@@ -379,7 +619,7 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_button_inject, CTLTYPE_INT | CTLFLAG_RW | CTL
 static int
 pad_watchdog_status SYSCTL_HANDLER_ARGS
 {
-    char text[512];
+    char text[768];
     if (!opd2404_watchdog_report || !opd2404_watchdog_report(text, sizeof(text))) {
         strlcpy(text, "pending\n", sizeof(text));
     }
@@ -414,7 +654,7 @@ pad_watchdog_test SYSCTL_HANDLER_ARGS
     return rc == 0 ? 0 : EINVAL;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_watchdog_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, pad_watchdog_test, "I", "OPD2404 watchdog test (1=28s Bark IRQ, 2=dump+PSCI reset, 3=16s per-CPU timer WDT, root only)");
+    NULL, 0, pad_watchdog_test, "I", "OPD2404 watchdog test (1=Bark/PMIC, 2=PADBTPAN+reset, 3=16s timer WDT, 4=10s pure PMIC HW WDT, 5=3s safe S1 bark check, root only)");
 
 static int
 pad_gpu_fault_reset SYSCTL_HANDLER_ARGS
@@ -565,6 +805,8 @@ int opd2404_panel_active_hz = 120;
 int opd2404_panel_auto_hz = 0;
 uint32_t opd2404_panel_hz_switches = 0;
 uint32_t opd2404_dpu_detach_stats[52];
+int opd2404_dpu_ubwc_scanout = 2;
+uint32_t opd2404_dpu_ubwc_flips = 0;
 extern int opd2404_panel_set_hz(int hz) __attribute__((weak_import));
 
 static int
@@ -755,6 +997,20 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
     NULL, 0, pad_dpu_regs_status, "A", "OPD2404 DPU boot vs live hardware register dump");
 
 static int
+pad_dpu_ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS
+{
+    int requested = 0, changed = 0;
+    int active = __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED);
+    const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
+    if (error || !changed) return error;
+    if (requested < 0 || requested > 2) return EINVAL;
+    __atomic_store_n(&opd2404_dpu_ubwc_scanout, requested, __ATOMIC_RELAXED);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_ubwc_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_ubwc_scanout_sysctl, "I", "Enable OPD2404 DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)");
+
+static int
 pad_timed_present_sysctl SYSCTL_HANDLER_ARGS
 {
     int requested = 0, changed = 0;
@@ -928,11 +1184,29 @@ pad_halt_restart(unsigned int type)
 {
     switch (type) {
     case kPEHaltCPU:
+        if (opd2404_pmic_wdt_disable) {
+            opd2404_pmic_wdt_disable();
+        }
         return (int32_t)pad_psci_system_off();
     case kPERestartCPU:
     case kPEPanicRestartCPU:
     case kPEPanicRestartCPUNoCallouts:
-        return (int32_t)pad_psci_system_reset();
+        if (opd2404_pmic_wdt_arm_emergency) {
+            opd2404_pmic_wdt_arm_emergency(8);
+        }
+        if (opd2404_sdi_disable_atomic) {
+            opd2404_sdi_disable_atomic();
+        }
+        {
+            const int32_t rc = (int32_t)pad_psci_system_reset();
+            if (opd2404_pmic_wdt_arm_emergency) {
+                opd2404_pmic_wdt_arm_emergency(2);
+            }
+            if (opd2404_pmic_sw_hard_reset) {
+                opd2404_pmic_sw_hard_reset();
+            }
+            return rc;
+        }
     default:
         return -1;
     }

@@ -6,7 +6,7 @@
 enum PadBatteryField { Online, Status, Present, Capacity, Voltage, Current, Charge, Temperature,
                        UsbVoltage, UsbCurrent, UsbLimit, Full, UsbMax, ChargerEnabled, Health, ChargeType,
                        AdapterType, DesignCapacity, UsbVoltageMax, AdapterSubtype, VbusCollapse,
-                       BatteryVoltageMax, FieldCount };
+                       BatteryVoltageMax, TypecCcOrientation, CidStatus, TypecMode, FieldCount };
 struct PadBatteryReading {
     uint32_t valid;
     int32_t value[FieldCount];

@@ -1,5 +1,5 @@
---- a/ShengEthernet.cpp	2026-11-24 20:08:01.301514719 +0900
-+++ b/ShengEthernet.cpp	2026-11-24 20:08:01.302814716 +0900
+--- a/ShengEthernet.cpp	2026-11-22 03:47:39.883604064 +0900
++++ b/ShengEthernet.cpp	2026-12-10 15:34:52.388939293 +0900
 @@ -30,6 +30,8 @@
  #include <IOKit/network/IOEthernetController.h>
  #include <IOKit/network/IOEthernetInterface.h>
@@ -66,11 +66,6 @@
 -    IOReturn enable(IONetworkInterface *) override {
 -        enabled = true;
 -        link(!gWifiOutput || gWifiLink);
--        return kIOReturnSuccess;
--    }
--    IOReturn disable(IONetworkInterface *) override {
--        enabled = false;
--        setLinkStatus(kIONetworkLinkValid, nullptr);
 +    bool configureInterface(IONetworkInterface *net) override {
 +        return IOEthernetController::configureInterface(net) &&
 +               net->configureOutputPullModel(0) == kIOReturnSuccess;
@@ -135,16 +130,10 @@
 +        IORecursiveLockUnlock(packetLock);
          return kIOReturnSuccess;
      }
--    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
--    // as a controller with no carrier does.
--    UInt32 outputPacket(mbuf_t packet, void *) override {
--        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
--        freePacket(packet);
--        return kIOReturnOutputDropped;
--    }
--    void link(bool up) {
--        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
--        else setLinkStatus(kIONetworkLinkValid, nullptr);
+-    IOReturn disable(IONetworkInterface *) override {
+-        enabled = false;
+-        setLinkStatus(kIONetworkLinkValid, nullptr);
+-        return kIOReturnSuccess;
 +    void resumeOutput() {
 +        IORecursiveLockLock(packetLock);
 +        if (interface) interface->signalOutputThread();
@@ -159,7 +148,17 @@
 +            net->registerService();
 +            net->release();
 +        }
-+    }
+     }
+-    // To the WiFi module's queue once it attached (it takes the frame in every case); before that consumed and counted as dropped,
+-    // as a controller with no carrier does.
+-    UInt32 outputPacket(mbuf_t packet, void *) override {
+-        if (int (*output)(mbuf_t) = gWifiOutput) {output(packet); return kIOReturnOutputSuccess;}
+-        freePacket(packet);
+-        return kIOReturnOutputDropped;
+-    }
+-    void link(bool up) {
+-        if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+-        else setLinkStatus(kIONetworkLinkValid, nullptr);
 +    ifnet_t bsdIfnet() const {
 +        IORecursiveLockLock(packetLock);
 +        ifnet_t result = interface ? interface->getIfnet() : nullptr;
@@ -182,10 +181,11 @@
      OSDictionary *media = OSDictionary::withCapacity(1);
      // An IEEE 802.11 medium, as the interface's SIOCGIFMEDIA answer (the family answers from this dictionary).
      IONetworkMedium *auto1g = IONetworkMedium::medium(IOMediumType(kIOMediumIEEE80211Auto), 1000ULL * 1000 * 1000);
-@@ -278,7 +373,13 @@
+@@ -278,16 +373,34 @@
      setProperty("IOBuiltin", true);
      setProperty("IOClassNameOverride", "IO80211Controller");
      if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
++    setSelectedMedium(medium);
 +    IONetworkData *data = interface->getNetworkData(kIONetworkStatsKey);
 +    if (data && data->getSize() == sizeof(IONetworkStats))
 +        packetStats = static_cast<IONetworkStats *>(const_cast<void *>(data->getBuffer()));
@@ -194,9 +194,11 @@
      interface->setProperty("IO80211InterfaceRole", "Infrastructure");
 +    interface->setProperty("CaihongWiFiOutputPull", true);
      // The daemons whose profiles allow the original Wi-Fi user client and that open this one.
-     interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
+-    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd");
++    interface->setProperty("NativeSandboxGrantProcess", "airportd,sharingd,wifivelocityd,wifip2pd");
      interface->registerService();
-@@ -287,7 +388,18 @@
+     return true;
+ }
  
  void ShengEthernet::stop(IOService *provider)
  {
@@ -216,7 +218,7 @@
      IOEthernetController::stop(provider);
  }
  
-@@ -303,16 +415,28 @@
+@@ -303,16 +416,28 @@
      sheng_ethernet_static_init();
      if (OSMetaClass::postModLoad(handle)) {sheng_ethernet_state = -3; thread_terminate(current_thread());}
      ShengEthernet *controller = OSTypeAlloc(ShengEthernet);
@@ -251,7 +253,7 @@
      OSSafeReleaseNULL(controller);
      thread_terminate(current_thread());
  }
-@@ -326,19 +450,18 @@
+@@ -326,19 +451,18 @@
  {
      ShengEthernet *controller = gController;
      if (!controller || !output) return false;
@@ -274,7 +276,7 @@
  }
  // The interface's ifnet: none until the network configuration has named the interface (IONetworkStack attaches it then).
  extern "C" ifnet_t sheng_ethernet_ifnet(void)
-@@ -347,6 +470,20 @@
+@@ -347,6 +471,20 @@
      return controller ? controller->bsdIfnet() : nullptr;
  }
  

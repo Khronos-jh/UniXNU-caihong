@@ -1136,7 +1136,7 @@ void coverd_bt_on_wired_attached(const char *cover_mac) {
             }
         });
         IOBluetoothDevice *dev = find_iobt_cover(cover_mac);
-        if (dev) {
+        if (dev && [dev isConnected]) {
             [dev closeConnection];
         }
     }

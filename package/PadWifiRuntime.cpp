@@ -28,11 +28,25 @@ extern "C" void nwk_nw_wifi_rx_state(char *, int);
 extern "C" void nwk_nw_wifi_ring_state(char *, int);
 extern "C" void opd2404_wifi_notify_link_lost(int) __attribute__((weak_import));
 extern "C" bool opd2404_wifi_retrain_pci(void) __attribute__((weak_import));
+extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 
 namespace {
+constexpr uint32_t kPcie0DbiBase = 0x60000000u;
+constexpr uint32_t kMsiAddrLo = 0x820u;
+constexpr uint32_t kMsiAddrHi = 0x824u;
+constexpr uint32_t kMsiEnable0 = 0x828u;
+constexpr uint32_t kMsiMask0 = 0x82cu;
+constexpr uint32_t kMsiStatus0 = 0x830u;
+constexpr uint32_t kMsiSpi = 141u;
+
 volatile uint32_t *gCfg;
+volatile uint32_t *gMsiDbi;
 volatile uint32_t *bootRegs;
 unsigned bhiOffset;
+volatile uint32_t gMsiCount, gMsiBits;
+bool gMsiLineAttached, gMsiStorm;
+int gMsiAttachRc = -1;
 unsigned runtimeStage, logGeneration, dpSnapGen;
 unsigned wakePending, wakeSignals, idlePolls, activePolls;
 unsigned linkedShortTimeouts, linkedLongTimeouts;
@@ -115,6 +129,69 @@ unsigned waitForRadio(unsigned maxMs) {
         return 0;
     }
     return thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT ? ms : 0;
+}
+
+void msiIrq(void *) {
+    if (!gMsiDbi) {
+        if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
+        return;
+    }
+    const uint32_t status = gMsiDbi[kMsiStatus0 / 4];
+    if (status == 0xffffffffu) {
+        // Link/DBI read fault: mask SPI 141 permanently and fall back to polling.
+        if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
+        gMsiAttached = false;
+        gMsiStorm = true;
+        sheng_wifi_wake();
+        return;
+    }
+    if (status) {
+        gMsiDbi[kMsiStatus0 / 4] = status;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    __atomic_add_fetch(&gMsiCount, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_or(&gMsiBits, status, __ATOMIC_RELAXED);
+    if (status) __atomic_fetch_or(&gMsiPending, status, __ATOMIC_RELEASE);
+    static uint32_t empty;
+    empty = status ? 0u : empty + 1u;
+    if (empty > 100000u) {
+        gMsiDbi[kMsiEnable0 / 4] = 0u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (armcpu_spi_mask) armcpu_spi_mask(32u + kMsiSpi, true);
+        gMsiAttached = false;
+        gMsiStorm = true;
+    }
+    sheng_wifi_wake();
+}
+
+void msiProgramAndAttach() {
+    uint32_t enableMsi = 1u;
+    PE_parse_boot_argn("wifi-msi", &enableMsi, sizeof(enableMsi));
+    if (!enableMsi || !gMsiDbi || gMsiStorm) return;
+    gMsiDbi[kMsiAddrLo / 4] = static_cast<uint32_t>(gArena.iova);
+    gMsiDbi[kMsiAddrHi / 4] = static_cast<uint32_t>(gArena.iova >> 32);
+    gMsiDbi[kMsiMask0 / 4] = 0u;
+    gMsiDbi[kMsiEnable0 / 4] = 0xffffffffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!gMsiLineAttached) {
+        if (!armcpu_spi_attach) {
+            gMsiAttachRc = -78;
+            return;
+        }
+        gMsiAttachRc = armcpu_spi_attach(32u + kMsiSpi, false, msiIrq, nullptr, nullptr, nullptr);
+        gMsiLineAttached = (gMsiAttachRc == 0);
+    }
+}
+
+void maybeActivateMsiMode() {
+    if (!gMsiAttached && gMsiLineAttached && !gMsiStorm &&
+        __atomic_load_n(&gMsiCount, __ATOMIC_ACQUIRE) >= 4u) {
+        gMsiAttached = true;
+        nw_wifi_irq_mode(1);
+        native_wifi_logf(6, "wifi: DWC iMSI SPI %u active (count=%u bits=0x%x)",
+                         kMsiSpi, __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED),
+                         __atomic_load_n(&gMsiBits, __ATOMIC_RELAXED));
+    }
 }
 }
 extern "C" void opd2404_wifi_dhcp(bool out, unsigned type, bool hasAddress) {
@@ -199,7 +276,8 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         "OPD2404 ath12k: stage=%u start=%d driver=%u err=%d scans=%u bss=%u frames=%u station=%u dma_kib=%u fail=%u ee=%x bhi=%x gfsr=%x fsr=%x far=%x:%08x control=%llu:%llu result=%d freq=%u dispatch=%llu:%llu op=%u:%u"
         " ioctl=%u userclient=%u api_scans=%u assoc_ok=%u assoc_err=%u assoc_errno=%d wakes=%u idle_polls=%u active_polls=%u country_ok=%u country_err=%u country_len=%u"
         " linked_short=%u linked_long=%u dhcp_request=%u dhcp_renew_rebind=%u dhcp_ack=%u dhcp_nak=%u"
-        " last_renew_ms=%llu last_ack_ms=%llu input_handed=%u input_accounted=%llu input_stalls=%u stall_rec=%u boot_retries=%u\n"
+        " last_renew_ms=%llu last_ack_ms=%llu input_handed=%u input_accounted=%llu input_stalls=%u stall_rec=%u boot_retries=%u"
+        " msi=(att=%u mode=%u cnt=%u bits=%#x rc=%d storm=%u)\n"
         "OPD2404 ath12k dp: rx=[%s] tx=[%s] ring=[%s] link=[%s]\n"
         "%s%s"
         "OPD2404 ath12k startup: %s\n", stage, runtimeResult, nw_wifi_stats.stage, nw_wifi_stats.last_err,
@@ -223,6 +301,10 @@ static unsigned formatWifiReport(char *text, size_t room, bool consumeLogs, unsi
         __atomic_load_n(&inputStalls, __ATOMIC_RELAXED),
         __atomic_load_n(&stallRecoveries, __ATOMIC_RELAXED),
         __atomic_load_n(&bootRetries, __ATOMIC_RELAXED),
+        gMsiLineAttached ? 1u : 0u, gMsiAttached ? 1u : 0u,
+        __atomic_load_n(&gMsiCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&gMsiBits, __ATOMIC_RELAXED),
+        gMsiAttachRc, gMsiStorm ? 1u : 0u,
         rx, tx, ring, link, failDump, stallDump, message);
     if (n <= 0 || size_t(n) >= room) return 0;
     unsigned used = n;
@@ -266,11 +348,16 @@ extern "C" void opd2404_wifi_start() {
         auto *mapping = region ? region->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
         OSSafeReleaseNULL(region); return mapping;
     };
+    OSSharedPtr<IOMemoryMap> dbi(map(kPcie0DbiBase, 0x1000), OSNoRetain);
     OSSharedPtr<IOMemoryMap> config(map(0x60100000, 0x1000), OSNoRetain);
     OSSharedPtr<IOMemoryMap> bar(map(0x60400000, 0x200000), OSNoRetain);
     if (!config || !bar) {
         IOLog("OPD2404 ath12k: failed to map PCIe config/BAR0\n");
         return;
+    }
+    if (dbi) {
+        dbi->retain();
+        gMsiDbi = reinterpret_cast<volatile uint32_t *>(dbi->getVirtualAddress());
     }
     gCfg = reinterpret_cast<volatile uint32_t *>(config->getVirtualAddress());
     auto *registers = reinterpret_cast<volatile uint32_t *>(bar->getVirtualAddress());
@@ -333,6 +420,7 @@ extern "C" void opd2404_wifi_start() {
             continue;
         }
         board.msi_cap = gMsiCap;
+        gMsiAttached = false;
         nw_wifi_stats.stage = 0;
         nw_wifi_stats.last_err = 0;
         setStage(3);
@@ -397,7 +485,9 @@ extern "C" void opd2404_wifi_start() {
     unsigned stallStage = 0;
     uint64_t stallDeadline = 0;
     int prevResult = 0;
+    msiProgramAndAttach();
     for (;;) {
+        maybeActivateMsiMode();
         const int busy = nw_wifi_step();
         if (published) {
             const uint64_t nowSnap = pNow();
@@ -472,8 +562,8 @@ extern "C" void opd2404_wifi_start() {
             if (published) nw_wifi_status_get(&station);
             const bool idle = published && (station.state == NW_STA_IDLE || station.state == NW_STA_OFF);
             const bool linked = published && station.state == NW_STA_UP;
-            unsigned maxMs = idle ? 4 : 1;
-            if (linked || idle) {
+            unsigned maxMs = gMsiAttached ? 250u : (idle ? 4u : 1u);
+            if (!gMsiAttached && (linked || idle)) {
                 const unsigned wake = __atomic_load_n(&wakeSignals, __ATOMIC_RELAXED);
                 const uint64_t now = pNow();
                 if (!quietSince || wake != lastWake || quietState != station.state) quietSince = now;

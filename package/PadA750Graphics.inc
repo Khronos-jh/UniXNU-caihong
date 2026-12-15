@@ -25,7 +25,9 @@ extern "C" volatile uint32_t native_adreno_cp_aperture[4], native_adreno_table_s
 extern "C" volatile uint32_t native_adreno_bo_memory[8], native_adreno_view_diag[6], native_adreno_table_pages[4], native_adreno_kernel_alloc_fail[6];
 extern "C" volatile uint32_t native_adreno_map_fail[7][2], native_adreno_client_stats[5][6], native_adreno_method_stats[22][4];
 extern "C" { volatile uint32_t native_gpu_dcvs[15]; }
-extern "C" uint64_t opd2404_cache_ranges[4], opd2404_read_worker[2], opd2404_snooped_imports[3], opd2404_read_clean_bytes[2];
+extern "C" uint64_t opd2404_cache_ranges[4], opd2404_read_worker[2], opd2404_snooped_imports[3], opd2404_read_clean_bytes[2], opd2404_private_noncoh[2];
+extern "C" volatile uint32_t pad_slab_pool_stats[8], pad_smmu_large_stats[4];
+extern "C" void padInitA750SlabPool(void);
 #ifdef XNU_PAD_A750_SCOPED_IMPORTS
 extern "C" uint64_t opd2404_scoped_maintenance[4];
 #endif
@@ -51,6 +53,8 @@ static bool padSerializeCacheMaint(void *, void *, OSSerialize *serializer)
         {"SnoopedBytes", __atomic_load_n(&opd2404_snooped_imports[1], __ATOMIC_RELAXED)},
         {"ReadCleanRO", __atomic_load_n(&opd2404_read_clean_bytes[0], __ATOMIC_RELAXED)},
         {"ReadCleanRW", __atomic_load_n(&opd2404_read_clean_bytes[1], __ATOMIC_RELAXED)},
+        {"PrivateNonCohMaps", __atomic_load_n(&opd2404_private_noncoh[0], __ATOMIC_RELAXED)},
+        {"PrivateNonCohBytes", __atomic_load_n(&opd2404_private_noncoh[1], __ATOMIC_RELAXED)},
 #ifdef XNU_PAD_A750_SCOPED_IMPORTS
         {"ScopedPublishCalls", __atomic_load_n(&opd2404_scoped_maintenance[0], __ATOMIC_RELAXED)},
         {"ScopedPublishSkipped", __atomic_load_n(&opd2404_scoped_maintenance[1], __ATOMIC_RELAXED)},
@@ -116,6 +120,18 @@ static bool padSerializeGpuMemory(void *, void *, OSSerialize *serializer)
         {"MethodBoMapCalls", native_adreno_method_stats[NativeAdrenoMethodBoMap][0]},
         {"MethodBoMapFails", native_adreno_method_stats[NativeAdrenoMethodBoMap][1]},
         {"MethodBoCpuMapFails", native_adreno_method_stats[NativeAdrenoMethodBoCpuMap][1]},
+        {"SlabPoolSlabs", pad_slab_pool_stats[0]},
+        {"SlabPoolFree2M", pad_slab_pool_stats[1]},
+        {"SlabPoolSplit", pad_slab_pool_stats[2]},
+        {"SlabPoolFree64K", pad_slab_pool_stats[3]},
+        {"SlabPoolAllocs", pad_slab_pool_stats[4]},
+        {"SlabPoolRuns2M", pad_slab_pool_stats[5]},
+        {"SlabPoolRuns64K", pad_slab_pool_stats[6]},
+        {"SlabPoolFallbacks", pad_slab_pool_stats[7]},
+        {"SmmuL2BlocksMapped", pad_smmu_large_stats[0]},
+        {"SmmuL2BlocksUnmapped", pad_smmu_large_stats[1]},
+        {"SmmuL3Contig64K", pad_smmu_large_stats[2]},
+        {"SmmuL2FallbackL3", pad_smmu_large_stats[3]},
     };
     OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(sizeof(fields) / sizeof(fields[0])), OSNoRetain);
     if (!sample) return false;
@@ -129,6 +145,10 @@ static bool padSerializeGpuMemory(void *, void *, OSSerialize *serializer)
 static constexpr unsigned kPadA750GpuSpi = 332;
 static bool padA750GraphicsLive;
 static unsigned padA750GraphicsReady;
+static volatile uint32_t padA750ResetInProgress;
+static volatile uint32_t padA750DcvsInGx;
+static void padWriteGpuHangTrace(uint32_t completed);
+extern "C" volatile uint64_t armcpu_wdt_gpu_reset_cnt __attribute__((weak_import));
 static char padA750GraphicsReport[190];
 static NativeAdrenoSubmit padA750Submit;
 static NativeAdrenoTimer padA750Timer;
@@ -149,6 +169,10 @@ static volatile uint32_t padA750GpuIrqStormMasked;
 
 static void padA750GpuInterrupt(void *cookie)
 {
+    if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) {
+        (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+        return;
+    }
     const bool ifpc = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0;
     if (ifpc) {
         // Hold GMU keepalive and wait for AHB fence open (matching Linux a6xx_irq)
@@ -236,42 +260,76 @@ static IOReturn padRestartA750Gpu(void *, NativeAdrenoRing *ring, uint32_t compl
     if (ring != &padA750CpRing || !padA750HfiHealthy() ||
         __atomic_load_n(&padA750SmmuGlobalFault, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
+
+    // 1. Persist pre-reset GPU hang diagnostics to UFS sector 254 BEFORE touching
+    //    any GX register so root cause survives even if RBBM_SW_RESET wedges the bus.
+    padWriteGpuHangTrace(completed);
+
+    // 2. Arm Layer 1 6-second hardware timer watchdog guard and quiesce concurrent
+    //    GX MMIO readers (DCVS ALWAYS_COUNT, block counters, and SPI 332 IRQ).
+    if (&armcpu_wdt_gpu_reset_cnt) {
+        uint64_t nowCnt = 0;
+        __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(nowCnt));
+        __atomic_store_n(&armcpu_wdt_gpu_reset_cnt, nowCnt ? nowCnt : 1ULL, __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&padA750ResetInProgress, 1u, __ATOMIC_SEQ_CST);
+    (void)armcpu_spi_mask(kPadA750GpuSpi, true);
+    for (unsigned wait = 0; wait < 500u && __atomic_load_n(&padA750DcvsInGx, __ATOMIC_ACQUIRE) != 0u; ++wait) {
+        IODelay(100);
+    }
+
+    auto finishReset = [&](IOReturn rc) {
+        if (rc == kIOReturnSuccess) {
+            __atomic_store_n(&padA750ResetInProgress, 0u, __ATOMIC_RELEASE);
+            (void)armcpu_spi_mask(kPadA750GpuSpi, false);
+        } else {
+            // Keep SPI 332 masked on failure; Layer 3 watchdog will dump PADBTPAN and reset.
+            __atomic_store_n(&padA750ResetInProgress, 0u, __ATOMIC_RELEASE);
+        }
+        if (&armcpu_wdt_gpu_reset_cnt) {
+            __atomic_store_n(&armcpu_wdt_gpu_reset_cnt, 0ULL, __ATOMIC_RELEASE);
+        }
+        return rc;
+    };
+
     const bool hadIfpc = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0;
     if (hadIfpc) {
         if (!padA750OobGpuSet())
-            return kIOReturnNotReady;
+            return finishReset(kIOReturnNotReady);
         // Permanently hold OOB_GPU after a GX RBBM_SW_RESET: resetting GX/CP out from
         // under GMU while HFI_FEATURE_IFPC is active desynchronizes GMU's IFPC state machine,
         // causing GMU to lock AHB_FENCE_CTRL closed on the next collapse. Keeping OOB_GPU
         // held after crash recovery guarantees safe post-hang operation without wedging GMU.
         __atomic_store_n(&padA750IfpcActive, 0u, __ATOMIC_RELEASE);
+    } else if (!padA750GxAwakeRaw()) {
+        return finishReset(kIOReturnNotReady);
     }
-    auto restoreIfpc = [&](IOReturn rc) {
-        return rc;
-    };
     auto &io = padA750GmuDevice.io;
     auto *context = NativeAdrenoGpuContextObject();
     uint32_t readback;
     if (!context || padWriteA750Cp(&io, PAD_CP_RBBM_INT_0_MASK, 0) ||
         padWriteA750Cp(&io, PAD_CP_CP_SQE_CNTL, 3) || io.barrier(io.cookie))
-        return restoreIfpc(kIOReturnIOError);
+        return finishReset(kIOReturnIOError);
     const auto drained = ring->busHalt(true, 100000);
     if (drained)
-        return restoreIfpc(drained);
+        return finishReset(drained);
     __atomic_add_fetch(&padBlockEpoch, uint64_t(1), __ATOMIC_ACQ_REL);
     if (padWriteA750Cp(&io, PAD_CP_RBBM_SW_RESET_CMD, 1) ||
         padReadA750Cp(&io, PAD_CP_RBBM_SW_RESET_CMD, &readback))
-        return restoreIfpc(kIOReturnIOError);
+        return finishReset(kIOReturnIOError);
     IODelay(100);
     if (padWriteA750Cp(&io, PAD_CP_RBBM_SW_RESET_CMD, 0) ||
         padReadA750Cp(&io, PAD_CP_RBBM_SW_RESET_CMD, &readback))
-        return restoreIfpc(kIOReturnIOError);
+        return finishReset(kIOReturnIOError);
+    IODelay(10);
+    if (!padA750GxAwakeRaw())
+        return finishReset(kIOReturnNotReady);
     if (context->writeTtbr0(context->vm()->ttbr0()))
-        return restoreIfpc(kIOReturnIOError);
+        return finishReset(kIOReturnIOError);
     __atomic_store_n(&padA750GpuContextFault, 0, __ATOMIC_RELEASE);
     PadA750CpObservation cp{};
     if (const auto started = padInitializeA750Cp(cp, true, completed))
-        return restoreIfpc(started);
+        return finishReset(started);
 
     // The already authenticated ZAP remains loaded outside the GX reset.
     uint32_t mode[2]{};
@@ -279,8 +337,8 @@ static IOReturn padRestartA750Gpu(void *, NativeAdrenoRing *ring, uint32_t compl
         ring->idle(&padA750RingClock, 20000) ||
         padWriteA750Cp(&io, PAD_CP_RBBM_INT_CLEAR_CMD, PAD_CP_A750_GPU_IRQ_MASK) ||
         padWriteA750Cp(&io, PAD_CP_RBBM_INT_0_MASK, PAD_CP_A750_GPU_IRQ_MASK) || io.barrier(io.cookie))
-        return restoreIfpc(kIOReturnIOError);
-    return restoreIfpc(kIOReturnSuccess);
+        return finishReset(kIOReturnIOError);
+    return finishReset(kIOReturnSuccess);
 }
 
 #include "PadA750Coherence.inc"
@@ -311,7 +369,12 @@ static IOReturn padPublishA750Graphics(unsigned &stage, uint32_t &irq)
     OSSharedPtr<IOService> accelerator(native_adreno_accelerator_allocate(), OSNoRetain);
     if (!accelerator || !accelerator->init() ||
         !accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal") ||
-        !accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice"))
+        !accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice") ||
+        !accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer") ||
+        !accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer") ||
+        !accelerator->setProperty("IOMatchCategory", "IOAccelerator") ||
+        !accelerator->setProperty("model", "Qualcomm Adreno 750") ||
+        !accelerator->setProperty("gpu-core-count", 6u, 32u))
         return kIOReturnNoResources;
 
     if (auto *timing = OSSerializer::forTarget(nullptr, padSerializeGpuTiming)) {
@@ -369,8 +432,10 @@ static IOReturn padPublishA750Graphics(unsigned &stage, uint32_t &irq)
     // from the CPU mapping choice in Params. Only publish it after the live
     // GPU saw dirty CPU stores and the CPU saw the fenced GPU stores.
     if (__atomic_load_n(&padCoherenceStage, __ATOMIC_ACQUIRE) == 3 &&
-        native_adreno_owned_coherent && native_adreno_io_coherent)
+        native_adreno_owned_coherent && native_adreno_io_coherent) {
         padA750GraphicsInfo.flags |= NativeAdrenoDeviceCachedCoherent;
+        padInitA750SlabPool();
+    }
     native_gpu_dcvs[1] = 1;      // Lowest original GX point acknowledged during HFI.
     auto status = armcpu_spi_attach(kPadA750GpuSpi, false, padA750GpuInterrupt, &io, &irq, nullptr);
     if (status || (irq & 7) != 3)

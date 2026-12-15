@@ -357,7 +357,38 @@ struct CameraState {
     uint32_t arcAddr[4]{};    // mxc, mmcx, mx, MM1
     uint32_t arcNom[4]{};
     uint32_t mm0Addr = 0;
-    uint32_t ldoAddr[5]{};    // ldob4, ldob16, ldog2, ldoi2, ldoi3
+    uint32_t ldoAddr[6]{};    // ldob4, ldob16, ldog2, ldoi2, ldoi3, ldob9 (cam_vaf)
+    bool     afPresent = false;
+    int32_t  afRc = -1;
+    uint8_t  afSid = 0;
+    uint8_t  afId = 0;
+    uint8_t  afCtl = 0;
+    uint16_t afTarget = 360u; // stock lce_sc1320cs.bin hyperfocal/infinity DAC code (0..1023)
+    uint16_t afReadback = 0;
+    uint32_t afIrq = 0;
+    // Closed-loop contrast-detection autofocus (CDAF) state for Rear SC1320CS + GT9772
+    uint32_t afAutoMode = 1u;     // 1=auto CDAF, 0=manual override
+    uint32_t afCdafState = 0u;    // 0=idle, 1=coarse, 2=fine, 3=locked
+    uint16_t afCdafPos = 120u;
+    uint16_t afCdafBestPos = 360u;
+    uint16_t afCdafFineEnd = 424u;
+    uint32_t afCdafBestSharp = 0u;
+    uint32_t afCdafCurSharp = 0u;
+    uint32_t afCdafLockSharp = 0u;
+    uint32_t afCdafSettle = 0u;
+    uint32_t afCdafDropFrames = 0u;
+    uint32_t afCdafSweeps = 0u;
+    uint32_t afCdafLastSeq = 0u;
+    // PM8550 SPMI Rear Flash LED / Torch (qcom,pm8350c-flash-led @ SID 1, 0xee00, PPID 0x1ee)
+    bool     torchPresent = false;
+    int32_t  torchApid = -1;
+    uint8_t  torchType = 0;
+    uint8_t  torchSubtype = 0;
+    uint8_t  torchRev = 0;
+    uint8_t  torchPct = 0;
+    uint8_t  torchChanEn = 0;
+    uint8_t  torchSt1 = 0;
+    uint8_t  torchSt2 = 0;
     Window   gcc, camcc, cpas, camnoc, cci0, csiphy1, csiphy4, ifeLite0, rsc, smmu;
     Window   gpio[8]; // 113,114,115,116,104,7,101,82
     OSSharedPtr<IOBufferMemoryDescriptor> dmaDesc[2];
@@ -432,10 +463,13 @@ static bool loadCmdDb()
             }
             gCam.rpmhMask |= (1u << i);
         }
-        static const char *const kLdoNames[5] = {"ldob4", "ldob16", "ldog2", "ldoi2", "ldoi3"};
-        for (unsigned i = 0; i < 5 && ok; ++i) {
+        static const char *const kLdoNames[6] = {"ldob4", "ldob16", "ldog2", "ldoi2", "ldoi3", "ldob9"};
+        for (unsigned i = 0; i < 6 && ok; ++i) {
             QcomRpmhResource res = {};
-            if (qcom_cmd_db_find(db, kCmdDbSize, kLdoNames[i], &res)) { ok = false; break; }
+            if (qcom_cmd_db_find(db, kCmdDbSize, kLdoNames[i], &res)) {
+                if (i < 5) { ok = false; break; }
+                continue;
+            }
             gCam.ldoAddr[i] = res.address;
             gCam.rpmhMask |= (1u << (4u + i));
         }
@@ -848,6 +882,353 @@ static int32_t cciWrite16(unsigned master, uint8_t sid7, uint16_t regAddr, uint8
     return (st & rptBit) ? 0 : -ETIMEDOUT;
 }
 
+static int32_t cciRead8(unsigned master, uint8_t sid7, uint8_t regAddr, uint8_t *outBuf, uint32_t nbytes, uint32_t *outIrq)
+{
+    if (master > 1 || nbytes == 0 || nbytes > 3) return -EINVAL;
+    const uint32_t q = 1u;
+    const uint32_t qoff = master * 0x200u + q * 0x100u;
+    const uint32_t rdDoneBit = (master == 0) ? 0x00000001u : 0x00001000u;
+    const uint32_t errMask   = (master == 0) ? 0x18000ee6u : 0x60ee6000u;
+
+    wr(gCam.cci0, kCciIrqClear0, 0xffffffffu);
+    wr(gCam.cci0, kCciIrqClear1, 0xffffffffu);
+    wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdLock);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdSetParam | (uint32_t(sid7) << 4) | (3u << 16));
+    const uint32_t addrCmd = (kCciCmdWriteDisableP | (1u << 4)) | (uint32_t(regAddr) << 8);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, addrCmd);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdRead | (nbytes << 4));
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdUnlock);
+
+    const uint32_t cnt = rd(gCam.cci0, kCciQ0CurCnt + qoff);
+    wr(gCam.cci0, kCciQ0ExecCnt + qoff, cnt);
+    wr(gCam.cci0, kCciQueueStart, 1u << (master * 2u + q));
+
+    uint32_t st = 0;
+    for (unsigned i = 0; i < 5000; ++i) {
+        st = rd(gCam.cci0, kCciIrqStatus0);
+        if (st & (rdDoneBit | errMask)) break;
+        IODelay(10);
+    }
+    if (outIrq) *outIrq = st;
+    wr(gCam.cci0, kCciIrqClear0, st);
+    wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+
+    if (st & errMask) {
+        wr(gCam.cci0, kCciHaltReq, 1u << master);
+        IODelay(500);
+        wr(gCam.cci0, kCciResetCmd, (master == 0) ? 0x3f1u : 0x3f001u);
+        IODelay(500);
+        wr(gCam.cci0, kCciIrqClear0, 0xffffffffu);
+        wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+        return -EIO;
+    }
+    if (!(st & rdDoneBit)) return -ETIMEDOUT;
+
+    const uint32_t lvl = rd(gCam.cci0, kCciM0ReadBufLvl + master * 0x100u);
+    if (lvl == 0) return -ENODATA;
+    const uint32_t word = rd(gCam.cci0, kCciM0ReadData + master * 0x100u);
+    for (uint32_t i = 0; i < nbytes; ++i)
+        outBuf[i] = uint8_t((word >> ((i + 1u) * 8u)) & 0xffu);
+    return 0;
+}
+
+static int32_t cciWrite8(unsigned master, uint8_t sid7, uint8_t regAddr, uint8_t val)
+{
+    if (master > 1) return -EINVAL;
+    const uint32_t q = 0u;
+    const uint32_t qoff = master * 0x200u + q * 0x100u;
+    const uint32_t rptBit  = (master == 0) ? 0x00000010u : 0x00010000u;
+    const uint32_t errMask = (master == 0) ? 0x18000ee6u : 0x60ee6000u;
+
+    wr(gCam.cci0, kCciIrqClear0, 0xffffffffu);
+    wr(gCam.cci0, kCciIrqClear1, 0xffffffffu);
+    wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdLock);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdSetParam | (uint32_t(sid7) << 4) | (3u << 16));
+    const uint32_t wrCmd = (kCciCmdWrite | (2u << 4)) |
+                           (uint32_t(regAddr) << 8) |
+                           (uint32_t(val) << 16);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, wrCmd);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdReport | (1u << 8) | (1u << 9));
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdUnlock);
+
+    const uint32_t cnt = rd(gCam.cci0, kCciQ0CurCnt + qoff);
+    wr(gCam.cci0, kCciQ0ExecCnt + qoff, cnt);
+    wr(gCam.cci0, kCciQueueStart, 1u << (master * 2u + q));
+
+    uint32_t st = 0;
+    for (unsigned i = 0; i < 5000; ++i) {
+        st = rd(gCam.cci0, kCciIrqStatus0);
+        if (st & (rptBit | errMask)) break;
+        IODelay(10);
+    }
+    wr(gCam.cci0, kCciIrqClear0, st);
+    wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+
+    if (st & errMask) {
+        wr(gCam.cci0, kCciHaltReq, 1u << master);
+        IODelay(500);
+        wr(gCam.cci0, kCciResetCmd, (master == 0) ? 0x3f1u : 0x3f001u);
+        IODelay(500);
+        wr(gCam.cci0, kCciIrqClear0, 0xffffffffu);
+        wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+        return -EIO;
+    }
+    return (st & rptBit) ? 0 : -ETIMEDOUT;
+}
+
+static int32_t cciWrite8_16(unsigned master, uint8_t sid7, uint8_t regAddr, uint16_t valBe)
+{
+    if (master > 1) return -EINVAL;
+    const uint32_t q = 0u;
+    const uint32_t qoff = master * 0x200u + q * 0x100u;
+    const uint32_t rptBit  = (master == 0) ? 0x00000010u : 0x00010000u;
+    const uint32_t errMask = (master == 0) ? 0x18000ee6u : 0x60ee6000u;
+
+    wr(gCam.cci0, kCciIrqClear0, 0xffffffffu);
+    wr(gCam.cci0, kCciIrqClear1, 0xffffffffu);
+    wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdLock);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdSetParam | (uint32_t(sid7) << 4) | (3u << 16));
+    const uint32_t wrCmd = (kCciCmdWrite | (3u << 4)) |
+                           (uint32_t(regAddr) << 8) |
+                           (uint32_t((valBe >> 8) & 0xffu) << 16) |
+                           (uint32_t(valBe & 0xffu) << 24);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, wrCmd);
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdReport | (1u << 8) | (1u << 9));
+    wr(gCam.cci0, kCciQ0LoadData + qoff, kCciCmdUnlock);
+
+    const uint32_t cnt = rd(gCam.cci0, kCciQ0CurCnt + qoff);
+    wr(gCam.cci0, kCciQ0ExecCnt + qoff, cnt);
+    wr(gCam.cci0, kCciQueueStart, 1u << (master * 2u + q));
+
+    uint32_t st = 0;
+    for (unsigned i = 0; i < 5000; ++i) {
+        st = rd(gCam.cci0, kCciIrqStatus0);
+        if (st & (rptBit | errMask)) break;
+        IODelay(10);
+    }
+    wr(gCam.cci0, kCciIrqClear0, st);
+    wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+
+    if (st & errMask) {
+        wr(gCam.cci0, kCciHaltReq, 1u << master);
+        IODelay(500);
+        wr(gCam.cci0, kCciResetCmd, (master == 0) ? 0x3f1u : 0x3f001u);
+        IODelay(500);
+        wr(gCam.cci0, kCciIrqClear0, 0xffffffffu);
+        wr(gCam.cci0, kCciIrqGlobalClr, 1u);
+        return -EIO;
+    }
+    return (st & rptBit) ? 0 : -ETIMEDOUT;
+}
+
+static int32_t afApplyPosLocked(uint16_t pos)
+{
+    if (!gCam.afPresent || !gCam.afSid) return -ENODEV;
+    if (pos > 1023u) pos = 1023u;
+    // Giantec GT9772/DW9800 10-bit VCM DAC: atomic 2-byte big-endian write to reg 0x03/0x04.
+    const int32_t rc = cciWrite8_16(1u, gCam.afSid, 0x03u, pos & 0x03ffu);
+    if (rc == 0) {
+        gCam.afTarget = pos;
+        uint8_t msb = 0, lsb = 0;
+        if (cciRead8(1u, gCam.afSid, 0x03u, &msb, 1u, nullptr) == 0 &&
+            cciRead8(1u, gCam.afSid, 0x04u, &lsb, 1u, nullptr) == 0) {
+            gCam.afReadback = (uint16_t(msb & 0x03u) << 8) | lsb;
+        }
+    }
+    return rc;
+}
+
+static void afProbeAndInitLocked()
+{
+    // Giantec GT9772 VCM actuator on CCI0 M1 (8-bit 0x18 -> 7-bit 0x0c, alt GT9772H 0x1c -> 0x0e).
+    static const uint8_t kCandidates[] = { 0x0cu, 0x0eu, 0x18u };
+    uint8_t sidFound = 0;
+    uint8_t idVal = 0;
+    int32_t lastRc = -ENODEV;
+    uint32_t lastIrq = 0;
+    if (gCam.afPresent && gCam.afSid) {
+        sidFound = gCam.afSid;
+        lastRc = cciRead8(1u, sidFound, 0x00u, &idVal, 1u, &lastIrq);
+    } else {
+        for (uint8_t sid : kCandidates) {
+            uint8_t v = 0;
+            uint32_t irq = 0;
+            const int32_t rc = cciRead8(1u, sid, 0x00u, &v, 1u, &irq);
+            lastRc = rc;
+            lastIrq = irq;
+            if (rc == 0) {
+                sidFound = sid;
+                idVal = v;
+                break;
+            }
+        }
+    }
+    gCam.afRc = lastRc;
+    gCam.afIrq = lastIrq;
+    if (lastRc != 0 || !sidFound) return;
+    gCam.afSid = sidFound;
+    gCam.afId = idVal;
+    gCam.afPresent = true;
+    // Exact OPD2404 GT9772 init sequence from stock lce_sc1320cs.bin:
+    //   0xED = 0xAB (unlock Giantec advanced/AAC register mode)
+    //   0x02 = 0x02 (PD=0, RING/AAC enable) -> wait T_OPR (12 ms)
+    //   0x06 = 0x64 (AAC mode), 0x07 = 0x6F (VCM resonance freq), 0x08 = 0x01 (prescaler)
+    (void)cciWrite8(1u, sidFound, 0xedu, 0xabu);
+    (void)cciWrite8(1u, sidFound, 0x02u, 0x02u);
+    IOSleep(12);
+    (void)cciWrite8(1u, sidFound, 0x06u, 0x64u);
+    (void)cciWrite8(1u, sidFound, 0x07u, 0x6fu);
+    (void)cciWrite8(1u, sidFound, 0x08u, 0x01u);
+    (void)cciRead8(1u, sidFound, 0x02u, &gCam.afCtl, 1u, nullptr);
+    (void)afApplyPosLocked(gCam.afTarget);
+}
+
+// PM8550 SPMI 4-channel Flash LED (qcom,pm8350c-flash-led @ SID 1, 0xee00, PPID 0x1ee)
+// Register offsets verified against Linux mainline drivers/leds/flash/leds-qcom-flash.c (mvflash_4ch_regs):
+//   0x00=REV, 0x04=TYPE(0x18), 0x05=SUBTYPE(0x07=4ch), 0x06=STATUS1, 0x07=STATUS2,
+//   0x3e+ch=CHAN_TIMER, 0x42+ch=ITARGET, 0x46=MODULE_EN(bit7), 0x49=IRESOLUTION(bit[ch]=1->5mA),
+//   0x4a+ch=CHAN_STROBE(0=SW), 0x4e=CHAN_EN(bit[ch]).
+// OPD2404 stock FDT qcom,camera-flash1 uses torch_0 (ch0) and torch_1 (ch1).
+struct FlashSpmi {
+    Window core, cnfg, obs, chn;
+    int apid = -1;
+};
+
+static inline uint32_t flashSpmiCmd(uint8_t op, uint8_t reg)
+{
+    return (uint32_t(op) << 27) | (uint32_t(reg) << 4);
+}
+
+static bool flashSpmiWait(volatile uint32_t *ch)
+{
+    for (unsigned i = 0; i < 100; ++i) {
+        const uint32_t st = ch[2];
+        if (st) return st == 1u;
+        IODelay(10);
+    }
+    return false;
+}
+
+static bool flashSpmiRead(const FlashSpmi &s, uint8_t reg, uint8_t *out)
+{
+    volatile uint32_t *ch = s.obs.va + (0x20u * uint32_t(s.apid)) / 4u;
+    ch[0] = flashSpmiCmd(1u, reg);
+    if (!flashSpmiWait(ch)) return false;
+    *out = uint8_t(ch[6]);
+    return true;
+}
+
+static bool flashSpmiWrite(const FlashSpmi &s, uint8_t reg, uint8_t val)
+{
+    volatile uint32_t *ch = s.chn.va + (0x1000u * uint32_t(s.apid)) / 4u;
+    ch[4] = val;
+    barrier();
+    ch[0] = flashSpmiCmd(0u, reg);
+    return flashSpmiWait(ch);
+}
+
+static bool flashSpmiOpen(FlashSpmi &s)
+{
+    if (!mapWindow(s.core, 0x0c400000ULL, 0x3000u) || !mapWindow(s.cnfg, 0x0c42d000ULL, 0x2000u)) {
+        unmapWindow(s.core);
+        unmapWindow(s.cnfg);
+        return false;
+    }
+    const uint32_t count = s.core.va[0x4u / 4u] & 0x7ffu;
+    for (uint32_t i = 0; i < count && i < 1024u; ++i) {
+        const uint32_t map = s.core.va[(0x2000u + 4u * i) / 4u];
+        if (((map >> 8) & 0xfffu) != 0x1eeu) continue; // PM8550 SID 1, base 0xee00
+        const int owner = int(s.cnfg.va[i] & 7u);
+        if (s.apid < 0 || owner == 0) s.apid = int(i);
+    }
+    if (s.apid < 0 ||
+        !mapWindow(s.obs, 0x0c440000ULL, 0x20u * uint32_t(s.apid + 1)) ||
+        !mapWindow(s.chn, 0x0c500000ULL, 0x1000u * uint32_t(s.apid + 1))) {
+        unmapWindow(s.core);
+        unmapWindow(s.cnfg);
+        unmapWindow(s.obs);
+        unmapWindow(s.chn);
+        return false;
+    }
+    return true;
+}
+
+static void flashSpmiClose(FlashSpmi &s)
+{
+    unmapWindow(s.core);
+    unmapWindow(s.cnfg);
+    unmapWindow(s.obs);
+    unmapWindow(s.chn);
+}
+
+static void torchProbeLocked()
+{
+    FlashSpmi s{};
+    if (!flashSpmiOpen(s)) return;
+    gCam.torchApid = s.apid;
+    uint8_t type = 0, sub = 0, rev = 0, st1 = 0, st2 = 0, en = 0;
+    if (flashSpmiRead(s, 0x04u, &type) && flashSpmiRead(s, 0x05u, &sub)) {
+        (void)flashSpmiRead(s, 0x00u, &rev);
+        (void)flashSpmiRead(s, 0x06u, &st1);
+        (void)flashSpmiRead(s, 0x07u, &st2);
+        (void)flashSpmiRead(s, 0x4eu, &en);
+        gCam.torchType = type;
+        gCam.torchSubtype = sub;
+        gCam.torchRev = rev;
+        gCam.torchSt1 = st1;
+        gCam.torchSt2 = st2;
+        gCam.torchChanEn = en;
+        gCam.torchPresent = (type == 0x18u && sub == 0x07u);
+    }
+    flashSpmiClose(s);
+}
+
+static int torchSetPctLocked(int pct)
+{
+    if (pct < 0 || pct > 100) return EINVAL;
+    if (!gCam.torchPresent) {
+        torchProbeLocked();
+        if (!gCam.torchPresent) return ENODEV;
+    }
+    FlashSpmi s{};
+    if (!flashSpmiOpen(s)) return EIO;
+    bool ok = true;
+    if (pct == 0) {
+        ok = flashSpmiWrite(s, 0x4eu, 0x00u) && // CHAN_EN = 0
+             flashSpmiWrite(s, 0x46u, 0x00u);   // MODULE_EN = 0
+    } else {
+        // Safe continuous torch ceiling: 5 mA resolution, 1..20 steps = 5..100 mA per channel (10..200 mA total)
+        uint8_t code = uint8_t((pct * 20 + 99) / 100);
+        if (code < 1u) code = 1u;
+        if (code > 20u) code = 20u;
+        // Disable channels before reconfiguring current/resolution
+        ok = flashSpmiWrite(s, 0x4eu, 0x00u) &&
+             flashSpmiWrite(s, 0x49u, 0x03u) && // IRESOLUTION: ch0+ch1 = 5 mA/step
+             flashSpmiWrite(s, 0x3eu, 0x00u) && // CHAN_TIMER ch0: off (torch mode)
+             flashSpmiWrite(s, 0x3fu, 0x00u) && // CHAN_TIMER ch1: off (torch mode)
+             flashSpmiWrite(s, 0x4au, 0x00u) && // CHAN_STROBE ch0: SW_STROBE
+             flashSpmiWrite(s, 0x4bu, 0x00u) && // CHAN_STROBE ch1: SW_STROBE
+             flashSpmiWrite(s, 0x42u, code)  && // ITARGET ch0
+             flashSpmiWrite(s, 0x43u, code)  && // ITARGET ch1
+             flashSpmiWrite(s, 0x46u, 0x80u) && // MODULE_EN = 1
+             flashSpmiWrite(s, 0x4eu, 0x03u);   // CHAN_EN = ch0 | ch1
+    }
+    if (ok) {
+        gCam.torchPct = uint8_t(pct);
+        (void)flashSpmiRead(s, 0x4eu, &gCam.torchChanEn);
+        (void)flashSpmiRead(s, 0x06u, &gCam.torchSt1);
+        (void)flashSpmiRead(s, 0x07u, &gCam.torchSt2);
+    }
+    flashSpmiClose(s);
+    return ok ? 0 : EIO;
+}
+
 static uint32_t cciWriteTable(unsigned master, uint8_t sid7, const CamRegWrite *tbl, size_t count)
 {
     uint32_t fails = 0;
@@ -1019,6 +1400,7 @@ static bool powerSensors(bool on, bool withCsiphyLdos)
         if (!setVrmLdo(gCam.ldoAddr[1], 2800u, true)) return false; // ldob16 VANA
         IOSleep(2);
         if (!setVrmLdo(gCam.ldoAddr[2], 1200u, true)) return false; // ldog2 VDIG
+        if (gCam.ldoAddr[5]) (void)setVrmLdo(gCam.ldoAddr[5], 2800u, true); // ldob9 cam_vaf (GT9772)
         IOSleep(2);
         setGpioOut(5, true);
         setGpioOut(7, true);
@@ -1038,6 +1420,7 @@ static bool powerSensors(bool on, bool withCsiphyLdos)
         setGpioOut(7, false);
         IOSleep(2);
         (void)setVrmLdo(gCam.ldoAddr[2], 0, false);
+        if (gCam.ldoAddr[5]) (void)setVrmLdo(gCam.ldoAddr[5], 0, false); // ldob9 cam_vaf off
         IOSleep(1);
         (void)setVrmLdo(gCam.ldoAddr[1], 0, false);
         IOSleep(1);
@@ -1396,6 +1779,10 @@ static void debayerRaw10ToYuy2(const uint8_t *raw, uint32_t srcW, uint32_t srcH,
     uint64_t sumR = 0, sumG = 0, sumB = 0;
     uint32_t statN = 0;
     uint32_t yMin = 255u, yMax = 0u;
+    // Central 50% ROI gradient sharpness metric for Rear CDAF autofocus
+    const bool measureSharp = (gCam.streamCamIdx == kOpdCamRear);
+    uint64_t sharpSum = 0;
+    uint32_t sharpN = 0;
 
     for (uint32_t oy = 0; oy < kOpdCamOutHeight; ++oy) {
         const uint32_t sy = (yOff + (oy * cropH) / kOpdCamOutHeight) & ~1u;
@@ -1403,6 +1790,8 @@ static void debayerRaw10ToYuy2(const uint8_t *raw, uint32_t srcW, uint32_t srcH,
         const uint8_t *row1 = row0 + stride;
         uint8_t *out = dstYuy2 + size_t(oy) * kOpdCamOutWidth * 2u;
         const bool sampleRow = ((oy & 15u) == 0u);
+        const bool sharpRow = measureSharp && (oy >= 180u && oy < 540u) && ((oy & 3u) == 0u);
+        int32_t prevG = -1;
 
         for (uint32_t ox = 0; ox < kOpdCamOutWidth; ox += 2u) {
             int32_t r2[2], g2[2], b2[2];
@@ -1422,6 +1811,15 @@ static void debayerRaw10ToYuy2(const uint8_t *raw, uint32_t srcW, uint32_t srcH,
                     sumG += uint32_t(gVal);
                     sumB += uint32_t(bVal);
                     ++statN;
+                }
+                if (sharpRow && k == 0 && ox >= 320u && ox < 960u && ((ox & 3u) == 0u)) {
+                    if (prevG >= 0) {
+                        int32_t dg = gVal - prevG;
+                        if (dg < 0) dg = -dg;
+                        sharpSum += uint32_t(dg * dg);
+                        ++sharpN;
+                    }
+                    prevG = gVal;
                 }
 
                 r2[k] = kGammaLut[clampU8((rVal * int32_t(rGain)) >> 8)];
@@ -1493,6 +1891,90 @@ static void debayerRaw10ToYuy2(const uint8_t *raw, uint32_t srcW, uint32_t srcH,
         if (gCam.streamGainCode > 1024u) gCam.streamGainCode = 1024u;
         if (gCam.ispGain > 768u) gCam.ispGain = 768u;
     }
+    if (measureSharp && sharpN > 64u) {
+        // Normalize gradient energy by pixel count (scaled x16 for resolution)
+        const uint32_t normSharp = uint32_t((sharpSum * 16ULL) / sharpN);
+        __atomic_store_n(&gCam.afCdafCurSharp, normSharp, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&gCam.afCdafLastSeq, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static void rearCdafStep(uint32_t *seenSharpSeq)
+{
+    if (!gCam.afPresent || !__atomic_load_n(&gCam.afAutoMode, __ATOMIC_ACQUIRE)) return;
+    const uint32_t sseq = __atomic_load_n(&gCam.afCdafLastSeq, __ATOMIC_ACQUIRE);
+    if (sseq == *seenSharpSeq) return;
+    *seenSharpSeq = sseq;
+
+    if (gCam.afCdafSettle > 0u) {
+        --gCam.afCdafSettle;
+        return;
+    }
+
+    const uint32_t sharp = __atomic_load_n(&gCam.afCdafCurSharp, __ATOMIC_ACQUIRE);
+    if (gCam.afCdafState == 0u) {
+        // Kick off coarse focus sweep across GT9772 usable range (120..760 step 64)
+        gCam.afCdafState = 1u;
+        gCam.afCdafPos = 120u;
+        gCam.afCdafBestPos = gCam.afTarget;
+        gCam.afCdafBestSharp = 0u;
+        gCam.afCdafDropFrames = 0u;
+        ++gCam.afCdafSweeps;
+        (void)afApplyPosLocked(gCam.afCdafPos);
+        gCam.afCdafSettle = 2u;
+        return;
+    }
+
+    if (gCam.afCdafState == 1u) {
+        if (sharp >= gCam.afCdafBestSharp) {
+            gCam.afCdafBestSharp = sharp;
+            gCam.afCdafBestPos = gCam.afCdafPos;
+        }
+        if (gCam.afCdafPos + 64u <= 760u) {
+            gCam.afCdafPos += 64u;
+            (void)afApplyPosLocked(gCam.afCdafPos);
+            gCam.afCdafSettle = 1u;
+        } else {
+            // Transition to fine sweep around coarse peak (+/- 64 step 16)
+            gCam.afCdafState = 2u;
+            gCam.afCdafPos = (gCam.afCdafBestPos > 120u + 64u) ? uint16_t(gCam.afCdafBestPos - 64u) : 120u;
+            gCam.afCdafFineEnd = (gCam.afCdafBestPos + 64u <= 824u) ? uint16_t(gCam.afCdafBestPos + 64u) : 824u;
+            (void)afApplyPosLocked(gCam.afCdafPos);
+            gCam.afCdafSettle = 2u;
+        }
+        return;
+    }
+
+    if (gCam.afCdafState == 2u) {
+        if (sharp > gCam.afCdafBestSharp) {
+            gCam.afCdafBestSharp = sharp;
+            gCam.afCdafBestPos = gCam.afCdafPos;
+        }
+        if (gCam.afCdafPos + 16u <= gCam.afCdafFineEnd) {
+            gCam.afCdafPos += 16u;
+            (void)afApplyPosLocked(gCam.afCdafPos);
+            gCam.afCdafSettle = 1u;
+        } else {
+            // Lock at peak sharpness position
+            gCam.afCdafState = 3u;
+            gCam.afCdafLockSharp = gCam.afCdafBestSharp;
+            gCam.afCdafDropFrames = 0u;
+            (void)afApplyPosLocked(gCam.afCdafBestPos);
+            gCam.afCdafSettle = 3u;
+        }
+        return;
+    }
+
+    // Locked state: monitor for significant focus defocus (>30% sharpness drop for 10 frames)
+    if (gCam.afCdafLockSharp > 64u && sharp * 10u < gCam.afCdafLockSharp * 7u) {
+        if (++gCam.afCdafDropFrames >= 10u) {
+            gCam.afCdafState = 0u; // re-trigger full CDAF sweep
+            gCam.afCdafDropFrames = 0u;
+        }
+    } else {
+        gCam.afCdafDropFrames = 0u;
+        if (sharp > gCam.afCdafLockSharp) gCam.afCdafLockSharp = sharp;
+    }
 }
 
 static void streamCaptureLoop(void *, wait_result_t)
@@ -1501,6 +1983,7 @@ static void streamCaptureLoop(void *, wait_result_t)
     uint32_t lastAppliedExp = gCam.streamExpLines;
     uint32_t lastAppliedGain = gCam.streamGainCode;
     uint32_t frameTick = 0;
+    uint32_t seenSharpSeq = __atomic_load_n(&gCam.afCdafLastSeq, __ATOMIC_ACQUIRE);
     const bool rear = (gCam.streamCamIdx == kOpdCamRear);
     const unsigned master = rear ? 1u : 0u;
     const uint8_t sid7 = rear ? 0x36u : 0x10u;
@@ -1542,6 +2025,7 @@ static void streamCaptureLoop(void *, wait_result_t)
                     lastAppliedGain = wantGain;
                 }
             }
+            if (rear) rearCdafStep(&seenSharpSeq);
         } else if (rdiIrq & 0x10u) {
             // SOF without prior EOF: re-arm RUP/AUP for current slot
             const uint64_t curPa = gCam.dmaPa[writeSlot];
@@ -1581,6 +2065,10 @@ static bool bringUpSubsysForProbe()
     gCam.rearRc = cciRead16(1, 0x36u, 0x3107u, idBuf, 2, &gCam.rearIrq);
     if (gCam.rearRc == 0) gCam.rearId = (uint32_t(idBuf[0]) << 8) | idBuf[1];
     gCam.rearPresent = (gCam.rearRc == 0 && gCam.rearId == 0xc658u);
+    // Probe Rear GT9772 VCM autofocus actuator on Master 1 (cam_vaf ldob9 2.8V is active)
+    afProbeAndInitLocked();
+    // Probe PM8550 SPMI Flash LED / Torch controller (SID 1, 0xee00)
+    torchProbeLocked();
 
     // Pre-configure Apps SMMU bypass + two independent 10 MiB ping-pong DMA buffers at boot
     // while physical memory is unfragmented, so on-demand camera opens never fail after long uptime.
@@ -1720,6 +2208,12 @@ extern "C" int opd2404_camera_stream_open(uint32_t camIdx)
     const unsigned master = rear ? 1u : 0u;
     const uint8_t sid7 = rear ? 0x36u : 0x10u;
     if (rear) {
+        afProbeAndInitLocked();
+        if (__atomic_load_n(&gCam.afAutoMode, __ATOMIC_ACQUIRE)) {
+            gCam.afCdafState = 0u;
+            gCam.afCdafSettle = 3u; // let AE settle 3 frames before sweeping focus
+            gCam.afCdafDropFrames = 0u;
+        }
         (void)cciWriteTable(master, sid7, kSc1320csInit, sizeof(kSc1320csInit) / sizeof(kSc1320csInit[0]));
         (void)cciWriteTable(master, sid7, kSc1320csMode1920x1080, sizeof(kSc1320csMode1920x1080) / sizeof(kSc1320csMode1920x1080[0]));
         applySmartSensAe(true, master, sid7, gCam.streamExpLines, gCam.streamGainCode);
@@ -1843,6 +2337,57 @@ extern "C" const void *opd2404_camera_snapshot_buf(size_t *outLen)
     return gCam.snapYuy2;
 }
 
+extern "C" int opd2404_camera_get_focus(void)
+{
+    return static_cast<int>(gCam.afTarget);
+}
+
+extern "C" int opd2404_camera_set_focus(int pos)
+{
+    if (pos < -1 || pos > 1023) return EINVAL;
+    if (!gCam.lock) return ENODEV;
+    IOLockLock(gCam.lock);
+    if (pos == -1) {
+        __atomic_store_n(&gCam.afAutoMode, 1u, __ATOMIC_RELEASE);
+        gCam.afCdafState = 0u;
+        gCam.afCdafSettle = 1u;
+        gCam.afCdafDropFrames = 0u;
+        IOLockUnlock(gCam.lock);
+        return 0;
+    }
+    __atomic_store_n(&gCam.afAutoMode, 0u, __ATOMIC_RELEASE);
+    gCam.afTarget = static_cast<uint16_t>(pos);
+    int rc = 0;
+    if (gCam.streamActive && gCam.streamCamIdx == kOpdCamRear && gCam.afPresent) {
+        rc = (afApplyPosLocked(gCam.afTarget) == 0) ? 0 : EIO;
+    } else if (gCam.afPresent) {
+        // Momentarily power VAF/VIO on CCI0 M1 to move the lens and verify hardware latch.
+        if (ensureSubsysReady() && powerSensors(true, false)) {
+            afProbeAndInitLocked();
+            rc = (gCam.afReadback == gCam.afTarget) ? 0 : EIO;
+            (void)powerSensors(false, false);
+        } else {
+            rc = EIO;
+        }
+    }
+    IOLockUnlock(gCam.lock);
+    return rc;
+}
+
+extern "C" int opd2404_camera_get_torch(void)
+{
+    return int(gCam.torchPct);
+}
+
+extern "C" int opd2404_camera_set_torch(int pct)
+{
+    if (!gCam.lock) return ENODEV;
+    IOLockLock(gCam.lock);
+    const int rc = torchSetPctLocked(pct);
+    IOLockUnlock(gCam.lock);
+    return rc;
+}
+
 extern "C" size_t opd2404_camera_report(char *dst, size_t cap)
 {
     if (!dst || !cap) return 0;
@@ -1852,7 +2397,10 @@ extern "C" size_t opd2404_camera_report(char *dst, size_t cap)
         "gcc_axi=0x%x/0x%x qch=0x%x->0x%x(c=0x%x) noc_rcg=0x%x/0x%x noc_clk=0x%x/0x%x/0x%x aon=0x%x/0x%x "
         "cpas=0x%x cci0=0x%x csid_lite0=0x%x vfe_lite0=0x%x "
         "front_sc820cs=(rc=%d sid=0x%02x id=0x%04x irq=0x%x g7=0x%08x present=%u) "
-        "rear_sc1320cs=(rc=%d id=0x%04x irq=0x%x present=%u)\n"
+        "rear_sc1320cs=(rc=%d id=0x%04x irq=0x%x present=%u) "
+        "af_gt9772=(present=%u rc=%d sid=0x%02x id=0x%02x ctl=0x%02x pos=%u rb=%u irq=0x%x) "
+        "cdaf=(auto=%u st=%u best=%u sharp=%u/%u sweeps=%u) "
+        "torch=(present=%u apid=0x%x id=0x%02x/%02x pct=%u en=0x%02x st=0x%02x/%02x)\n"
         "stream: active=%u cam=%u seq=%u ok=%u exp=%u gain=0x%x awb=(%u,%u) rgb=(%u,%u,%u) y=(%u..%u)\n"
         "capture: rc=%d sens=%u %ux%u/%u pa=0x%llx wr_fail=%u sof=%u eof=%u bd=%u pkts=%u "
         "irq=(rx=0x%x rdi=0x%x bus=0x%x top=0x%x) meas=(0x%x,0x%x) "
@@ -1866,6 +2414,11 @@ extern "C" size_t opd2404_camera_report(char *dst, size_t cap)
         gCam.cpasVer, gCam.cciVer, gCam.csidLite0Ver, gCam.vfeLite0Ver,
         gCam.frontRc, gCam.frontSid, gCam.frontId, gCam.frontIrq, gCam.gpio7Diag, unsigned(gCam.frontPresent),
         gCam.rearRc, gCam.rearId, gCam.rearIrq, unsigned(gCam.rearPresent),
+        unsigned(gCam.afPresent), gCam.afRc, gCam.afSid, gCam.afId, gCam.afCtl, gCam.afTarget, gCam.afReadback, gCam.afIrq,
+        __atomic_load_n(&gCam.afAutoMode, __ATOMIC_RELAXED), gCam.afCdafState, gCam.afCdafBestPos,
+        __atomic_load_n(&gCam.afCdafCurSharp, __ATOMIC_RELAXED), gCam.afCdafLockSharp, gCam.afCdafSweeps,
+        unsigned(gCam.torchPresent), gCam.torchApid >= 0 ? unsigned(gCam.torchApid) : 0u,
+        gCam.torchType, gCam.torchSubtype, gCam.torchPct, gCam.torchChanEn, gCam.torchSt1, gCam.torchSt2,
         unsigned(gCam.streamActive), gCam.streamCamIdx, gCam.streamSeq, gCam.streamFramesOk,
         gCam.streamExpLines, gCam.streamGainCode, gCam.awbRGain, gCam.awbBGain,
         gCam.streamMeanR, gCam.streamMeanG, gCam.streamMeanB, gCam.streamYMin, gCam.streamYMax,

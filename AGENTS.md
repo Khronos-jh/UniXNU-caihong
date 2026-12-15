@@ -85,14 +85,28 @@ The active goal requires the actual macOS desktop on this tablet with native
 
 ## GPU change acceptance gate
 
-All future changes touching `drivers/PadNativeMetal/`, `package/PadA750*`,
-`package/PadDpu*`, or GPU/display/memory-coherence paths MUST pass the full
-on-device macOS acceptance checklist documented in
-`docs/gpu-acceptance-criteria.md` (desktop/Finder/Safari/Mission Control
+**Trigger rule (user-explicit only):** Do NOT automatically run the on-device
+acceptance test suite after code changes or builds. Run acceptance tests ONLY
+when the user explicitly instructs you to run them.
+
+When the user explicitly requests acceptance testing for changes touching
+`drivers/PadNativeMetal/`, `package/PadA750*`, `package/PadDpu*`, or
+GPU/display/memory-coherence paths, run the full on-device macOS acceptance
+checklist documented in `docs/gpu-acceptance-criteria.md` (desktop/Finder/Safari/Mission Control
 visual check before and after compute load, Cyberpunk 2077 `-benchmark` +
-gameplay screenshots, Geekbench 6.7.1 Metal 8/8 & CPU 16/16, `llama-bench`
+gameplay screenshots, 3DMark Steel Nomad Light & Wild Life Extreme + gameplay
+screenshots, Geekbench 6.7.1 Metal 8/8 & CPU 16/16, `llama-bench`
 Metal `fa=0`/`fa=1` & CPU, 7-Zip 1T/8T & kernel runtime sysctls, with
 `hw.opd2404_gpu_fault_reset == 0` and zero WindowServer CB completion errors).
+
+## Build version numbering policy
+
+Always use a single monotonically incrementing `vXXX` numeric version series
+(e.g. `v227`, `v228`, `v229`, ...) for all staged builds, verification
+directories, logs, and screenshots (`out/power-caihong/vXXX`,
+`out/vXXX-verify/`). Never reset numbering or create parallel sub-series such as
+`full-adapt-v*`. The current verified build is `v359` (continuing directly from
+historical `v226`..`v358`); the next build MUST be `v360`.
 
 ## Git / GitHub policy
 

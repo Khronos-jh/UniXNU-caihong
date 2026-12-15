@@ -247,6 +247,12 @@ pub mod attachment_flags {
     pub const HAS_STENCIL_ACTIONS: u32 = 1 << 4;
     pub const HAS_RESOLVE_TARGET: u32 = 1 << 5;
     pub const HAS_SEPARATE_STENCIL: u32 = 1 << 6;
+    pub const HAS_UBWC_SLICE: u32 = 1 << 7;
+    pub const HAS_EXPLICIT_UBWC: u32 = 1 << 8;
+    pub const EXPLICIT_UBWC_PITCH_SHIFT: u32 = 9;
+    pub const EXPLICIT_UBWC_PITCH_MASK: u32 = 0x7F;
+    pub const EXPLICIT_UBWC_LAYSZ_SHIFT: u32 = 16;
+    pub const EXPLICIT_UBWC_LAYSZ_MASK: u32 = 0xFFFF;
 }
 
 /// Inline flag bits for `CommandOpcode::SetDepthBias` (`inline_args[2]`).
@@ -270,6 +276,7 @@ pub mod viewport_flags {
 pub mod begin_pass_flags {
     pub const RASTER_ORDER_FEEDBACK: u64 = 1 << 0;
     pub const VISIBILITY_ACCUMULATE: u64 = 1 << 1;
+    pub const HAS_UAV_WRITES: u64 = 1 << 2;
 }
 
 /// Flag bits for `NmRenderPipelineLinkageExtPayload.flags` (P0-1 full 3D linkage & FS sysvals).
@@ -660,6 +667,30 @@ pub struct NmRenderPipelineExt2Payload {
     pub ext2_flags: u32,
     pub reserved0: u32,
     pub reserved1: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NmRenderPipelineBinningExtPayload {
+    pub binning_sds_va: u64,
+    pub binning_sds_dwords: u32,
+    pub binning_vs_dp_offset: u32,
+    pub binning_vs_dp_dwords: u32,
+    pub binning_vfd_attr_count: u32,
+    pub binning_vfd_dst_regid: [u16; 16],
+}
+
+impl Default for NmRenderPipelineBinningExtPayload {
+    fn default() -> Self {
+        Self {
+            binning_sds_va: 0,
+            binning_sds_dwords: 0,
+            binning_vs_dp_offset: 0,
+            binning_vs_dp_dwords: 0,
+            binning_vfd_attr_count: 0,
+            binning_vfd_dst_regid: [0x00FC; 16],
+        }
+    }
 }
 
 impl Default for NmRenderPipelineExt2Payload {

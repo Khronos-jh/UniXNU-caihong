@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+    static int padApiPowerTrampoline(void *owner, unsigned long ordinal)
+    {
+        return static_cast<int>(static_cast<NativeLegacyDisplay *>(owner)->setAPIPowerState(ordinal, nullptr));
+    }
+
     IOReturn setAPIPowerState(unsigned long ordinal, IOService *) override
     {
+        opd2404_register_gop_power_fn(&NativeLegacyDisplay::padApiPowerTrampoline);
         opd2404_note_gop_power_request(ordinal);
         if (ordinal > 1 || !logicalPM || !primary || !bootMapping)
             return kIOReturnUnsupported;
@@ -20,8 +26,9 @@
                 return kIOReturnNotReady;
             }
 #endif
-            // Apply the scanout state before changing LED output.
-            opd2404_note_gop_power_on(display);
+            // Only mark controller/panel power ON when waking; forcing them ON
+            // during ordinal==0 breaks macOS display sleep state transitions.
+            if (on) opd2404_note_gop_power_on(display);
             OriginalLegacyStateRequest state{0, on, 0, on, 1, {}};
             const IOReturn status = display->applyStateRequest(&state, false);
 #ifdef OPD2404_DIRECT_GOP

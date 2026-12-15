@@ -88,4 +88,7 @@ def native_bo_sources(adreno, compile_view):
         "(ppnum_t)(spans_[i].physical>>12)":
             "static_cast<ppnum_t>(spans_[i].physical >> kPadGpuCpuPageShift)",
     }, header)
-    return [cpu, memory, adreno / "NativeAdrenoPool.cpp"]
+    slab_pool = compile_view(adreno / "NativeAdrenoPool.cpp", {
+        (adreno / "NativeAdrenoPool.cpp").read_text(): '#include "PadA750SlabPool.inc"\n',
+    })
+    return [cpu, memory, slab_pool]

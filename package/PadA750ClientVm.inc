@@ -4,6 +4,7 @@
 
 static unsigned padA750ClientVmReady;
 static char padA750ClientVmReport[290];
+static uint32_t padA750GpuActlrBefore, padA750GpuActlr, padA750GpuMair0;
 static NativeAdrenoProcessVm *padA750CommissionClient;
 static NativeAdrenoMemory padA750ClientBo;
 #if defined(XNU_PAD_A750_GRAPHICS)
@@ -21,6 +22,14 @@ static IOReturn padPrepareA750ClientVm(PadA750GpuDmaObservation &seen)
         return faultIrq ? faultIrq : kIOReturnNotReady;
 
     seen.phase = 3;
+    // Program Qualcomm QSMMU-500 stock ACTLR=0x32b (CPRE + CMTLB + deep hardware TLB prefetcher)
+    // on disabled GPU Context Bank 0 before NativeAdrenoGpuContextBringup runs TLB sync and enables
+    // SCTLR.M (matching PadA750GpuDma.inc, PadA750GmuDma.inc, and stock sm8650.dtsi qcom,actlr).
+    constexpr uint32_t kGpuActlr = 0x32bu;
+    const uint32_t actlrBefore = read32(base, kPadA750GpuSctlr + 4);
+    __atomic_store_n(&padA750GpuActlrBefore, actlrBefore, __ATOMIC_RELEASE);
+    write32(base, kPadA750GpuSctlr + 4, kGpuActlr);
+    __asm__ volatile("dsb sy" ::: "memory");
     NativeAdrenoGmuContextReport report{};
     const auto status = NativeAdrenoGpuContextBringup(reinterpret_cast<volatile uint8_t *>(base),
         padA750GmuDmaMap->getLength(), 0, 2, 0, 0, 1, 1, nullptr, &report);
@@ -31,6 +40,18 @@ static IOReturn padPrepareA750ClientVm(PadA750GpuDmaObservation &seen)
     seen.streams.writes = report.route_writes;
     seen.streams.streams_verified = report.routes_verified;
     seen.actlr = read32(base, kPadA750GpuSctlr + 4);
+    if (!status && seen.actlr != kGpuActlr) {
+        write32(base, kPadA750GpuSctlr + 4, kGpuActlr);
+        __asm__ volatile("dsb sy" ::: "memory");
+        write32(base, kPadA750GpuSctlr + 0x618, 0u); // CB_TLBIALL
+        write32(base, kPadA750GpuSctlr + 0x7f0, UINT32_MAX); // CB_TLBSYNC
+        __asm__ volatile("dsb sy" ::: "memory");
+        for (unsigned i = 0; i < 1000 && (read32(base, kPadA750GpuSctlr + 0x7f4) & 1u); ++i)
+            IODelay(1);
+        seen.actlr = read32(base, kPadA750GpuSctlr + 4);
+    }
+    __atomic_store_n(&padA750GpuActlr, seen.actlr, __ATOMIC_RELEASE);
+    __atomic_store_n(&padA750GpuMair0, read32(base, kPadA750GpuSctlr + 0x38), __ATOMIC_RELEASE);
     if (status)
         return status;
     auto *context = NativeAdrenoGpuContextObject();

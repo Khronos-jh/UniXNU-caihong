@@ -101,7 +101,7 @@ pub struct LastUseFences {
 }
 
 impl LastUseFences {
-    #[inline]
+    #[inline(always)]
     pub fn record(&mut self, domain_key: u64, fence: NmFenceToken) {
         if let Some((dk, ref mut existing)) = self.first {
             if dk == domain_key {
@@ -124,7 +124,7 @@ impl LastUseFences {
             .or_insert(fence);
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn retain_unreached(&mut self, completed_fence: &NmFenceToken) {
         if let Some((_, f)) = self.first {
             if f.is_reached_by(completed_fence) {
@@ -168,6 +168,14 @@ impl LastUseFences {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExplicitUbwcMeta {
+    pub pixel_va: u64,
+    pub flag_va: u64,
+    pub flag_pitch: u32,
+    pub flag_layer_size: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedResource {
     pub descriptor: NmResourceDescriptor,
@@ -187,6 +195,8 @@ pub struct ManagedResource {
     /// Precomputed alias domain for O(1) hazard and aliasing queries.
     pub alias_domain: AliasDomain,
     pub aliasable: bool,
+    /// Explicit per-mip / per-slice UBWC 4.0 addresses for multi-mip (`TILE_ALL`) textures & views.
+    pub explicit_ubwc: Option<ExplicitUbwcMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,19 +259,22 @@ impl BindlessDescriptorPool {
         Ok(())
     }
 
-    /// Reclaim slots whose retirement fence has been reached.
+    /// Reclaim slots whose retirement fence has been reached (zero-alloc in-place).
     pub fn retire(&mut self, completed_fence: NmFenceToken) -> usize {
-        let mut reclaimed = 0usize;
-        let mut remaining = VecDeque::with_capacity(self.pending_retire.len());
-        while let Some((slot, fence)) = self.pending_retire.pop_front() {
-            if fence.is_reached_by(&completed_fence) {
-                self.free_list.push_back(slot);
-                reclaimed += 1;
-            } else {
-                remaining.push_back((slot, fence));
-            }
+        if self.pending_retire.is_empty() {
+            return 0;
         }
-        self.pending_retire = remaining;
+        let mut reclaimed = 0usize;
+        let free_list = &mut self.free_list;
+        self.pending_retire.retain(|&(slot, fence)| {
+            if fence.is_reached_by(&completed_fence) {
+                free_list.push_back(slot);
+                reclaimed += 1;
+                false
+            } else {
+                true
+            }
+        });
         reclaimed
     }
 
@@ -286,53 +299,60 @@ impl BindlessDescriptorPool {
 
 /// Rule 3: Explicit residency lease set (`useResource`, `useHeap`, indirect bindings)
 /// owned by an in-flight command batch until GPU completion retires it.
+///
+/// Stores live `(token, access_mask)` pairs in a dense `Vec` paired with a `(id, gen) -> idx`
+/// `FxHashMap` so `iter()` is always O(live_len) contiguous L1-cached memory instead of scanning
+/// sparse/pooled hashbrown control buckets across every commit/retire loop.
 #[derive(Debug, Default, Clone)]
 pub struct ResourceLeaseSet {
-    leases: FxHashMap<(u64, u32), (NmResourceToken, u32)>, // (token.id, token.generation) -> (token, access_mask)
+    entries: Vec<(NmResourceToken, u32)>,
+    index: FxHashMap<(u64, u32), u32>,
     tx_active: bool,
-    tx_undo: Vec<((u64, u32), Option<(NmResourceToken, u32)>)>,
-    /// R5: 4-slot MRU `(key, mask)` skip avoiding redundant FxHashMap lookups on repeated compute/draw buffers.
+    tx_entry_start: usize,
+    tx_undo: Vec<(u32, u32)>,
+    /// Direct-mapped 16-slot `(key, mask)` fast cache avoiding `FxHashMap` probes on repeated
+    /// vertex/constant/texture buffer bindings across draws (handles up to 16 active buffers in O(1)).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
-    recent: [((u64, u32), u32); 4],
-    recent_next: usize,
+    recent: [((u64, u32), u32); 16],
 }
 
 impl ResourceLeaseSet {
     pub fn with_capacity(lease_cap: usize, undo_cap: usize) -> Self {
         Self {
-            leases: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
+            entries: Vec::with_capacity(lease_cap),
+            index: FxHashMap::with_capacity_and_hasher(lease_cap, Default::default()),
             tx_active: false,
+            tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
-            recent: [((0, 0), 0); 4],
-            recent_next: 0,
+            recent: [((0, 0), 0); 16],
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn recent_slot(key: (u64, u32)) -> usize {
+        ((key.0 ^ (key.0 >> 4)) as usize) & 15
+    }
+
+    #[inline(always)]
     fn record_recent(&mut self, key: (u64, u32), mask: u32) {
-        if key.0 == 0 {
-            return;
+        if key.0 != 0 {
+            let slot = &mut self.recent[Self::recent_slot(key)];
+            *slot = (key, mask);
         }
-        for slot in &mut self.recent {
-            if slot.0 == key {
-                slot.1 |= mask;
-                return;
-            }
-        }
-        let idx = self.recent_next;
-        self.recent[idx] = (key, mask);
-        self.recent_next = (idx + 1) & 3;
     }
 
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.leases.capacity()
+        self.index.capacity().min(self.entries.capacity())
     }
 
     #[inline]
     pub fn reserve(&mut self, lease_cap: usize, undo_cap: usize) {
-        if self.leases.capacity() < lease_cap {
-            self.leases.reserve(lease_cap - self.leases.len());
+        if self.entries.capacity() < lease_cap {
+            self.entries.reserve(lease_cap - self.entries.len());
+        }
+        if self.index.capacity() < lease_cap {
+            self.index.reserve(lease_cap - self.index.len());
         }
         if self.tx_undo.capacity() < undo_cap {
             self.tx_undo.reserve(undo_cap - self.tx_undo.len());
@@ -341,107 +361,165 @@ impl ResourceLeaseSet {
 
     #[inline]
     pub fn insert_no_tx(&mut self, token: NmResourceToken, access_mask: u32) {
+        let _ = self.insert_no_tx_is_new(token, access_mask);
+    }
+
+    /// Inserts `(token, access_mask)` without transaction tracking and returns `true` iff a brand
+    /// new entry was appended to `self.entries`.
+    #[inline]
+    pub fn insert_no_tx_is_new(&mut self, token: NmResourceToken, access_mask: u32) -> bool {
         debug_assert!(!self.tx_active);
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            for &(rk, rmask) in &self.recent {
-                if rk == key && (rmask & access_mask) == access_mask {
-                    return;
-                }
+            let (rk, rmask) = self.recent[Self::recent_slot(key)];
+            if rk == key && (rmask & access_mask) == access_mask {
+                return false;
             }
         }
-        let final_mask = match self.leases.entry(key) {
-            std::collections::hash_map::Entry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
+        let (final_mask, is_new) = match self.index.entry(key) {
+            std::collections::hash_map::Entry::Occupied(occ) => {
+                let idx = *occ.get() as usize;
+                let entry = &mut self.entries[idx];
                 entry.1 |= access_mask;
-                entry.1
+                (entry.1, false)
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
-                vac.insert((token, access_mask));
-                access_mask
+                let idx = self.entries.len() as u32;
+                self.entries.push((token, access_mask));
+                vac.insert(idx);
+                (access_mask, true)
             }
         };
         self.record_recent(key, final_mask);
+        is_new
+    }
+
+    /// Merge all leases from `other` into `self` and clear `other`.
+    /// Swaps `self` and `other` when `self` is smaller so we always hash the smaller set into
+    /// the larger one, bypassing `recent` and `tx_active` checks.
+    pub fn merge_from(&mut self, other: &mut Self) {
+        debug_assert!(!self.tx_active && !other.tx_active);
+        if other.entries.is_empty() {
+            return;
+        }
+        if self.entries.is_empty() {
+            core::mem::swap(self, other);
+            return;
+        }
+        if self.entries.len() < other.entries.len() {
+            core::mem::swap(self, other);
+        }
+        let needed = self.entries.len() + other.entries.len();
+        self.reserve(needed, 0);
+        for &(token, access_mask) in &other.entries {
+            let key = (token.id, token.generation);
+            match self.index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(occ) => {
+                    self.entries[*occ.get() as usize].1 |= access_mask;
+                }
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let idx = self.entries.len() as u32;
+                    self.entries.push((token, access_mask));
+                    vac.insert(idx);
+                }
+            }
+        }
+        self.recent = [((0, 0), 0); 16];
+        other.clear();
     }
 
     pub fn add(&mut self, token: NmResourceToken, access_mask: u32) {
         let key = (token.id, token.generation);
         if key.0 != 0 {
-            for &(rk, rmask) in &self.recent {
-                if rk == key && (rmask & access_mask) == access_mask {
-                    return;
-                }
+            let (rk, rmask) = self.recent[Self::recent_slot(key)];
+            if rk == key && (rmask & access_mask) == access_mask {
+                return;
             }
         }
         use std::collections::hash_map::Entry;
-        let final_mask = match self.leases.entry(key) {
-            Entry::Occupied(mut occ) => {
-                let entry = occ.get_mut();
+        let final_mask = match self.index.entry(key) {
+            Entry::Occupied(occ) => {
+                let idx = *occ.get();
+                let entry = &mut self.entries[idx as usize];
                 let next = entry.1 | access_mask;
                 if next != entry.1 {
-                    if self.tx_active {
-                        self.tx_undo.push((key, Some(*entry)));
+                    if self.tx_active && (idx as usize) < self.tx_entry_start {
+                        self.tx_undo.push((idx, entry.1));
                     }
                     entry.1 = next;
                 }
                 next
             }
             Entry::Vacant(vac) => {
-                if self.tx_active {
-                    self.tx_undo.push((key, None));
-                }
-                vac.insert((token, access_mask));
+                let idx = self.entries.len() as u32;
+                self.entries.push((token, access_mask));
+                vac.insert(idx);
                 access_mask
             }
         };
         self.record_recent(key, final_mask);
     }
 
-    /// Drops every lease and any open transaction, keeping the undo log's capacity.
+    /// Drops every lease and any open transaction, keeping reasonable pooled capacity while
+    /// capping oversized hash tables from giant coalesced submits.
     pub fn clear(&mut self) {
-        self.leases.clear();
+        let prev_len = self.entries.len();
+        self.entries.clear();
+        if self.index.capacity() > 4096 && prev_len < 512 {
+            self.index = FxHashMap::with_capacity_and_hasher(512, Default::default());
+        } else {
+            self.index.clear();
+        }
+        if self.entries.capacity() > 8192 && prev_len < 1024 {
+            self.entries.shrink_to(1024);
+        }
         self.tx_active = false;
+        self.tx_entry_start = 0;
         self.tx_undo.clear();
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
+        self.recent = [((0, 0), 0); 16];
     }
 
     pub fn begin_tx(&mut self) {
         self.tx_undo.clear();
+        self.tx_entry_start = self.entries.len();
         self.tx_active = true;
     }
 
     pub fn commit_tx(&mut self) {
         self.tx_active = false;
+        self.tx_entry_start = 0;
         self.tx_undo.clear();
     }
 
     pub fn rollback_tx(&mut self) {
         self.tx_active = false;
-        self.recent = [((0, 0), 0); 4];
-        self.recent_next = 0;
-        for (key, prev) in self.tx_undo.drain(..).rev() {
-            match prev {
-                Some(v) => {
-                    self.leases.insert(key, v);
-                }
-                None => {
-                    self.leases.remove(&key);
-                }
+        self.recent = [((0, 0), 0); 16];
+        while self.entries.len() > self.tx_entry_start {
+            if let Some((tok, _)) = self.entries.pop() {
+                self.index.remove(&(tok.id, tok.generation));
             }
         }
+        for (idx, prev_mask) in self.tx_undo.drain(..).rev() {
+            if let Some(slot) = self.entries.get_mut(idx as usize) {
+                slot.1 = prev_mask;
+            }
+        }
+        self.tx_entry_start = 0;
     }
 
+    #[inline]
     pub fn iter(&self) -> impl Iterator<Item = (NmResourceToken, u32)> + '_ {
-        self.leases.values().copied()
+        self.entries.iter().copied()
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
-        self.leases.len()
+        self.entries.len()
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.leases.is_empty()
+        self.entries.is_empty()
     }
 }
 
@@ -659,9 +737,30 @@ impl ResourceRegistry {
                 effective_heap_range,
                 alias_domain,
                 aliasable: false,
+                explicit_ubwc: None,
             },
         );
         Ok(token)
+    }
+
+    pub fn set_explicit_ubwc(
+        &mut self,
+        token_id: u64,
+        meta: Option<ExplicitUbwcMeta>,
+    ) -> Result<(), ResourceError> {
+        let Some(r) = self.resources.get_mut(&token_id) else {
+            return Err(ResourceError::InvalidToken);
+        };
+        if r.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(r.descriptor.token));
+        }
+        r.explicit_ubwc = meta;
+        Ok(())
+    }
+
+    #[inline]
+    pub fn explicit_ubwc(&self, token_id: u64) -> Option<ExplicitUbwcMeta> {
+        self.resources.get(&token_id).and_then(|r| r.explicit_ubwc)
     }
 
     /// Marks a heap-backed sub-resource as aliasable (`-[MTLResource makeAliasable]`).
@@ -683,6 +782,55 @@ impl ResourceRegistry {
 
     pub fn is_aliasable(&self, token: NmResourceToken) -> Result<bool, ResourceError> {
         Ok(self.get_live(token)?.aliasable)
+    }
+
+    /// Update texture metadata of an idle (`active_leases == 0`, `Live`) owned BO for
+    /// size-bucketed pool reuse, keeping its underlying GPU VA and allocated byte capacity intact.
+    /// Returns `(gpu_va, allocated_size_bytes)` so the caller can invalidate stale LRZ entries.
+    pub fn redescribe_live_for_reuse(
+        &mut self,
+        token: NmResourceToken,
+        min_size_bytes: u64,
+        layout: ImageLayout,
+        pixel_format: u16,
+        width: u32,
+        height: u32,
+        stride_bytes: u32,
+    ) -> Result<(u64, u64), ResourceError> {
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token != token || entry.state != ResourceLifecycleState::Live {
+            return Err(ResourceError::ResourceNotLive(token));
+        }
+        if entry.descriptor.gpu_addr.address_space_generation != self.address_space_generation {
+            return Err(ResourceError::StaleGeneration {
+                expected: self.address_space_generation,
+                got: entry.descriptor.gpu_addr.address_space_generation,
+            });
+        }
+        if entry.active_leases != 0 || entry.parent_token.is_some() || entry.heap_range.is_some() {
+            return Err(ResourceError::UseBeforeRetire);
+        }
+        if (entry.descriptor.visibility.capability_flags & visibility_flags::EXTERNAL_SHARED) != 0 {
+            return Err(ResourceError::InvalidToken);
+        }
+        if entry.descriptor.gpu_addr.size_bytes < min_size_bytes {
+            return Err(ResourceError::RangeOutOfBounds);
+        }
+        entry.descriptor.layout = layout as u16;
+        entry.descriptor.pixel_format = pixel_format;
+        entry.descriptor.width = width;
+        entry.descriptor.height = height;
+        entry.descriptor.stride_bytes = stride_bytes;
+        if layout == ImageLayout::Ubwc4 {
+            entry.descriptor.visibility.capability_flags |= visibility_flags::UBWC_APPROVED_BY_BACKEND;
+            entry.descriptor.visibility.capability_flags &= !visibility_flags::SCANOUT_COMPATIBLE;
+        } else {
+            entry.descriptor.visibility.capability_flags &= !visibility_flags::UBWC_APPROVED_BY_BACKEND;
+        }
+        Ok((entry.descriptor.gpu_addr.va, entry.descriptor.gpu_addr.size_bytes))
     }
 
     pub fn create_heap_subresource(
@@ -931,32 +1079,128 @@ impl ResourceRegistry {
                 .active_leases
                 .checked_add(1)
                 .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
-            let mut slow = first.parent_token;
-            if slow.is_some() {
-                let mut fast = slow.and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
-                while let Some(anc) = slow {
-                    if anc == token {
-                        break;
-                    }
-                    let anc_res = self.get_live(anc)?;
-                    anc_res
-                        .active_leases
-                        .checked_add(1)
-                        .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
-                    ancestors.push((anc, access));
-                    if fast == Some(anc) {
-                        break;
-                    }
-                    slow = anc_res.parent_token;
-                    fast = fast
-                        .and_then(|t| self.get_any(t).and_then(|r| r.parent_token))
-                        .and_then(|t| self.get_any(t).and_then(|r| r.parent_token));
+            let mut cur = first.parent_token;
+            let mut hops = 0u32;
+            while let Some(anc) = cur {
+                if anc == token || hops >= 16 {
+                    break;
                 }
+                hops += 1;
+                let anc_res = self.get_live(anc)?;
+                anc_res
+                    .active_leases
+                    .checked_add(1)
+                    .ok_or(ResourceError::QuotaExceeded("active_leases overflow"))?;
+                ancestors.push((anc, access));
+                cur = anc_res.parent_token;
             }
         }
         for (anc, access) in ancestors.drain(..) {
             leases.insert_no_tx(anc, access);
         }
+        Ok(())
+    }
+
+    /// Fused single-pass prepare + pin: validates liveness & `active_leases` overflow, expands
+    /// ancestor `parent_token` chains in place, and increments `active_leases` in ONE pass over
+    /// `self.resources` (eliminating the separate `pin_prepared_leases` HashMap pass). On any
+    /// error mid-way, rolls back every incremented `active_leases` cleanly before returning `Err`.
+    pub fn prepare_and_pin_leases_in_place_with_scratch(
+        &mut self,
+        leases: &mut ResourceLeaseSet,
+        ancestors: &mut Vec<(NmResourceToken, u32)>,
+    ) -> Result<(), ResourceError> {
+        ancestors.clear();
+        let as_gen = self.address_space_generation;
+        let orig_len = leases.entries.len();
+        let mut pinned_orig = 0usize;
+
+        for i in 0..orig_len {
+            let (token, access) = leases.entries[i];
+            let err = match self.resources.get_mut(&token.id) {
+                None => Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != token || res.state != ResourceLifecycleState::Live {
+                        Some(ResourceError::ResourceNotLive(token))
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        })
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        if let Some(parent) = res.parent_token {
+                            if parent != token {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                        None
+                    } else {
+                        Some(ResourceError::QuotaExceeded("active_leases overflow"))
+                    }
+                }
+            };
+            if let Some(e) = err {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return Err(e);
+            }
+            pinned_orig = i + 1;
+        }
+
+        let mut pinned_new_end = orig_len;
+        let mut anc_idx = 0usize;
+        let max_anc_visits = orig_len.saturating_mul(16).saturating_add(64);
+        while anc_idx < ancestors.len() && anc_idx < max_anc_visits {
+            let (anc, access) = ancestors[anc_idx];
+            anc_idx += 1;
+            if !leases.insert_no_tx_is_new(anc, access) {
+                // Already in `leases` (either in `[0..orig_len)` or an earlier newly-pinned
+                // ancestor), so already validated, pinned, and had its own parent enqueued.
+                continue;
+            }
+            let err = match self.resources.get_mut(&anc.id) {
+                None => Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != anc || res.state != ResourceLifecycleState::Live {
+                        Some(ResourceError::ResourceNotLive(anc))
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        })
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        if let Some(parent) = res.parent_token {
+                            if parent != anc {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                        None
+                    } else {
+                        Some(ResourceError::QuotaExceeded("active_leases overflow"))
+                    }
+                }
+            };
+            if let Some(e) = err {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                for &(tok, _) in &leases.entries[orig_len..pinned_new_end] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return Err(e);
+            }
+            pinned_new_end = leases.entries.len();
+        }
+        ancestors.clear();
         Ok(())
     }
 
@@ -972,6 +1216,70 @@ impl ResourceRegistry {
                 entry.last_use_fences.record(dkey, submit_fence);
             }
         }
+    }
+
+    /// Increment `active_leases` on all validated leases BEFORE unlocking `DeviceInner` around the
+    /// blocking kernel submit ioctl, guaranteeing no concurrent destroy or pool-reuse call can
+    /// unmap or recycle a BO while the kernel submit is in flight.
+    pub fn pin_prepared_leases(&mut self, expanded: &ResourceLeaseSet) {
+        for (token, _) in expanded.iter() {
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                entry.active_leases = entry.active_leases.saturating_add(1);
+            }
+        }
+    }
+
+    /// Stamp `submit_fence` onto leases previously pinned by `pin_prepared_leases` after the
+    /// kernel submit ioctl succeeds.
+    pub fn finalize_pinned_leases(
+        &mut self,
+        expanded: &ResourceLeaseSet,
+        submit_fence: NmFenceToken,
+    ) {
+        let dkey = Self::fence_domain_key(&submit_fence);
+        for (token, _) in expanded.iter() {
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                entry.last_use_fences.record(dkey, submit_fence);
+            }
+        }
+    }
+
+    /// Roll back `pin_prepared_leases` if the unlocked kernel submit ioctl fails, freeing any
+    /// resources that transitioned to `PendingDestroy` while pinned and now have zero leases.
+    pub fn unpin_prepared_leases(&mut self, expanded: &ResourceLeaseSet) -> Vec<NmResourceToken> {
+        let mut freed = Vec::new();
+        for (token, _) in expanded.iter() {
+            let mut should_remove = false;
+            if let Some(entry) = self.resources.get_mut(&token.id) {
+                if entry.descriptor.token == token {
+                    entry.active_leases = entry.active_leases.saturating_sub(1);
+                    if entry.state == ResourceLifecycleState::PendingDestroy
+                        && entry.active_leases == 0
+                        && entry.last_use_fences.is_empty()
+                    {
+                        entry.state = ResourceLifecycleState::Destroyed;
+                        should_remove = true;
+                    }
+                }
+            }
+            if should_remove {
+                if let Some(removed) = self.resources.remove(&token.id) {
+                    self.domain_epoch = self.domain_epoch.wrapping_add(1);
+                    if Self::charges_owned_quota(
+                        &removed.descriptor,
+                        removed.parent_token,
+                        removed.heap_range,
+                    ) {
+                        self.owned_resident_bytes = self
+                            .owned_resident_bytes
+                            .saturating_sub(removed.descriptor.gpu_addr.size_bytes);
+                    }
+                }
+                self.retired_total += 1;
+                freed.push(token);
+            }
+        }
+        freed
     }
 
     pub fn acquire_leases(
@@ -1037,10 +1345,11 @@ impl ResourceRegistry {
             let mut should_remove = false;
             if let Some(entry) = self.resources.get_mut(&token.id) {
                 if entry.descriptor.token == token {
-                    entry.active_leases = entry.active_leases.saturating_sub(1);
+                    let next = entry.active_leases.saturating_sub(1);
+                    entry.active_leases = next;
                     entry.last_use_fences.retain_unreached(&completed_fence);
-                    if entry.state == ResourceLifecycleState::PendingDestroy
-                        && entry.active_leases == 0
+                    if next == 0
+                        && entry.state == ResourceLifecycleState::PendingDestroy
                         && entry.last_use_fences.is_empty()
                     {
                         entry.state = ResourceLifecycleState::Destroyed;
@@ -1067,13 +1376,11 @@ impl ResourceRegistry {
     }
 
     fn sweep_pending_retire_records(&mut self, completed_fence: NmFenceToken) {
-        let mut remaining = VecDeque::with_capacity(self.pending_retire_records.len());
-        while let Some(rec) = self.pending_retire_records.pop_front() {
-            if !rec.fence.is_reached_by(&completed_fence) {
-                remaining.push_back(rec);
-            }
+        if self.pending_retire_records.is_empty() {
+            return;
         }
-        self.pending_retire_records = remaining;
+        self.pending_retire_records
+            .retain(|rec| !rec.fence.is_reached_by(&completed_fence));
     }
 
     /// Handle GPU reset / WindowServer restart: increment `address_space_generation`,

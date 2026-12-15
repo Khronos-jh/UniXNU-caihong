@@ -258,6 +258,15 @@ OSDefineMetaClassAndStructors(CaihongBattery, IOPMPowerSource)
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void pad_battery_class_init() __asm__("__GLOBAL__sub_I_PadBattery.cpp");
 
+static volatile int32_t gLastVoltageUv = 0;
+static volatile int32_t gLastCurrentUa = 0;
+
+extern "C" void opd2404_battery_power_sample(int32_t *outVoltageUv, int32_t *outCurrentUa)
+{
+    if (outVoltageUv) *outVoltageUv = __atomic_load_n(&gLastVoltageUv, __ATOMIC_RELAXED);
+    if (outCurrentUa) *outCurrentUa = __atomic_load_n(&gLastCurrentUa, __ATOMIC_RELAXED);
+}
+
 // Called only on the PMIC transport thread.
 extern "C" void opd2404_touch_power_connected(bool) __attribute__((weak_import));
 extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
@@ -266,6 +275,8 @@ extern "C" bool opd2404_battery_update(const PadBatteryReading *r)
     if ((r->valid & 0xff) != 0xff || unsigned(v[Capacity]) > 10000 ||
         unsigned(v[Online]) > 1 || unsigned(v[Present]) > 1 || unsigned(v[Status]) > 4 ||
         v[Voltage] <= 0 || v[Charge] < 0) return false;
+    __atomic_store_n(&gLastVoltageUv, v[Voltage], __ATOMIC_RELAXED);
+    __atomic_store_n(&gLastCurrentUa, v[Current], __ATOMIC_RELAXED);
     if (opd2404_touch_power_connected) opd2404_touch_power_connected(v[Online] != 0);
     static CaihongBattery *battery;
     static bool registeredClass;

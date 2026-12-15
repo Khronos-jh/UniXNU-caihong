@@ -143,7 +143,7 @@ def update_boot(adb, folder, checkpoint=None, boot_build=None):
     checks = (f'[ "$(getprop ro.serialno)" = {shlex.quote(adb.serial)} ]; '
               f'[ "$(readlink -f /dev/block/by-name/unixnu-boot)" = {target} ]; '
               f'[ "$(blockdev --getsize64 {target})" = {size} ]; '
-              '[ "$(cat /sys/class/block/sda15/start)" = 361142272 ]; '
+              '[ "$(cat /sys/class/block/sda15/start)" = 214341632 ]; '
               '[ -z "$(ls /sys/class/block/sda15/holders)" ]; '
               'dev=$(cat /sys/class/block/sda15/dev); '
               '[ -z "$(awk -v dev="$dev" \'$3 == dev { print }\' /proc/self/mountinfo)" ]; ')

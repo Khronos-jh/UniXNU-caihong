@@ -21,6 +21,8 @@ extern "C" volatile uint32_t native_legacy_swapstat[16];
 extern "C" volatile uint32_t native_legacy_direct[14];
 extern "C" unsigned opd2404_display_queue_events[3];
 extern "C" uint32_t opd2404_flip_stats[5];
+extern "C" int opd2404_dpu_ubwc_scanout;
+extern "C" uint32_t opd2404_dpu_ubwc_flips;
 
 static struct {
     bool valid;
@@ -71,11 +73,19 @@ static bool padOverlapEnabled() { return false; }
 static uint32_t padScanoutGeneration;
 
 // The stock display controller has one level summary (SPI 83). Subscribe to
-// its left INTF vblank only. CTL completion still requires both DSI links.
-static constexpr unsigned padDisplayIntid = 32 + 83, padLeftVblank = 1u << 27;
+// left DSI INTF_1 vblank (bit 27) and optional external DP INTF_0 vblank (bit 25).
+static constexpr unsigned padDisplayIntid = 32 + 83, padLeftVblank = 1u << 27, padExtVblank = 1u << 25;
+typedef void (*PadExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
+static struct {
+    PadExtVblankCb cb;
+    void *ctx;
+    bool active;
+    uint32_t count;
+} padExtIrq;
 static struct {
     IOSimpleLock *lock;
     IOTimerEventSource *source;
+    IOInterruptEventSource *irqSource;
     IOTimerEventSource *fenceTimer;
     IOInterruptEventSource *fenceSource;
     IOCommandGate *fenceGate;
@@ -173,30 +183,95 @@ static void padSetVblankLocked(bool on)
     padVblank.active = on;
 }
 
+extern "C" void opd2404_ext_vblank_register(void (*cb)(uint64_t, uint64_t, void *), void *ctx)
+{
+    if (!__atomic_load_n(&padVblank.lock, __ATOMIC_ACQUIRE)) {
+        padExtIrq.cb = cb;
+        padExtIrq.ctx = ctx;
+        return;
+    }
+    const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+    padExtIrq.cb = cb;
+    padExtIrq.ctx = ctx;
+    IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+}
+
+extern "C" void opd2404_ext_vblank_enable(bool on)
+{
+    if (!__atomic_load_n(&padVblank.lock, __ATOMIC_ACQUIRE)) {
+        padExtIrq.active = on;
+        return;
+    }
+    const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+    auto *regs = padVblank.regs;
+    if (regs && !padVblank.failed) {
+        const uint32_t mask = regs[0x1010 / 4];
+        if (!on) regs[0x1010 / 4] = mask & ~padExtVblank;
+        regs[0x1018 / 4] = padExtVblank;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (on) {
+            regs[0x1010 / 4] = mask | padExtVblank;
+            __asm__ volatile("dsb sy" ::: "memory");
+        }
+    }
+    padExtIrq.active = on;
+    IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+}
+
+extern "C" uint32_t opd2404_ext_vblank_count(void)
+{
+    return __atomic_load_n(&padExtIrq.count, __ATOMIC_RELAXED);
+}
+
 static void padDisplayIrq(void *)
 {
     const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
     auto *regs = padVblank.regs;
-    if (regs && padVblank.source && padVblank.active &&
-        (regs[0x1014 / 4] & regs[0x1010 / 4] & padLeftVblank)) {
-        padVblank.absolute = mach_absolute_time();
-        padVblank.continuous = mach_continuous_time();
-        regs[0x1018 / 4] = padLeftVblank;
-        __asm__ volatile("dsb sy" ::: "memory");
-        ++opd2404_vblank_stats[1];
-        // The framebuffer gate also services passive timer callouts when its
-        // workloop has no active event-source thread. Dispatch through the
-        // same gated callout used for normal latch completion.
-        padVblank.source->setTimeoutUS(1);
-    } else if (regs && regs[0x10 / 4]) {
-        // An unhandled subcontroller owns this assertion. Mask our exclusive
-        // GIC route without acknowledging another peripheral's status.
-        padVblank.failed = true;
-        padSetVblankLocked(false);
-        armcpu_spi_mask(padDisplayIntid, true);
-        ++opd2404_vblank_stats[4];
+    bool handled = false;
+    PadExtVblankCb extCb = nullptr;
+    void *extCtx = nullptr;
+    uint64_t extAbs = 0, extCont = 0;
+    if (regs) {
+        const uint32_t activeStatus = regs[0x1014 / 4] & regs[0x1010 / 4];
+        if (padVblank.source && padVblank.active && (activeStatus & padLeftVblank)) {
+            padVblank.absolute = mach_absolute_time();
+            padVblank.continuous = mach_continuous_time();
+            regs[0x1018 / 4] = padLeftVblank;
+            __asm__ volatile("dsb sy" ::: "memory");
+            ++opd2404_vblank_stats[1];
+            if (padVblank.irqSource)
+                padVblank.irqSource->interruptOccurred(nullptr, nullptr, 0);
+            else
+                padVblank.source->setTimeoutUS(1);
+            handled = true;
+        }
+        if (padExtIrq.active && (activeStatus & padExtVblank)) {
+            extAbs = mach_absolute_time();
+            extCont = mach_continuous_time();
+            regs[0x1018 / 4] = padExtVblank;
+            __asm__ volatile("dsb sy" ::: "memory");
+            __atomic_fetch_add(&padExtIrq.count, 1u, __ATOMIC_RELAXED);
+            extCb = padExtIrq.cb;
+            extCtx = padExtIrq.ctx;
+            handled = true;
+        }
+        if (!handled && regs[0x10 / 4]) {
+            // An unhandled subcontroller owns this assertion. Mask our exclusive
+            // GIC route without acknowledging another peripheral's status.
+            padVblank.failed = true;
+            padSetVblankLocked(false);
+            if (padExtIrq.active) {
+                regs[0x1010 / 4] = regs[0x1010 / 4] & ~padExtVblank;
+                padExtIrq.active = false;
+            }
+            armcpu_spi_mask(padDisplayIntid, true);
+            ++opd2404_vblank_stats[4];
+        }
     }
     IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+    if (extCb) {
+        extCb(extAbs, extCont, extCtx);
+    }
 }
 
 extern "C" int opd2404_panel_set_hz(int hz)
@@ -241,8 +316,10 @@ extern "C" int opd2404_dpu_regs_report(char *buf, size_t size)
     const uint32_t st = &native_ufs_dpu_state ? native_ufs_dpu_state : 0u;
     const uint32_t sctlr = &native_ufs_dpu_live ? native_ufs_dpu_live(0) : 0xffffffffu;
     const uint32_t fsr = &native_ufs_dpu_live ? native_ufs_dpu_live(1) : 0xffffffffu;
-    app("SMMU: state=%#x sctlr=%#x fsr=%#x boot_underrun=(%u,%u)\n",
-        st, sctlr, fsr, padDpuDiag.bootUnderrun[0], padDpuDiag.bootUnderrun[1]);
+    app("SMMU: state=%#x sctlr=%#x fsr=%#x boot_underrun=(%u,%u) ubwc=(mode=%d flips=%u)\n",
+        st, sctlr, fsr, padDpuDiag.bootUnderrun[0], padDpuDiag.bootUnderrun[1],
+        __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED),
+        __atomic_load_n(&opd2404_dpu_ubwc_flips, __ATOMIC_RELAXED));
     app("SWAP_STAT: val=%u kick=%u busy=%u notrdy=%u unval=%u fwait=%u ret=%u maxval=%u | qev=(tm=%u clr=%u cnt=%u) flip=(st=%u sub=%u lat=%u late=%u) dir_fwait=(cnt=%u slow=%u) rescue=(stale=%u retfail=%u unval=%u:%#x/%#x/%#x)\n",
         native_legacy_swapstat[0], native_legacy_swapstat[1], native_legacy_swapstat[2],
         native_legacy_swapstat[3], native_legacy_swapstat[4], native_legacy_swapstat[6],
@@ -292,8 +369,9 @@ extern "C" int opd2404_dpu_regs_report(char *buf, size_t size)
         rd(0x16018), rd(0x160fc), rd(0x160f4), rd(0x160e8));
     for (unsigned i = 0; i < 4; ++i) {
         const unsigned p = 0x5000 + 0x2000 * i;
-        app("LIVE_VIG%u: sz=%#x sxy=%#x osz=%#x oxy=%#x adr=%#x str=%u fmt=%#x pat=%#x op=%#x qop=%#x qpi=%#x qps=%#x\n",
-            i, rd(p), rd(p+8), rd(p+0xc), rd(p+0x10), rd(p+0x14), rd(p+0x24), rd(p+0x30), rd(p+0x34), rd(p+0x38), rd(p+0xa04), rd(p+0xa90), rd(p+0xa10));
+        app("LIVE_VIG%u: sz=%#x sxy=%#x osz=%#x oxy=%#x adr=%#x src2=%#x str=%u/%u fmt=%#x pat=%#x op=%#x uctl=%#x fcfg=%#x uerr=%#x pe=(%#x,%#x) qop=%#x\n",
+            i, rd(p), rd(p+8), rd(p+0xc), rd(p+0x10), rd(p+0x14), rd(p+0x1c), rd(p+0x24), rd(p+0x28), rd(p+0x30), rd(p+0x34), rd(p+0x38),
+            rd(p+0x44), rd(p+0x48), rd(p+0x138), rd(p+0x100), rd(p+0x108), rd(p+0xa04));
     }
     for (unsigned i = 0; i < 4; ++i) {
         const unsigned d = 0x25000 + 0x2000 * i;

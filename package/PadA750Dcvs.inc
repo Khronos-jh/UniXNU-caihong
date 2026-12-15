@@ -7,6 +7,8 @@ static constexpr uint32_t padBusyMask = 0x23b0e, padCounterSelect = 0x1f841;
 static constexpr uint32_t padCounterEnable = 0x1f840, padBusyLow = 0x1f844;
 static constexpr unsigned padTopLevel = sizeof(padGpuMHz) / sizeof(padGpuMHz[0]) - 1;
 static uint32_t padDcvsState, padDcvsPeakMHz, padDcvsBusy;
+extern "C" volatile uint32_t opd2404_gpu_busy_pct;
+volatile uint32_t opd2404_gpu_busy_pct;
 static uint64_t padGpuObservedBusyMs;
 static uint32_t padDcvsBcl, padDcvsBclError;
 static uint64_t padLastDisplayWait;
@@ -18,18 +20,21 @@ extern "C" int opd2404_gpu_min_level;
 extern "C" int opd2404_gpu_max_level;
 extern "C" int opd2404_gpu_bcl;
 static uint64_t padPendingDisplayWait;
-static uint32_t padGovernorArmed, padGovernorEarlyWakes, padGovernorEarlyRaises;
+static uint64_t padPendingSubmitWake;
+static uint32_t padGovernorArmed, padGovernorEarlyWakes, padGovernorEarlyRaises, padGovernorSubmitWakes;
 static uint32_t padGovernorHintSamples, padGovernorHintRaises;
 static uint64_t padGovernorHintDelayUs;
 static uint32_t padRbbmCyclesMHz, padRbbmPeakMHz, padRbbmActiveSamples, padRbbmLastLevel, padRbbmLastBusyPct;
 static uint32_t padGpuAverageBwState, padGpuAverageBwVotes;
 static uint32_t padBusMeterState, padBusWindows, padBusRejected, padBusMeasuredMBps;
 static uint32_t padBusAppliedMBps, padBusOnlyVotes, padBusVoteFailures;
-static int padDcvsTemperature;
+static int padDcvsTemperature, padDcvsTemp0, padDcvsTempMin;
 static uint32_t padWarmLimitSamples, padCoolingSamples;
 static uint32_t padSensorRetriesRecovered, padInvalidSensors, padInvalidBusySamples, padHotSamples;
 
 extern "C" volatile uint32_t native_adreno_job_time[8];
+extern "C" uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
+extern "C" uint32_t opd2404_direct_latches __attribute__((weak_import));
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" volatile uint32_t native_adreno_vm_fail[4];
 extern "C" volatile uint32_t native_adreno_recovery[8];
@@ -48,6 +53,19 @@ static void padSignalDisplayWait()
         thread_wakeup(event_t(&padGovernorArmed));
 }
 
+// Fast cold-start wakeup when a GPU submission arrives while GX is parked at idle
+// clocks (<= level 5 / 500 MHz). Zero overhead once GPU is already >= level 6 (578+ MHz).
+static void padNotifyGpuSubmit()
+{
+    if (!__atomic_load_n(&padA750GraphicsReady, __ATOMIC_RELAXED)) return;
+    if (__atomic_load_n(&native_gpu_dcvs[1], __ATOMIC_RELAXED) > 5u) return;
+    const uint64_t now = mach_absolute_time();
+    uint64_t empty = 0;
+    if (__atomic_compare_exchange_n(&padPendingSubmitWake, &empty, now, false,
+            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) && __atomic_load_n(&padGovernorArmed, __ATOMIC_SEQ_CST))
+        thread_wakeup(event_t(&padGovernorArmed));
+}
+
 static bool padWaitForDisplayDemand(bool eligible, unsigned intervalMs, uint64_t previousTime)
 {
     if (!eligible || !__atomic_load_n(&opd2404_gpu_display_wake, __ATOMIC_RELAXED)) {
@@ -60,12 +78,18 @@ static bool padWaitForDisplayDemand(bool eligible, unsigned intervalMs, uint64_t
         return false;
     __atomic_store_n(&padGovernorArmed, 1u, __ATOMIC_SEQ_CST);
     bool early = true;
-    if (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST))
+    if (__atomic_load_n(&padPendingDisplayWait, __ATOMIC_SEQ_CST) ||
+        __atomic_load_n(&padPendingSubmitWake, __ATOMIC_SEQ_CST))
         clear_wait(current_thread(), THREAD_AWAKENED);
     else
         early = thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED;
     __atomic_store_n(&padGovernorArmed, 0u, __ATOMIC_RELEASE);
     if (!early || mach_absolute_time() >= deadline) return false;
+    // Cold-start submit wakeup needs immediate HFI boost (skip the 2 ms counter integration delay).
+    if (__atomic_load_n(&padPendingSubmitWake, __ATOMIC_ACQUIRE)) {
+        __atomic_add_fetch(&padGovernorSubmitWakes, 1u, __ATOMIC_RELAXED);
+        return true;
+    }
     // Preserve a useful integration interval for the 19.2 MHz busy counter.
     uint64_t minimum;
     nanoseconds_to_absolutetime(2000000, &minimum);
@@ -78,7 +102,7 @@ static bool padWaitForDisplayDemand(bool eligible, unsigned intervalMs, uint64_t
 
 static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
 {
-    OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(44), OSNoRetain);
+    OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(48), OSNoRetain);
     if (!sample) return false;
     const struct { const char *name; uint64_t value; } fields[] = {
         {"DisplayWakeEnabled", uint64_t(__atomic_load_n(&opd2404_gpu_display_wake, __ATOMIC_RELAXED))},
@@ -101,6 +125,7 @@ static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
         {"IfpcState", __atomic_load_n(&padA750IfpcState, __ATOMIC_RELAXED)},
         {"IfpcHfiError", __atomic_load_n(&padA750IfpcHfiError, __ATOMIC_RELAXED)},
         {"IfpcActive", __atomic_load_n(&padA750IfpcActive, __ATOMIC_RELAXED)},
+        {"IfpcPaused", __atomic_load_n(&padA750IfpcPaused, __ATOMIC_RELAXED)},
         {"IfpcCount", __atomic_load_n(&padA750IfpcCount, __ATOMIC_RELAXED)},
         {"GfxPwrClkStatus", __atomic_load_n(&padA750GfxPwrClkStatus, __ATOMIC_RELAXED)},
         {"WptrFenceDrops", uint64_t(native_adreno_wptr_fence[1])},
@@ -116,6 +141,15 @@ static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
         {"FenceErrCleared", __atomic_load_n(&padA750FenceErrCleared, __ATOMIC_RELAXED)},
         {"LlccGpuStage", uint64_t(padGpuCache.stage)},
         {"LlccHtwStage", uint64_t(padGpuHtwCache.stage)},
+        {"LlccWrscEn", uint64_t(padGpuCache.wrscEn)},
+        {"LlccWrscCacheEn", uint64_t(padGpuCache.writeMask)},
+        {"GbifCxBefore", __atomic_load_n(&padA750GbifCxBefore, __ATOMIC_ACQUIRE)},
+        {"GbifCxAfter", __atomic_load_n(&padA750GbifCxAfter, __ATOMIC_ACQUIRE)},
+        {"GbifQsb0Before", __atomic_load_n(&padA750GbifQsb0Before, __ATOMIC_ACQUIRE)},
+        {"GbifQsb0After", __atomic_load_n(&padA750GbifQsb0After, __ATOMIC_ACQUIRE)},
+        {"GpuActlrBefore", __atomic_load_n(&padA750GpuActlrBefore, __ATOMIC_ACQUIRE)},
+        {"GpuActlr", __atomic_load_n(&padA750GpuActlr, __ATOMIC_ACQUIRE)},
+        {"GpuMair0", __atomic_load_n(&padA750GpuMair0, __ATOMIC_ACQUIRE)},
         {"RbbmCyclesMHz", __atomic_load_n(&padRbbmCyclesMHz, __ATOMIC_RELAXED)},
         {"RbbmLastLevel", __atomic_load_n(&padRbbmLastLevel, __ATOMIC_RELAXED)},
         {"RbbmLastBusyPct", __atomic_load_n(&padRbbmLastBusyPct, __ATOMIC_RELAXED)},
@@ -193,6 +227,8 @@ static bool padSerializeGpuTiming(void *, void *, OSSerialize *serializer)
         setNumber("PeakMHz", __atomic_load_n(&padDcvsPeakMHz, __ATOMIC_RELAXED), 32) &&
         setNumber("BusyPct", __atomic_load_n(&padDcvsBusy, __ATOMIC_RELAXED), 32) &&
         setNumber("TempDeciC", uint64_t(int64_t(tempDeciC)), 64) &&
+        setNumber("Temp0DeciC", uint64_t(int64_t(__atomic_load_n(&padDcvsTemp0, __ATOMIC_RELAXED))), 64) &&
+        setNumber("TempMinDeciC", uint64_t(int64_t(__atomic_load_n(&padDcvsTempMin, __ATOMIC_RELAXED))), 64) &&
         setNumber("IrqFaultStatus", __atomic_load_n(&padA750GpuIrqFaultStatus, __ATOMIC_RELAXED), 32) &&
         setNumber("IrqCpStatus", __atomic_load_n(&padA750GpuIrqCpStatus, __ATOMIC_RELAXED), 32) &&
         setNumber("IrqCpProtect", __atomic_load_n(&padA750GpuIrqCpProtect, __ATOMIC_RELAXED), 32) &&
@@ -217,7 +253,9 @@ static bool padSerializeGpuTiming(void *, void *, OSSerialize *serializer)
 static bool padGpuTemperature(uintptr_t base, int &hottest)
 {
     hottest = -400;
-    // Signed deci-Celsius. The bound stock thermal zones use TSENS2 IDs 1..8.
+    int coolest = 1500;
+    int temp0 = -400;
+    // Signed deci-Celsius. The bound stock thermal zones use TSENS2 IDs 1..8 (gpuss-0..7).
     for (unsigned id = 1; id <= 8; ++id) {
         const unsigned offset = 0xa0 + 4 * id;
         constexpr uint32_t valid = 1u << 21;
@@ -233,9 +271,13 @@ static bool padGpuTemperature(uintptr_t base, int &hottest)
         if (temperature & 0x800) temperature -= 4096;
         if (temperature < -400 || temperature > 1500) return false;
         if (retry) __atomic_fetch_add(&padSensorRetriesRecovered, 1u, __ATOMIC_RELAXED);
+        if (id == 1) temp0 = temperature;
         if (temperature > hottest) hottest = temperature;
+        if (temperature < coolest) coolest = temperature;
     }
     __atomic_store_n(&padDcvsTemperature, hottest, __ATOMIC_RELAXED);
+    __atomic_store_n(&padDcvsTemp0, temp0, __ATOMIC_RELAXED);
+    __atomic_store_n(&padDcvsTempMin, coolest, __ATOMIC_RELAXED);
     return true;
 }
 
@@ -364,13 +406,29 @@ static void padGovernA750()
     constexpr unsigned kRingCap = 32u;
     uint64_t ringBusy[kRingCap] = {}, ringNs[kRingCap] = {};
     uint32_t ringOver8[kRingCap] = {};
+    uint32_t ringFenceMiss[kRingCap] = {};
+    uint32_t ringBeforeMiss[kRingCap] = {};
+    uint32_t ringLatches[kRingCap] = {};
     uint32_t prevOver8 = native_adreno_job_time[2];
+    uint32_t prevBeforeMiss = &opd2404_display_cadence
+        ? __atomic_load_n(&opd2404_display_cadence[6], __ATOMIC_RELAXED) : 0u;
+    uint32_t prevFenceMiss = &opd2404_display_cadence
+        ? __atomic_load_n(&opd2404_display_cadence[7], __ATOMIC_RELAXED) : 0u;
+    uint32_t prevLatches = &opd2404_direct_latches
+        ? __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) : 0u;
+    uint64_t lastSwapAbs = 0, uiAnimHoldUntil = 0, uiAnimHoldAbs = 0;
+    nanoseconds_to_absolutetime(250000000ull, &uiAnimHoldAbs);
     unsigned ringIdx = 0;
     uint64_t residency[padTopLevel + 1] = {};
     uint32_t previousCycles = 0;
     unsigned previousLevel = 0;
     bool haveCycles = false;
     bool cooling = false;
+    unsigned thermalCap = padTopLevel;
+    uint64_t thermalHotNs = 0;
+    uint64_t thermalCoolNs = 0;
+    uint64_t thermalTrendNs = 0;
+    int thermalRefTemp = 0;
     unsigned level = 1;
     unsigned ceiling = 4, extended = 0, average = 0;
     PE_get_default("opd2404-gpu-stock-dvfs", &extended, sizeof(extended));
@@ -380,20 +438,30 @@ static void padGovernA750()
     __atomic_store_n(&padDcvsPeakMHz, padGpuMHz[level], __ATOMIC_RELAXED);
     bool eligible = false;
     bool ifpcPaused = false;
+    bool autoIfpcPause = false;
+    uint64_t ifpcIdleNs = 0;
+    unsigned ifpcSteadyTicks = 0;
     PadGpuBusMeter meter{};
     uint32_t lastMeasured = 0;
     unsigned consecutiveVoteFails = 0;
-    unsigned fullBusyStreak = 0;
+    uint64_t fullBusyNs = 0;
     for (;;) {
-        const bool wantPause = __atomic_load_n(&opd2404_gpu_ifpc_pause, __ATOMIC_RELAXED) != 0;
+        const bool manualPause = __atomic_load_n(&opd2404_gpu_ifpc_pause, __ATOMIC_RELAXED) != 0;
+        const bool wantPause = manualPause || autoIfpcPause;
         if (wantPause != ifpcPaused) {
+            if (!wantPause) {
+                __atomic_store_n(&padA750IfpcPaused, 0u, __ATOMIC_RELEASE);
+                ifpcSteadyTicks = 0;
+            }
             padA750KeepaliveSet(wantPause);
             ifpcPaused = wantPause;
+            if (wantPause) ifpcSteadyTicks = 0;
         }
         const bool early = padWaitForDisplayDemand(eligible, extended ? 12 : 32, previousTime);
         uint32_t ticks = 0;
         if (!padA750HfiHealthy() || padReadA750HfiCore(padBusyLow, ticks)) break;
         const uint64_t firstHint = __atomic_exchange_n(&padPendingDisplayWait, uint64_t(0), __ATOMIC_ACQ_REL);
+        const uint64_t submitWake = __atomic_exchange_n(&padPendingSubmitWake, uint64_t(0), __ATOMIC_ACQ_REL);
         const uint64_t now = mach_absolute_time();
         if (firstHint) {
             uint64_t delay;
@@ -409,17 +477,105 @@ static void padGovernA750()
         // Drop to the stock floor on a missing sensor or an anomalous counter.
         const bool validBusy = ns && ns <= 1000000000 && busyNs <= ns + 1000000;
         const bool observed = validBusy && padGpuTemperature(thermal->getVirtualAddress(), temperature);
-        // Match stock OPD2404 95 C tj_cfg trip (20 C below 115 C hardware critical
-        // shutdown), easing across 90..95 C so sustained 3D gaming at 87-89 C is not
-        // prematurely warm-limited before stock Android's thermal threshold.
+        // Match stock OPD2404 Android step_wise thermal governor on thermal_zone41..48:
+        // - Stock 95.0 C trip (`padGpuTrip`) steps ceiling down 1 OPP level per 150 ms
+        //   (903 -> 834 -> 770 -> 720 -> ... MHz) while preserving active DRAM BW voting,
+        //   instead of bang-bang slamming to 231 MHz / 534 MB/s and oscillating back to 903 MHz.
+        // - Emergency hard cutoff on missing sensor or >= 105.0 C (still 10 C below 115 C HW crit).
         constexpr int coolingTemperature = padGpuTrip;
         constexpr int resumeTemperature = coolingTemperature - padGpuHysteresis;
+        constexpr int emergencyTemperature = padGpuTrip + 100;
         if (!validBusy) __atomic_fetch_add(&padInvalidBusySamples, 1u, __ATOMIC_RELAXED);
         else if (!observed) __atomic_fetch_add(&padInvalidSensors, 1u, __ATOMIC_RELAXED);
         else if (temperature >= coolingTemperature)
             __atomic_fetch_add(&padHotSamples, 1u, __ATOMIC_RELAXED);
-        if (!observed || temperature >= coolingTemperature) cooling = true;
-        else if (temperature <= resumeTemperature) cooling = false;
+        if (!observed || temperature >= emergencyTemperature) {
+            cooling = true;
+            thermalCap = 1u;
+            thermalHotNs = 0;
+            thermalCoolNs = 0;
+            thermalTrendNs = 0;
+            thermalRefTemp = temperature;
+        } else {
+            if (cooling && temperature <= resumeTemperature) {
+                cooling = false;
+                thermalCap = ceiling >= 2u ? ceiling - 1u : 1u;
+                thermalHotNs = 0;
+                thermalCoolNs = 0;
+                thermalTrendNs = 0;
+                thermalRefTemp = temperature;
+            }
+            if (!cooling && extended) {
+                if (thermalRefTemp == 0) thermalRefTemp = temperature;
+                if (temperature >= coolingTemperature) {
+                    __atomic_fetch_add(&padCoolingSamples, 1u, __ATOMIC_RELAXED);
+                    thermalCoolNs = 0;
+                    // Match stock OPD2404 Android gov_step_wise.c trend-aware control on
+                    // tj_cfg = 95.0 C / hysteresis = 5.0 C:
+                    // - First step from ceiling drops 1 OPP after 24 ms sustained >= 95.0 C.
+                    // - Subsequent steps ONLY drop 1 OPP per 150 ms (100 ms if >= 98.0 C) when
+                    //   temperature is rising or flat (>= thermalRefTemp). If temperature is
+                    //   actively dropping while >= 95.0 C, HOLD thermalCap instead of slamming
+                    //   down to 578 MHz on transient hot-spot spikes.
+                    if (thermalCap >= ceiling) {
+                        thermalHotNs += ns;
+                        if (thermalHotNs >= 24000000ull) {
+                            if (thermalCap > 1u) --thermalCap;
+                            thermalHotNs = 0;
+                            thermalTrendNs = 0;
+                            thermalRefTemp = temperature;
+                        }
+                    } else if (temperature >= thermalRefTemp) {
+                        thermalHotNs += ns;
+                        thermalTrendNs = 0;
+                        const uint64_t downWindow =
+                            (temperature >= coolingTemperature + 30) ? 100000000ull : 150000000ull;
+                        if (thermalHotNs >= downWindow) {
+                            if (thermalCap > 1u) --thermalCap;
+                            thermalHotNs = 0;
+                            thermalRefTemp = temperature;
+                        }
+                    } else {
+                        // Actively cooling while still >= 95.0 C: hold current OPP cap.
+                        thermalHotNs = 0;
+                        thermalTrendNs += ns;
+                        if (thermalTrendNs >= 150000000ull) {
+                            thermalRefTemp = temperature;
+                            thermalTrendNs = 0;
+                        }
+                    }
+                } else if (temperature <= resumeTemperature) {
+                    // Below stock 5.0 C hysteresis (<= 90.0 C): release thermal ceiling fully.
+                    thermalHotNs = 0;
+                    thermalCoolNs = 0;
+                    thermalTrendNs = 0;
+                    thermalRefTemp = temperature;
+                    thermalCap = ceiling;
+                } else {
+                    // 90.1..94.9 C: below trip. Match Android step_wise recovery by stepping
+                    // UP +1 OPP every 100 ms when <= 94.0 C or actively dropping (< thermalRefTemp),
+                    // tracking stock Android's 903 <-> 834 <-> 770 MHz equilibrium at 93.4-94.6 C.
+                    thermalHotNs = 0;
+                    thermalTrendNs += ns;
+                    if (temperature <= coolingTemperature - 10 || temperature < thermalRefTemp) {
+                        thermalCoolNs += ns;
+                        if (thermalCap < ceiling && thermalCoolNs >= 100000000ull) {
+                            ++thermalCap;
+                            thermalCoolNs = 0;
+                            thermalTrendNs = 0;
+                            thermalRefTemp = temperature;
+                        }
+                    } else {
+                        thermalCoolNs = 0;
+                    }
+                    if (thermalTrendNs >= 100000000ull) {
+                        thermalRefTemp = temperature;
+                        thermalTrendNs = 0;
+                    }
+                    if (thermalCap > ceiling) thermalCap = ceiling;
+                }
+            }
+        }
         const uint64_t busy = observed ? (busyNs < ns ? busyNs : ns) : 0;
         const unsigned percent = observed ? unsigned(busy * 100 / ns) : 0;
         // True ~64 ms time-windowed rolling average (matching Android KGSL msm-adreno-tz)
@@ -428,27 +584,47 @@ static void padGovernA750()
         const uint32_t curOver8 = native_adreno_job_time[2];
         const uint32_t over8Delta = uint32_t(curOver8 - prevOver8);
         prevOver8 = curOver8;
+        const uint32_t curBeforeMiss = &opd2404_display_cadence
+            ? __atomic_load_n(&opd2404_display_cadence[6], __ATOMIC_RELAXED) : 0u;
+        const uint32_t beforeMissDelta = uint32_t(curBeforeMiss - prevBeforeMiss);
+        prevBeforeMiss = curBeforeMiss;
+        const uint32_t curFenceMiss = &opd2404_display_cadence
+            ? __atomic_load_n(&opd2404_display_cadence[7], __ATOMIC_RELAXED) : 0u;
+        const uint32_t fenceMissDelta = uint32_t(curFenceMiss - prevFenceMiss);
+        prevFenceMiss = curFenceMiss;
+        const uint32_t curLatches = &opd2404_direct_latches
+            ? __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) : 0u;
+        const uint32_t latchDelta = uint32_t(curLatches - prevLatches);
+        prevLatches = curLatches;
+        if (latchDelta) lastSwapAbs = now;
         if (observed) {
             ringBusy[ringIdx] = busy;
             ringNs[ringIdx] = ns;
             ringOver8[ringIdx] = over8Delta;
+            ringFenceMiss[ringIdx] = fenceMissDelta;
+            ringBeforeMiss[ringIdx] = beforeMissDelta;
+            ringLatches[ringIdx] = latchDelta;
             ringIdx = (ringIdx + 1u) & (kRingCap - 1u);
             stepCooldownNs += ns;
         }
         uint64_t sumBusy = 0, sumNs = 0;
-        uint32_t sumOver8 = 0;
+        uint32_t sumOver8 = 0, sumFenceMiss = 0, sumBeforeMiss = 0, sumLatches = 0;
         for (unsigned r = 0; r < kRingCap; ++r) {
             const unsigned idx = (ringIdx - 1u - r) & (kRingCap - 1u);
             if (!ringNs[idx]) break;
             sumBusy += ringBusy[idx];
             sumNs += ringNs[idx];
             sumOver8 += ringOver8[idx];
+            sumFenceMiss += ringFenceMiss[idx];
+            sumBeforeMiss += ringBeforeMiss[idx];
+            sumLatches += ringLatches[idx];
             if (sumNs >= 64000000ull) break;
         }
         const unsigned avgPct = (observed && sumNs) ? unsigned(sumBusy * 100 / sumNs) : percent;
-        if (observed && percent >= 95) ++fullBusyStreak;
-        else fullBusyStreak = 0;
+        if (observed && percent >= 92) fullBusyNs += ns;
+        else fullBusyNs = 0;
         __atomic_store_n(&padDcvsBusy, avgPct, __ATOMIC_RELAXED);
+        __atomic_store_n(&opd2404_gpu_busy_pct, avgPct, __ATOMIC_RELAXED);
         // Observe CX-domain IFPC collapse count (XOCLK_4) and GX power/clock state.
         uint32_t curIfpc = 0, curPwrClk = 0, ifpcDelta = 0;
         if (!padReadA750HfiCore(kPadGmuRegPwrCntXo4Low, curIfpc)) {
@@ -458,19 +634,56 @@ static void padGovernA750()
         }
         if (!padReadA750HfiCore(kPadGmuRegGfxPwrClkStatus, curPwrClk))
             __atomic_store_n(&padA750GfxPwrClkStatus, curPwrClk, __ATOMIC_RELAXED);
+        // Active-load IFPC suppression: hold GMU keepalive whenever the GPU is under sustained
+        // 3D/compute load or high-rate 120 Hz UI animation to avoid ~40/s GX power-collapse +
+        // AHB fence stalls (200-400 us each), releasing back to full IFPC after 200 ms of low
+        // load so loading screens (15-22% busy) and desktop stay cool like stock Android!
+        const bool ifpcWantPause = observed &&
+            (avgPct >= 35u || percent >= 50u ||
+             (sumLatches >= 5u && (avgPct >= 15u || percent >= 25u)) ||
+             (submitWake != 0 && (avgPct >= 25u || sumLatches >= 2u)));
+        if (ifpcWantPause) {
+            autoIfpcPause = true;
+            ifpcIdleNs = 0;
+        } else if (autoIfpcPause) {
+            if (!observed || (avgPct < 22u && percent < 28u)) {
+                ifpcIdleNs += ns;
+                if (ifpcIdleNs >= 200000000ull) {
+                    autoIfpcPause = false;
+                    ifpcIdleNs = 0;
+                }
+            } else {
+                ifpcIdleNs = 0;
+            }
+        }
+        if (ifpcPaused && ifpcDelta == 0 && padA750GxAwake()) {
+            if (ifpcSteadyTicks < 2u) ++ifpcSteadyTicks;
+            if (ifpcSteadyTicks >= 2u) {
+                __atomic_store_n(&padA750IfpcPaused, 1u, __ATOMIC_RELEASE);
+            }
+        } else {
+            ifpcSteadyTicks = 0;
+            __atomic_store_n(&padA750IfpcPaused, 0u, __ATOMIC_RELEASE);
+        }
         // A7xx RBBM ALWAYS_COUNT counts GX cycles (slot selector zero).
         // Under IFPC, only sample while GX is actively busy and awake under keepalive,
         // and require ifpcDelta == 0 so a mid-tick GX collapse never corrupts the delta.
         auto &io = padA750GmuDevice.io;
         uint32_t selector = UINT32_MAX, cycles = 0;
         bool counted = false;
-        // Never issue asynchronous GX MMIO reads (0x507/0x31c) while IFPC is active:
-        // GMU_PWR_COL_KEEPALIVE does not block an already-in-progress AHB fence closure,
-        // which caused FENCE_ERR + CP stall under 99% llama-bench compute transitions.
-        if (extended && percent >= 80 && !__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) &&
+        // Under IFPC, only sample GX RBBM ALWAYS_COUNT while active-load IFPC pause has
+        // steadily held keepalive across >= 2 DCVS ticks with zero collapse and GX awake.
+        const bool ifpcSteadyAwake = !__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) ||
+            (__atomic_load_n(&padA750IfpcPaused, __ATOMIC_ACQUIRE) && ifpcDelta == 0 && padA750GxAwake());
+        if (extended && percent >= 80 && ifpcSteadyAwake &&
+            !__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE) && padA750Accelerator) {
-            counted = !io.read32(io.cookie, ShengGmuGpu, 0x507 * 4, &selector) &&
-                !selector && !io.read32(io.cookie, ShengGmuGpu, 0x31c * 4, &cycles);
+            __atomic_add_fetch(&padA750DcvsInGx, 1u, __ATOMIC_SEQ_CST);
+            if (!__atomic_load_n(&padA750ResetInProgress, __ATOMIC_SEQ_CST) && padA750GxAwakeRaw()) {
+                counted = !io.read32(io.cookie, ShengGmuGpu, 0x507 * 4, &selector) &&
+                    !selector && !io.read32(io.cookie, ShengGmuGpu, 0x31c * 4, &cycles);
+            }
+            __atomic_sub_fetch(&padA750DcvsInGx, 1u, __ATOMIC_RELEASE);
         }
         if (counted && haveCycles && ifpcDelta == 0 && previousLevel == level && observed && percent >= 85) {
             const unsigned mhz = uint64_t(uint32_t(cycles - previousCycles)) * 1000 / ns;
@@ -518,44 +731,129 @@ static void padGovernA750()
         const uint64_t wait = __atomic_load_n(&padLastDisplayWait, __ATOMIC_RELAXED);
         uint64_t ageNs = UINT64_MAX;
         if (wait && now >= wait) absolutetime_to_nanoseconds(now - wait, &ageNs);
-        // A monitored 120 Hz swap waited on a producer fence. Hold the boost
-        // for 250 ms while the GPU remains active so 120 Hz video/animations
-        // do not sawtooth down into the 231 MHz / 2.1 GB/s DDR starvation band.
+        uint64_t swapAgeNs = UINT64_MAX;
+        if (lastSwapAbs && now >= lastSwapAbs) absolutetime_to_nanoseconds(now - lastSwapAbs, &swapAgeNs);
+        // Track active display swap cadence (opd2404_direct_latches) in addition to fence waits
+        // so 120 Hz UI animations with UntilFenceReady==0 (e.g. Finder Genie, WindowMove_Opaque,
+        // Sheet, SmoothScroll) never lose displayBound and sawtooth down to 231-578 MHz.
+        const unsigned instantPct = percent > avgPct ? percent : avgPct;
+        const bool activeDisplaySwaps = (swapAgeNs <= 300000000ull) && (sumLatches >= 2u || latchDelta >= 1u);
+        const bool highRateAnim = activeDisplaySwaps && (sumLatches >= 5u);
         const bool displayBound = extended && ceiling == padTopLevel && observed &&
-            avgPct >= 3 && ageNs <= 250000000ull;
+            (avgPct >= 3 || percent >= 12 || fenceMissDelta >= 1u || beforeMissDelta >= 1u) &&
+            (ageNs <= 300000000ull || activeDisplaySwaps);
+        const bool gpuLoadedForBoost = (avgPct >= 42u);
+        if (displayBound && gpuLoadedForBoost && (fenceMissDelta >= 1u || over8Delta >= 1u)) {
+            uiAnimHoldUntil = now + uiAnimHoldAbs;
+        }
+        const bool uiAnimBoostActive = displayBound && (now < uiAnimHoldUntil) &&
+            (avgPct >= 38u || (highRateAnim && avgPct >= 34u));
         const unsigned lightFloor = (extended && ceiling == padTopLevel) ? 2u : 1u;
         unsigned target = level;
         if (cooling) {
             target = 1;
             quiet = 0;
-        } else if ((avgPct >= 92 && sumNs >= 48000000ull) || fullBusyStreak >= 2u) {
-            // Saturated heavy GPU load (Cyberpunk / Geekbench / llama): full 903 MHz within 24 ms.
+        } else if ((avgPct >= 92 && sumNs >= 48000000ull) || (fullBusyNs >= 24000000ull && avgPct >= 55u)) {
+            // Saturated heavy GPU load (Cyberpunk / 3DMark / Geekbench / llama): full 903 MHz
+            // within 24 ms without letting 2-ms early-wake loading bursts blast to 903 MHz.
             target = ceiling;
             quiet = 0;
             stepCooldownNs = 0;
-        } else if (avgPct >= 86 || (displayBound && avgPct >= 82)) {
-            // Approaching frame budget: step up smoothly (+2 levels) with 48 ms hysteresis.
-            if (stepCooldownNs >= 48000000ull || level <= 3u) {
+        } else if (displayBound && (fenceMissDelta >= 1u || sumFenceMiss >= 1u)) {
+            // DPU missed 120 Hz VSync waiting on a GPU producer fence: only jump to 680..903 MHz
+            // when GPU is genuinely loaded or running a high-rate 120 Hz animation; during light
+            // 15-22% loading screens cap boost to 422 MHz (lvl 4) matching Android (231-366 MHz)
+            // so shader compilation never pre-heats the GPU die +15 C before Frame 1.
+            if (!gpuLoadedForBoost) {
+                const unsigned lightMissCap = ceiling >= 3u ? 3u : ceiling;
+                if (level < lightMissCap) {
+                    __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                    target = lightMissCap;
+                    stepCooldownNs = 0;
+                }
+            } else if (fenceMissDelta >= 1u) {
+                const unsigned bump = (level < 8u && ceiling >= 8u)
+                    ? 8u
+                    : ((sumFenceMiss >= 2u) ? ceiling : (level + 2u <= ceiling ? level + 2u : ceiling));
+                if (level < bump) __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                target = bump > level ? bump : level;
+                stepCooldownNs = 0;
+            } else if (level < 8u && ceiling >= 8u) {
+                __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                target = 8u;
+                stepCooldownNs = 0;
+            } else if (level < ceiling && stepCooldownNs >= 24000000ull && sumFenceMiss >= 2u) {
+                __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                target = level + 1u <= ceiling ? level + 1u : ceiling;
+                stepCooldownNs = 0;
+            }
+            quiet = 0;
+        } else if (displayBound && over8Delta >= 1u && gpuLoadedForBoost && level < ceiling) {
+            // A >8 ms GPU job just completed while display is actively loaded: only jump
+            // all the way to ceiling when genuinely saturated (>= 62% avg busy); for light
+            // 42..61% loading-screen frames step to efficient 578 MHz (lvl 6) so loading
+            // never pre-heats the GPU die +10 C before Frame 1.
+            const unsigned over8Target = (avgPct >= 62u) ? ceiling : (ceiling >= 6u ? 6u : ceiling);
+            if (level < over8Target) {
+                __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                target = over8Target;
+                stepCooldownNs = 0;
+            }
+            quiet = 0;
+        } else if (displayBound && beforeMissDelta >= 1u && avgPct >= 38u && level < 6u && ceiling >= 6u) {
+            // CPU-side VSync miss (BeforeFenceQuery): GPU is not the direct stall; only ensure
+            // GPU is out of low idle clocks (>= 578 MHz) when GPU is genuinely loaded.
+            __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+            target = 6u;
+            stepCooldownNs = 0;
+            quiet = 0;
+        } else if (submitWake != 0 && extended && observed && level < 6u && ceiling >= 6u &&
+                   (gpuLoadedForBoost || (highRateAnim && avgPct >= 28u))) {
+            // Cold-start interactive burst waking from 231..500 MHz idle: keep light 18..37%
+            // loading screens at Android-like 366 MHz (lvl 3) and lift heavy bursts to 578 MHz.
+            const unsigned wakeLvl = (avgPct >= 38u) ? 6u : 3u;
+            if (level < wakeLvl) {
+                __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                target = wakeLvl;
+                stepCooldownNs = 0;
+            }
+            quiet = 0;
+        } else if (displayBound && level < 6u && ceiling >= 6u && avgPct >= 38u) {
+            // Cold-start 120 Hz animation burst waking from idle: step directly to efficient
+            // 578 MHz (lvl 6); heavier load ramps smoothly to 680-903 MHz via busy thresholds.
+            __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+            target = 6u;
+            stepCooldownNs = 0;
+            quiet = 0;
+        } else if (avgPct >= 86 || (displayBound && gpuLoadedForBoost && instantPct >= 82)) {
+            // Approaching frame budget: step up smoothly (+2 levels) with hysteresis.
+            const uint64_t minCool = displayBound ? 24000000ull : 48000000ull;
+            if (stepCooldownNs >= minCool || level <= 5u) {
                 if (displayBound && level < ceiling)
                     __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                 target = level + 2 <= ceiling ? level + 2 : ceiling;
                 stepCooldownNs = 0;
             }
             quiet = 0;
-        } else if (avgPct >= 78 || (displayBound && (avgPct >= 68 ||
-                                    (sumOver8 >= 2u && avgPct >= 52 && level < 6u)))) {
-            // Target the 58..68% GPU efficiency sweet-spot:
-            // 60 FPS gaming locks cleanly at 578-629 MHz (lvl 6-7) without UntilFenceReady
-            // misses; heavy scenes scale freely up to 903 MHz.
-            const uint64_t minCool = (avgPct >= 68) ? 48000000ull : 80000000ull;
-            if (stepCooldownNs >= minCool || level <= 2u) {
-                if (level < ceiling)
-                    __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
-                target = level + 1 <= ceiling ? level + 1 : ceiling;
+        } else if (avgPct >= 78 || (displayBound && gpuLoadedForBoost && (instantPct >= 68 ||
+                                    (sumOver8 >= 2u && instantPct >= 52 && level < 6u)))) {
+            // Target the 58..68% GPU efficiency sweet-spot while eliminating 231->578 MHz ramp lag
+            // on bursty 120 Hz UI/Maps frames.
+            if (displayBound && level < 6u && ceiling >= 6u) {
+                __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                target = 6u;
                 stepCooldownNs = 0;
+            } else {
+                const uint64_t minCool = (instantPct >= 68) ? 32000000ull : 64000000ull;
+                if (stepCooldownNs >= minCool || level <= 2u) {
+                    if (level < ceiling)
+                        __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                    target = level + 1 <= ceiling ? level + 1 : ceiling;
+                    stepCooldownNs = 0;
+                }
             }
             quiet = 0;
-        } else if (displayBound && sumOver8 >= 1u && level <= 6u) {
+        } else if (displayBound && sumOver8 >= 1u && avgPct >= 38u && level <= 6u) {
             // Hold >= 578 MHz (lvl 6) whenever display is actively waiting on >8 ms 60 FPS frames
             // so GPU never dips to 500 MHz and misses 60 Hz VSync.
             if (level < 6u && ceiling >= 6u) {
@@ -564,20 +862,34 @@ static void padGovernA750()
                 stepCooldownNs = 0;
             }
             quiet = 0;
-        } else if (avgPct < 3) {
-            // Truly idle (static screen): drop to level 1 (231 MHz) after 300 ms.
+        } else if (avgPct < 3 && percent < 10) {
+            // Prompt two-stage idle drop: step down to low-voltage 422 MHz (lvl 4) after 200 ms,
+            // then drop to level 1 (231 MHz) + full IFPC after 200 ms more (400 ms total idle).
             quiet += ns;
-            if (quiet >= 300000000) {
+            if (level > 4u && ceiling >= 4u && quiet >= 200000000) {
+                target = 4u;
+                quiet = 0;
+            } else if (level <= 4u && quiet >= 200000000) {
                 target = 1;
                 quiet = 0;
             }
         } else if (avgPct < (displayBound ? 58u : 66u)) {
-            // While display is actively waiting on GPU producer fences (displayBound),
-            // step down below 58% (after 400 ms at lvl 7, 240 ms otherwise) down to lvl 6
-            // (578 MHz) while >8 ms frames persist, or down to lightFloor when frames are <8 ms.
-            // When !displayBound (plenty of frame headroom), ease smoothly below 66% after 120 ms.
-            const unsigned floorLvl = displayBound ? ((sumOver8 >= 1u && ceiling >= 6u) ? 6u : lightFloor) : 1u;
-            const uint64_t downHoldNs = displayBound ? ((level == 7u) ? 400000000ull : 240000000ull) : 120000000ull;
+            // While display is actively compositing (displayBound), keep GPU in the cool
+            // 500-680 MHz efficiency band proportional to actual load rather than pinning
+            // 770-903 MHz during light desktop scrolling.
+            const unsigned uiFloor = uiAnimBoostActive
+                ? ((avgPct >= 45u && ceiling >= 10u) ? 10u : (ceiling >= 8u ? 8u : ceiling))
+                : ((highRateAnim && avgPct >= 38u && ceiling >= 6u)
+                    ? 6u
+                    : ((sumOver8 >= 1u && avgPct >= 38u && ceiling >= 6u)
+                        ? 6u
+                        : ((avgPct >= 36u && ceiling >= 5u)
+                            ? 5u
+                            : (((avgPct >= 24u || percent >= 40u) && ceiling >= 3u) ? 3u : lightFloor))));
+            const unsigned floorLvl = displayBound ? uiFloor : 1u;
+            const uint64_t downHoldNs = displayBound
+                ? ((avgPct < 32u && level >= 6u) ? 60000000ull : ((level >= 7u) ? 180000000ull : 120000000ull))
+                : 100000000ull;
             if (level < floorLvl) {
                 if (displayBound) __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                 target = floorLvl;
@@ -601,16 +913,14 @@ static void padGovernA750()
             }
             quiet = 0;
         }
-        // Ease smoothly across the 5 C warm band (88..93 C) down to level 4 (422 MHz)
-        // while keeping the full hard cooldown latch to level 1 (231 MHz) at >= 93 C.
+        // Match bound stock OPD2404 FDT thermal_zone41..48 (tj_cfg = 95.0 C, no pre-trip):
+        // - Strictly honor step_wise thermalCap governed at stock 95.0 C (`padGpuTrip`).
         if (cooling) {
             __atomic_fetch_add(&padCoolingSamples, 1u, __ATOMIC_RELAXED);
-        } else if (extended && observed && temperature > resumeTemperature) {
-            const unsigned warmFloor = ceiling >= 4u ? 4u : 1u;
-            const unsigned headroom = unsigned(coolingTemperature - temperature);
-            const unsigned limit = warmFloor + (ceiling - warmFloor) * headroom / padGpuHysteresis;
-            if (target > limit) {
-                target = limit;
+        } else if (extended && observed) {
+            const unsigned effCap = thermalCap < ceiling ? thermalCap : ceiling;
+            if (target > effCap) {
+                target = effCap;
                 __atomic_fetch_add(&padWarmLimitSamples, 1u, __ATOMIC_RELAXED);
             }
         }
@@ -675,12 +985,19 @@ static void padGovernA750()
                 level = target;
             }
         }
-        // Only arm early display-fence wakeup from idle/desktop clocks (<= 310 MHz, level <= 2)
-        // so 120 Hz UI/animations wake instantly without causing an early-wake storm
-        // during steady 60 FPS gaming at active clocks (>= 366 MHz).
+        // Arm early display-fence wakeup from idle/desktop clocks (<= 422 MHz, level <= 4)
+        // OR whenever a recent VSync fence miss or >8 ms job occurred below ceiling so 120 Hz
+        // animations wake immediately without causing an early-wake storm during steady 60 FPS gaming.
         eligible = extended && observed && !cooling && temperature < resumeTemperature &&
-                   ceiling == padTopLevel && level <= 2u;
+                   ceiling == padTopLevel &&
+                   (level <= 6u ||
+                    ((fenceMissDelta >= 1u || sumFenceMiss >= 1u || over8Delta >= 1u ||
+                      highRateAnim || uiAnimBoostActive ||
+                      ((beforeMissDelta >= 1u || sumBeforeMiss >= 1u) &&
+                       (avgPct >= 10u || percent >= 18u))) &&
+                     level < ceiling));
     }
+    __atomic_store_n(&padA750IfpcPaused, 0u, __ATOMIC_RELEASE);
     if (ifpcPaused) padA750KeepaliveSet(false);
     if (padA750HfiHealthy()) {
         meter.release();

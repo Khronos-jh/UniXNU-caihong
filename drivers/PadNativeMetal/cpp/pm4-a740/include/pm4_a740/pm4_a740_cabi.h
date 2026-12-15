@@ -20,7 +20,7 @@ extern "C" {
  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
 #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
 
-#define NM_PM4_LRZ_MAX_SLOTS 4u
+#define NM_PM4_LRZ_MAX_SLOTS 8u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)
 
 typedef struct NmPm4LrzSlot {
@@ -180,6 +180,12 @@ uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
 void nm_pm4_a740_reset_pass_emit_stats(void);
 
 /* Optional per-pass hardware CP_ALWAYS_ON_COUNTER profiler (zero overhead when unarmed). */
+/* NATIVE_METAL_PROFILE_CTRS=1 layout inside the pass-profile BO: per timestamp slot, 52 dwords of
+ * A7xx perf counters (SP slots 1..15, TP slots 1..4, UCHE slots 1..6, RBBM slot 0 GPU cycles; 64-bit LO/HI pairs) starting at
+ * NM_PM4_PROF_CTR_OFFSET. The BO must then hold NM_PM4_PROF_CTR_OFFSET + max_slots * 208 bytes. */
+#define NM_PM4_PROF_CTR_OFFSET 16384u
+#define NM_PM4_PROF_CTR_DWORDS 52u
+
 typedef struct NmPm4PassProfileEntry {
     uint32_t kind;        /* 1=RP_GMEM, 2=RP_SYSMEM, 3=COMPUTE, 4=BLIT */
     uint32_t width;
@@ -200,6 +206,18 @@ void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
 uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
                                   uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
                                   uint32_t *out_batch_end_slot);
+
+typedef struct NmPm4LinearFbProbeEntry {
+    uint64_t sig;
+    uint32_t start_slot;
+    uint32_t end_slot;
+} NmPm4LinearFbProbeEntry;
+
+void nm_pm4_a740_linear_fb_adapt_arm(const uint64_t *promote_sigs, uint32_t promote_count,
+                                     const uint64_t *cooldown_sigs, uint32_t cooldown_count,
+                                     uint64_t probe_ts_va, uint32_t max_slots);
+uint32_t nm_pm4_a740_linear_fb_adapt_take(NmPm4LinearFbProbeEntry *out_probes, uint32_t max_probes,
+                                          uint32_t *out_saw_candidate);
 
 #ifdef __cplusplus
 }

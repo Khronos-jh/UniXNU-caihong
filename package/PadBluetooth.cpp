@@ -597,10 +597,20 @@ extern "C" unsigned opd2404_bluetooth_report(char *out,size_t room) {
         if (generation == __atomic_load_n(&closedGeneration,__ATOMIC_RELAXED) && extra>0 && size_t(extra)<room-n) n+=extra;
     }
     if (vscShim.vscCount || vscShim.stdErrors) {
-        int extra = snprintf(out+n, room-n, "OPD2404 bt-shim: vsc=%u unique=%u std_err=%u last_err=%x scan_en=%x le_san=%u has_rand=%u\n",
+        int extra = snprintf(out+n, room-n, "OPD2404 bt-shim: vsc=%u unique=%u std_err=%u last_err=%x scan_en=%x le_san=%u has_rand=%u",
                              vscShim.vscCount, vscShim.vscUnique, vscShim.stdErrors, vscShim.lastStdError,
                              unsigned(vscShim.lastScanEnable), vscShim.leSanitizedCount, unsigned(vscShim.hasRandomAddress));
         if (extra > 0 && size_t(extra) < room-n) n += extra;
+        if (vscShim.vscUnique) {
+            const uint32_t lim = vscShim.vscUnique < 24u ? vscShim.vscUnique : 24u;
+            int op = snprintf(out+n, room-n, " ops=");
+            if (op > 0 && size_t(op) < room-n) n += op;
+            for (uint32_t i = 0; i < lim; ++i) {
+                op = snprintf(out+n, room-n, "%s%04x", i ? "," : "", vscShim.vscOpcodes[i]);
+                if (op > 0 && size_t(op) < room-n) n += op;
+            }
+        }
+        if (size_t(n) + 1u < room) { out[n++] = '\n'; out[n] = '\0'; }
     }
     return n;
 }

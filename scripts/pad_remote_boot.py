@@ -44,7 +44,7 @@ def temporary_usb_boot(expected=None):
     require(sha(carrier) == record['firmware_sha256'], 'UEFI carrier differs from its board record')
     route = bound_usb_route()
     tablet = PadRecoveryADB()
-    verify_boot_gpt(tablet, ROOT / 'out/ufs-300g/reviewed')
+    verify_boot_gpt(tablet, ROOT / 'out/ufs-370g/reviewed')
     if expected:
         with Path(__file__).with_suffix('.sh').open('rb') as helper:
             tablet.run('shell', '-T', bound(f'sh -s -- boot-ready {expected}'), stdin=helper)
@@ -103,7 +103,7 @@ def setup_wireless():
 
 
 def run_update(adb, boot_build, launch=False):
-    verify_boot_gpt(adb, ROOT / 'out/ufs-300g/reviewed')
+    verify_boot_gpt(adb, ROOT / 'out/ufs-370g/reviewed')
     payload, expected, _ = verified_boot_image(None, boot_build)
     stage_name = 'upload-' + uuid.uuid4().hex
     stage = BASE + '/' + stage_name
@@ -118,6 +118,8 @@ def run_update(adb, boot_build, launch=False):
     try:
         with helper.open('rb') as src:
             upload(adb, stage + '/launcher.sh', src)
+        with helper.open('rb') as src:
+            upload(adb, BASE + '/launcher.sh', src)
         print('Uploading the macOS Boot image over ADB.', flush=True)
         with subprocess.Popen(['gzip', '-1c', str(payload)], stdout=subprocess.PIPE) as gz:
             try:

@@ -139,13 +139,20 @@ def main():
         if display_source.count(marker) != 1:
             raise SystemExit(f"Review the updated GOP entry point for {fragment.name}")
         display_source = display_source.replace(marker, fragment.read_text() + "\n" + marker)
+    pm_entry = "    IOReturn setPowerState(unsigned long ordinal,IOService *device) override {\n"
+    if display_source.count(pm_entry) == 1:
+        display_source = display_source.replace(
+            pm_entry,
+            pm_entry + "        opd2404_register_gop_power_fn(&NativeLegacyDisplay::padApiPowerTrampoline);\n",
+        )
     if os.environ.get("UNIXNU_PAD_DIRECT_UFS") == "1":
         flip = (DEVICE / "package/PadDpuScanout.inc").read_text()
         surface_copy = """        if (directCandidate) {
             const int slot = directSlot(surface, memory);
             if (slot >= 0) {
                 const uint64_t began = nowUs();
-                padCleanDirectScanout(request, slot, directSlots[slot].physical, source->getVirtualAddress(), static_cast<unsigned>(sourceStride * height));
+                const unsigned cleanLen = padDirectCleanBytes(directSlots[slot].physical, source->getLength(), static_cast<unsigned>(sourceStride * height));
+                padCleanDirectScanout(request, slot, directSlots[slot].physical, source->getVirtualAddress(), cleanLen);
                 opd2404_source_views[3] = static_cast<uint32_t>(nowUs() - began);
                 OSSafeReleaseNULL(padNextView);
                 padNextView = source;
@@ -209,6 +216,17 @@ def main():
         }"""),
             ("static constexpr unsigned kDirectSlots=4;",
              "static constexpr unsigned kDirectSlots=8;"),
+            ("        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}",
+             """        const bool ubwcEnabled = __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) != 0;
+        for (unsigned k = 0; k < kDirectSlots; ++k) {
+            if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
+                const bool match = !&opd2404_ubwc_companion_matches ||
+                    (!ubwcEnabled ? !padSlotUbwc[k].active
+                                  : opd2404_ubwc_companion_matches(padSlotIosPa0[k], padSlotCompMem[k], padSlotUbwc[k].active));
+                if (match) { directSlots[k].used = directClock; return int(k); }
+                directSlots[k].used = 0;
+            }
+        }"""),
             ("if(int(k)==shownSlot || int(k)==pendingSlot)continue;",
              "if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==padShownSlot1 || int(k)==padPendingSlot1 || int(k)==padAllocSlot0)continue;"),
             ("        ++directClock;\n        int pick=-1;",
@@ -216,18 +234,54 @@ def main():
             ("if(pick<0)return -1;",
              "if(pick<0){opd2404_dpu_detach_stats[49]=1;return -1;}"),
             ("if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}",
-             "if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){opd2404_dpu_detach_stats[49]=3;opd2404_dpu_detach_stats[50]=uint32_t(memory->getLength());native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}"),
+             """if (memory->getLength() > 8192ull * 4096 || memory->prepare() != kIOReturnSuccess) {
+            opd2404_dpu_detach_stats[49] = 3; opd2404_dpu_detach_stats[50] = uint32_t(memory->getLength());
+            native_legacy_direct[2] = native_legacy_direct[2] + 1; return -1;
+        }
+        IOByteCount iosSeg0Len = 0;
+        const uint64_t iosPa0 = memory->getPhysicalSegment(0, &iosSeg0Len, kIOMemoryMapperNone);
+        IOMemoryDescriptor *compMem = nullptr;
+        PadUbwcScanInfo slotUbwc{};
+        if (ubwcEnabled && iosPa0 && &opd2404_retain_ubwc_companion &&
+            opd2404_retain_ubwc_companion(iosPa0, &compMem, &slotUbwc.totalBytes,
+                &slotUbwc.pixelOffset, &slotUbwc.pixelPitch, &slotUbwc.flagPitch)) {
+            if (compMem) {
+                if (compMem->getLength() <= 8192ull * 4096 && compMem->getLength() >= uint64_t(slotUbwc.totalBytes)) {
+                    slotUbwc.active = true;
+                } else {
+                    compMem->complete();
+                    OSSafeReleaseNULL(compMem);
+                }
+            } else if (memory->getLength() >= uint64_t(slotUbwc.totalBytes)) {
+                slotUbwc.active = true;
+            }
+        }
+        IOMemoryDescriptor *scanMem = compMem ? compMem : memory;
+        if (compMem) memory->complete();"""),
+            ("for(IOByteCount offset=0;offset<memory->getLength() && ok;) {\n            IOByteCount length=0;\n            const addr64_t pa=memory->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);\n            if(!pa || (pa&0xfff) || !length){ok=false;break;}\n            for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096)directPages[count++]=pa+at;\n            offset+=length;\n        }",
+             """for (IOByteCount offset = 0; offset < scanMem->getLength() && ok;) {
+            IOByteCount length = 0;
+            const addr64_t pa = scanMem->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+            if (!pa || (pa & 0xfff) || !length || (length < scanMem->getLength() - offset && (length & 0xfff))) { ok = false; break; }
+            for (IOByteCount at = 0; at < length && offset + at < scanMem->getLength(); at += 4096) directPages[count++] = pa + at;
+            offset += length;
+        }"""),
             ("if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}",
-             "if(!iova){opd2404_dpu_detach_stats[49]=ok?6u:5u;opd2404_dpu_detach_stats[50]=(count<<8)|uint32_t(pick&0xff);memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}"),
+             "if(!iova){opd2404_dpu_detach_stats[49]=ok?6u:5u;opd2404_dpu_detach_stats[50]=(count<<8)|uint32_t(pick&0xff);if(compMem){compMem->complete();OSSafeReleaseNULL(compMem);}else memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}"),
             ("slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);",
              "if (!native_ufs_dpu_map(unsigned(pick),nullptr,0)) { opd2404_dpu_detach_stats[49]=2; return -1; }\n            "
-             "padSlotUncached[pick] = false;\n            "
-             "slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);"),
+             "padSlotUncached[pick] = false; padSlotUbwc[pick] = {}; padSlotIosPa0[pick] = 0;\n            "
+             "if (&opd2404_set_dpu_scanout_slot) opd2404_set_dpu_scanout_slot(unsigned(pick), 0);\n            "
+             "if (padSlotCompMem[pick]) { padSlotCompMem[pick]->complete(); OSSafeReleaseNULL(padSlotCompMem[pick]); }\n            "
+             "else { slot.memory->complete(); }\n            "
+             "OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);"),
             ("slot={surface,memory,iova,directClock,directPages[0]};",
              "slot={surface,memory,iova,directClock,directPages[0]};\n        "
+             "padSlotCompMem[pick] = compMem;\n        "
+             "padSlotUbwc[pick] = slotUbwc;\n        "
+             "padSlotIosPa0[pick] = iosPa0;\n        "
+             "if (&opd2404_set_dpu_scanout_slot) opd2404_set_dpu_scanout_slot(unsigned(pick), iosPa0);\n        "
              "padSlotUncached[pick] = &opd2404_pages_uncached && opd2404_pages_uncached(directPages, count);"),
-            ("if(!pa || (pa&0xfff) || !length){ok=false;break;}",
-             "if(!pa || (pa&0xfff) || !length || (length < memory->getLength()-offset && (length&0xfff))){ok=false;break;}"),
             ("    void startDirect() {", flip + "\n    void startDirect() {"),
             ("        if(!request || !isValidated(request)){stat(4);return;}",
              """        if(!request){stat(4);padUpdateLiveDiag(4u);return;}
@@ -557,6 +611,13 @@ def main():
                           'extern "C" uint64_t opd2404_present_us[2];\n'
                           'extern "C" uint32_t opd2404_dpu_interrupts[5];\n'
                           'extern "C" uint32_t opd2404_dpu_detach_stats[52];\n'
+                          'extern "C" int opd2404_dpu_ubwc_scanout;\n'
+                          'extern "C" uint32_t opd2404_dpu_ubwc_flips;\n'
+                          'extern "C" bool opd2404_query_ubwc_surface(uint64_t, uint32_t *, uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));\n'
+                          'class IOMemoryDescriptor;\n'
+                          'extern "C" bool opd2404_retain_ubwc_companion(uint64_t, IOMemoryDescriptor **, uint32_t *, uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));\n'
+                          'extern "C" bool opd2404_ubwc_companion_matches(uint64_t, const IOMemoryDescriptor *, bool) __attribute__((weak_import));\n'
+                          'extern "C" void opd2404_set_dpu_scanout_slot(unsigned, uint64_t) __attribute__((weak_import));\n'
                           'extern "C" void opd2404_display_fence_wait();\n'
                           'extern "C" void opd2404_scanout_latched(const uintptr_t *, unsigned, uintptr_t);\n' + display_source)
         # Publish the measured hardware mode through the refresh callback, timing
@@ -621,7 +682,9 @@ def main():
     display_view.write_text('extern "C" unsigned opd2404_display_queue_events[3];\n'
                             'extern "C" void opd2404_note_gop_power_on(void *);\n'
                             'extern "C" void opd2404_note_gop_power_request(unsigned long);\n'
-                            'extern "C" void opd2404_gop_set_asleep(bool);\n' + display_source)
+                            'extern "C" void opd2404_gop_set_asleep(bool);\n'
+                            'typedef int (*Opd2404GopPowerFn)(void *, unsigned long);\n'
+                            'extern "C" void opd2404_register_gop_power_fn(Opd2404GopPowerFn);\n' + display_source)
 
     compile_recipe = TREE / "scripts/build-arm-driver.py"
     compile_source = compile_recipe.read_text()
@@ -699,7 +762,13 @@ def main():
             if os.environ.get("UNIXNU_PAD_BACKLIGHT_PM") == "1":
                 backlight = namespace["OUT"] / "PadBacklight.o"
                 namespace["compile_cpp"](DEVICE / "package/PadBacklight.cpp", backlight, ("-I", str(shared_power)))
-                provider_objects.append(backlight)
+                backlight_svc = namespace["OUT"] / "PadBacklightService.o"
+                backlight_svc_late = namespace["OUT"] / "PadBacklightService.late.o"
+                namespace["compile_cpp"](DEVICE / "package/PadBacklightService.cpp", backlight_svc, ("-I", str(shared_power)))
+                subprocess.run(["llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
+                                "--globalize-symbol=__GLOBAL__sub_I_PadBacklightService.cpp",
+                                backlight_svc, backlight_svc_late], check=True)
+                provider_objects.extend([backlight, backlight_svc_late])
             if os.environ.get("UNIXNU_PAD_BLUETOOTH") == "1":
                 sys.path.insert(0, str(DEVICE / "scripts"))
                 from build_pad_bluetooth import board_objects
@@ -715,12 +784,70 @@ def main():
             namespace["compile_cpp"](DEVICE / "package/PadPmicGlink.cpp", pmic, ("-I", str(shared_power)))
             sc8547 = namespace["OUT"] / "PadSc8547.o"
             namespace["compile_cpp"](DEVICE / "package/PadSc8547.cpp", sc8547, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            pencil = namespace["OUT"] / "PadPencilCharger.o"
+            namespace["compile_cpp"](DEVICE / "package/PadPencilCharger.cpp", pencil, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            sensors = namespace["OUT"] / "PadSensors.o"
+            namespace["compile_cpp"](DEVICE / "package/PadSensors.cpp", sensors, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            haptics = namespace["OUT"] / "PadHaptics.o"
+            namespace["compile_cpp"](DEVICE / "package/PadHaptics.cpp", haptics, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            fastrpc = namespace["OUT"] / "PadFastRpc.o"
+            namespace["compile_cpp"](DEVICE / "package/PadFastRpc.cpp", fastrpc, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            dp_drv = namespace["OUT"] / "PadDp.o"
+            namespace["compile_cpp"](DEVICE / "package/PadDp.cpp", dp_drv, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            ext_disp_obj = namespace["OUT"] / "PadExternalDisplay.o"
+            ext_disp_late = namespace["OUT"] / "PadExternalDisplay.late.o"
+            namespace["compile_cpp"](
+                DEVICE / "package/PadExternalDisplay.cpp",
+                ext_disp_obj,
+                (
+                    "-I", str(namespace["OUT"]),
+                    "-I", str(driver_dir),
+                    "-I", str(DEVICE / "package"),
+                    "-DNATIVE_LEGACY_MACOS=1",
+                    "-DNATIVE_LEGACY_DEFAULT_SURFACE=1",
+                    "-DNATIVE_LEGACY_CANCEL_SWAPS=1",
+                ),
+            )
+            # Qualify PadExternalDisplay's arm64e PAC vtable against IOMobileFramebufferLegacy
+            ext_raw = ext_disp_obj.read_bytes()
+            ext_img = namespace["macho"](ext_raw)
+            ext_st = next(p for c, p, _ in ext_img["commands"] if c == 2)
+            ext_sy, ext_cnt, ext_strs, _ = __import__("struct").unpack_from("<4I", ext_raw, ext_st + 8)
+            ext_syms = []
+            for _i in range(ext_cnt):
+                _ix, _kind, _sec, _, _va = __import__("struct").unpack_from("<IBBHQ", ext_raw, ext_sy + _i * 16)
+                ext_syms.append((ext_raw[ext_strs + _ix:ext_raw.index(b"\0", ext_strs + _ix)].decode(), _va, _kind))
+            ext_vt = next(va for name, va, _ in ext_syms if name == "__ZTV18PadExternalDisplay")
+            ext_entries = {}
+            for _seg in ext_img["segments"]:
+                for _sec in _seg["sections"]:
+                    if _sec["va"] <= ext_vt < _sec["va"] + _sec["size"]:
+                        _ro, _rc = __import__("struct").unpack_from("<2I", ext_raw, _sec["command_offset"] + 56)
+                        for _i in range(_rc):
+                            _off, _bits = __import__("struct").unpack_from("<2I", ext_raw, _ro + _i * 8)
+                            if _bits >> 27 & 1 and _bits >> 25 & 3 == 3 and _bits >> 28 == 11:
+                                _word = __import__("struct").unpack_from("<Q", ext_raw, _sec["fileoff"] + _off)[0]
+                                ext_entries[_sec["va"] + _off] = (ext_syms[_bits & 0xffffff][0], _word)
+            ext_slots = namespace["slots"]
+            ext_compiled = [ext_entries.get(ext_vt + 16 + _i * 8) for _i in range(len(ext_slots))]
+            if not all(ext_compiled) or (ext_vt + 16 + len(ext_slots) * 8) in ext_entries:
+                raise SystemExit("PadExternalDisplay vtable size mismatch with IOMobileFramebufferLegacy")
+            for _i, (_name, _word) in enumerate(ext_compiled):
+                if not (_word >> 63 and (_word >> 48) & 1 and (_word >> 49) & 3 == 0 and ((_word >> 32) & 0xffff) == ext_slots[_i][1]):
+                    raise SystemExit(f"PadExternalDisplay slot {_i} ({_name}) PAC discriminator mismatch")
+            ext_undef = {n for n, _, k in ext_syms if k == 1 and "IOMobileFramebufferLegacy" in n}
+            if not (ext_undef <= set(namespace["bindings"])):
+                raise SystemExit("PadExternalDisplay unbound IOMobileFramebufferLegacy imports: " +
+                                 ", ".join(sorted(ext_undef - set(namespace["bindings"]))))
+            subprocess.run(["llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
+                            "--globalize-symbol=__GLOBAL__sub_I_PadExternalDisplay.cpp",
+                            ext_disp_obj, ext_disp_late], check=True)
             battery = namespace["OUT"] / "PadBattery.o"
             namespace["compile_cpp"](DEVICE / "package/PadBattery.cpp", battery)
             late_battery = namespace["OUT"] / "PadBattery.late.o"
             subprocess.run(["llvm-objcopy", "--remove-section=__DATA,__mod_init_func",
                             "--globalize-symbol=__GLOBAL__sub_I_PadBattery.cpp", battery, late_battery], check=True)
-            provider_objects.extend([pmic, sc8547, late_battery])
+            provider_objects.extend([pmic, sc8547, pencil, sensors, haptics, fastrpc, dp_drv, ext_disp_late, late_battery])
             smc = namespace["OUT"] / "PadSmc.o"
             late_smc = namespace["OUT"] / "PadSmcLate.o"
             namespace["compile_cpp"](DEVICE / "package/PadSmc.cpp", smc)

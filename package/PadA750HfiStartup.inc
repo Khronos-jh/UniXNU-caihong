@@ -418,10 +418,10 @@ static void padStartA750Hfi()
                 exchange = padA750HfiExchange(id, payload, size, header, error);
             }
         }
-        // Keep ACD disabled by default without sending AOSS acd=0 (matching v99-v151):
-        // stock ACD tables drooped 231-578 MHz to 208/289 MHz in Genshin, while sending
-        // an explicit AOSS acd=0 message is unnecessary when ACD is never enabled.
-        unsigned acdDisable = 1;
+        // Enable stock OPD2404 GPU Adaptive Clock Distribution (ACD) by default to match
+        // Android's GX voltage/thermal envelope (~77-81 C @ 903 MHz sustained). Boot arg
+        // `opd2404-gpu-no-acd=1` remains available as a diagnostic disable toggle.
+        unsigned acdDisable = 0;
         PE_parse_boot_argn("opd2404-gpu-no-acd", &acdDisable, sizeof(acdDisable));
         if (acdDisable) {
             __atomic_store_n(&padA750AcdQmpStage, 0u, __ATOMIC_RELAXED);

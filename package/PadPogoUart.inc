@@ -249,9 +249,18 @@ extern "C" IOReturn opd2404_pogo_uart_write(void *se, void *txEnable, const uint
     return finished ? kIOReturnSuccess : kIOReturnTimeout;
 }
 
+extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
+extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
+
 static void pogoWakeCover(IOService *keyboard)
 {
     static const uint8_t cmd[] = {0x3a, 3, 2, 1, 0};
+    opd2404_pogo_send(keyboard, cmd, sizeof(cmd));
+}
+
+static void pogoSleepCover(IOService *keyboard)
+{
+    static const uint8_t cmd[] = {0x3a, 3, 2, 1, 1};
     opd2404_pogo_send(keyboard, cmd, sizeof(cmd));
 }
 
@@ -362,6 +371,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
     bool powered = (readRegister(rail, 4) & 2) != 0;
     bool held = false;
     bool backAsEsc = false;
+    bool coverLcdAsleep = false;
     uint8_t lastKeys[8]{};
     auto submitMergedKeys = [&](IOService *kb) -> bool {
         uint8_t merged[8];
@@ -399,7 +409,7 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
         writeRegister(se, SE_IRQ_EN, GENI_IRQ_S | GENI_IRQ_M);
     }
     while (true) {
-        const uint64_t now = pogoTicks();
+        uint64_t now = pogoTicks();
         const unsigned detect = readRegister(wake, 4) & 1;
         const bool allowPower = __atomic_load_n(&pogoPowerEnable, __ATOMIC_ACQUIRE) != 0;
         POGO_SET(wake, detect); POGO_SET(power, powered);
@@ -457,164 +467,185 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
         }
         const unsigned generation = __atomic_load_n(&pogoIrqs, __ATOMIC_ACQUIRE);
         const bool signaled = generation != serviced;
-        if (signaled) {
-            writeRegister(se, SE_GENI_S_IRQ_CLEAR, pogoRxEvents);
-            writeRegister(se, SE_GENI_M_IRQ_CLEAR, 1u << 31);
-        }
-        const uint32_t fifo = readRegister(se, SE_GENI_RX_FIFO_STATUS);
-        const unsigned words = fifo & 0x1ffffff;
-        if (words > 256) { POGO_SET(stage, 9); break; }
-        if (words && (signaled || timedOut)) {
-            // If a watchdog ever finds unread data without its interrupt,
-            // resume fast polling until the route delivers data again.
-            irqWorking = signaled;
-            POGO_SET(irqReady, irqWorking);
-        }
-        for (unsigned i = 0; i < words; ++i) {
-            uint32_t word = readRegister(se, SE_GENI_RX_FIFOn);
-            unsigned bytes = 4;
-            unsigned tail = (fifo >> 28) & 7;
-            if (i+1 == words && (fifo >> 31) && tail && tail < 4) bytes = tail;
-            for (unsigned j = 0; j < bytes; ++j, word >>= 8) {
-                POGO_COUNT(bytes);
-                if (!rx.feed(uint8_t(word))) continue;
-                lastFrame = now;
-                POGO_COUNT(frames);
-                if (rx.frame[3] == 0x2f && rx.frame[4] >= 4) {
-                    POGO_COUNT(syncs);
-                    if (!keyboard) {
-                        if (radioNode) radioNode->removeProperty(pogoLastIdentity);
-                        opd2404_cover_wired_state(true);
-                        keyboard = opd2404_pogo_attach(provider, se, dir, rx.frame + 5, rx.frame[4]);
-                        if (keyboard) {
-                            POGO_COUNT(attaches);
-                            if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
-                                IOLockLock(l);
-                                pogoActiveKeyboard = keyboard;
-                                pogoActivePad = &pad;
-                                IOLockUnlock(l);
-                            }
-                        } else opd2404_cover_wired_state(false);
-                    } else {
-                        opd2404_pogo_sync_status(keyboard, rx.frame + 5, rx.frame[4]);
-                        // Tinno 05/02 ends outstanding finger slots. Mechanical
-                        // buttons have their own bits in command 3.
-                        const uint64_t injectTicks = __atomic_load_n(&pogoLastInjectTicks, __ATOMIC_ACQUIRE);
-                        const bool injectActive = injectTicks && (now - injectTicks) < (timerHz / 2);
-                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
-                        if (!injectActive && pad.count && rx.frame[5] == 5 && rx.frame[6] == 2)
-                            pad.submit(keyboard, nullptr, 0, pad.buttons);
-                        if (!injectActive && (pad.count || pad.buttons) && rx.frame[5] == 1 && rx.frame[6] == 2)
-                            pad.submit(keyboard, nullptr, 0, 0);
-                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
-                    }
-                    if (keyboard) pogoWirelessIdentity(keyboard, radioNode.get(), rx.frame + 5, rx.frame[4]);
-                    if (keyboard && attempts < 3 && now-lastTx >= timerHz/2) {
-                        pogoWakeCover(keyboard);
-                        lastTx = now;
-                        ++attempts;
-                    }
-                } else if (rx.frame[3] == 0x3b && rx.frame[4] >= 2) {
-                    const uint8_t sub = rx.frame[5];
-                    if (rx.frame[4] == 4 && !memcmp(rx.frame + 5, "\x02\x02\x00\x01", 4)) {
-                        POGO_COUNT(awakeAcks);
-                        attempts = 3;
-                    } else if (sub == 0x0e && rx.frame[4] >= 4) {
-                        // ONE_WIRE_BUS_PACKET_USER_GENERAL_BATTERY_STATUS_CMD
-                        lastBattLevel = rx.frame[7];
-                        lastBattRaw = rx.frame[8];
-                        lastBattCharge = (lastBattRaw >> 4) & 0x03;
-                        haveBattLevel = true;
-                        POGO_SET(battValid, 1);
-                        POGO_SET(battLevel, lastBattLevel);
-                        POGO_SET(battCharge, lastBattCharge);
-                        POGO_SET(battRawState, lastBattRaw);
-                        POGO_SET(battLastSub, sub);
-                        POGO_COUNT(battPackets);
-                        if (keyboard)
-                            opd2404_pogo_battery(keyboard, lastBattLevel, lastBattCharge, lastBattRaw, lastBattMa);
-                    } else if (sub == 0x08 && rx.frame[4] >= 3) {
-                        // ONE_WIRE_BUS_PACKET_USER_GENERAL_BATTERY_LEVEL_CMD
-                        POGO_SET(battLastSub, sub);
-                        POGO_COUNT(battPackets);
-                        if (rx.frame[4] >= 4 && rx.frame[7] <= 100) {
+        bool fifoError = false;
+        unsigned totalWords = 0;
+        for (unsigned drainPass = 0; drainPass < 8; ++drainPass) {
+            const uint32_t fifo = readRegister(se, SE_GENI_RX_FIFO_STATUS);
+            const unsigned words = fifo & 0x1ffffff;
+            if (words > 256) { POGO_SET(stage, 9); fifoError = true; break; }
+            if (!words) break;
+            if (!totalWords && (signaled || timedOut)) {
+                // If a watchdog ever finds unread data without its interrupt,
+                // resume fast polling until the route delivers data again.
+                irqWorking = signaled;
+                POGO_SET(irqReady, irqWorking);
+            }
+            totalWords += words;
+            now = pogoTicks();
+            for (unsigned i = 0; i < words; ++i) {
+                uint32_t word = readRegister(se, SE_GENI_RX_FIFOn);
+                unsigned bytes = 4;
+                unsigned tail = (fifo >> 28) & 7;
+                if (i+1 == words && (fifo >> 31) && tail && tail < 4) bytes = tail;
+                for (unsigned j = 0; j < bytes; ++j, word >>= 8) {
+                    POGO_COUNT(bytes);
+                    if (!rx.feed(uint8_t(word))) continue;
+                    lastFrame = now;
+                    POGO_COUNT(frames);
+                    if (rx.frame[3] == 0x2f && rx.frame[4] >= 4) {
+                        POGO_COUNT(syncs);
+                        if (!keyboard) {
+                            if (radioNode) radioNode->removeProperty(pogoLastIdentity);
+                            opd2404_cover_wired_state(true);
+                            keyboard = opd2404_pogo_attach(provider, se, dir, rx.frame + 5, rx.frame[4]);
+                            if (keyboard) {
+                                POGO_COUNT(attaches);
+                                if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) {
+                                    IOLockLock(l);
+                                    pogoActiveKeyboard = keyboard;
+                                    pogoActivePad = &pad;
+                                    IOLockUnlock(l);
+                                }
+                            } else opd2404_cover_wired_state(false);
+                        } else {
+                            opd2404_pogo_sync_status(keyboard, rx.frame + 5, rx.frame[4]);
+                            // Tinno 05/02 ends outstanding finger slots. Mechanical
+                            // buttons have their own bits in command 3.
+                            const uint64_t injectTicks = __atomic_load_n(&pogoLastInjectTicks, __ATOMIC_ACQUIRE);
+                            const bool injectActive = injectTicks && (now - injectTicks) < (timerHz / 2);
+                            if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
+                            if (!injectActive && pad.count && rx.frame[5] == 5 && rx.frame[6] == 2)
+                                pad.submit(keyboard, nullptr, 0, pad.buttons);
+                            if (!injectActive && (pad.count || pad.buttons) && rx.frame[5] == 1 && rx.frame[6] == 2)
+                                pad.submit(keyboard, nullptr, 0, 0);
+                            if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
+                        }
+                        if (keyboard) pogoWirelessIdentity(keyboard, radioNode.get(), rx.frame + 5, rx.frame[4]);
+                        if (keyboard && attempts < 3 && now-lastTx >= timerHz/2) {
+                            pogoWakeCover(keyboard);
+                            lastTx = now;
+                            ++attempts;
+                        }
+                    } else if (rx.frame[3] == 0x3b && rx.frame[4] >= 2) {
+                        const uint8_t sub = rx.frame[5];
+                        if (rx.frame[4] == 4 && !memcmp(rx.frame + 5, "\x02\x02\x00\x01", 4)) {
+                            POGO_COUNT(awakeAcks);
+                            attempts = 3;
+                        } else if (sub == 0x0e && rx.frame[4] >= 4) {
+                            // ONE_WIRE_BUS_PACKET_USER_GENERAL_BATTERY_STATUS_CMD
                             lastBattLevel = rx.frame[7];
+                            lastBattRaw = rx.frame[8];
+                            lastBattCharge = (lastBattRaw >> 4) & 0x03;
                             haveBattLevel = true;
                             POGO_SET(battValid, 1);
                             POGO_SET(battLevel, lastBattLevel);
+                            POGO_SET(battCharge, lastBattCharge);
+                            POGO_SET(battRawState, lastBattRaw);
+                            POGO_SET(battLastSub, sub);
+                            POGO_COUNT(battPackets);
                             if (keyboard)
                                 opd2404_pogo_battery(keyboard, lastBattLevel, lastBattCharge, lastBattRaw, lastBattMa);
+                        } else if (sub == 0x08 && rx.frame[4] >= 3) {
+                            // ONE_WIRE_BUS_PACKET_USER_GENERAL_BATTERY_LEVEL_CMD
+                            POGO_SET(battLastSub, sub);
+                            POGO_COUNT(battPackets);
+                            if (rx.frame[4] >= 4 && rx.frame[7] <= 100) {
+                                lastBattLevel = rx.frame[7];
+                                haveBattLevel = true;
+                                POGO_SET(battValid, 1);
+                                POGO_SET(battLevel, lastBattLevel);
+                                if (keyboard)
+                                    opd2404_pogo_battery(keyboard, lastBattLevel, lastBattCharge, lastBattRaw, lastBattMa);
+                            }
+                        } else if (sub == 0x09 && rx.frame[4] >= 6) {
+                            // ONE_WIRE_BUS_PACKET_USER_GENERAL_CHARGER_LEVEL_CMD
+                            lastBattMa = int(rx.frame[9]) | (int(rx.frame[10]) << 8);
+                            POGO_SET(battCurrentMa, unsigned(lastBattMa));
+                            POGO_SET(battLastSub, sub);
+                            POGO_COUNT(battPackets);
+                            if (keyboard && haveBattLevel)
+                                opd2404_pogo_battery(keyboard, lastBattLevel, lastBattCharge, lastBattRaw, lastBattMa);
                         }
-                    } else if (sub == 0x09 && rx.frame[4] >= 6) {
-                        // ONE_WIRE_BUS_PACKET_USER_GENERAL_CHARGER_LEVEL_CMD
-                        lastBattMa = int(rx.frame[9]) | (int(rx.frame[10]) << 8);
-                        POGO_SET(battCurrentMa, unsigned(lastBattMa));
-                        POGO_SET(battLastSub, sub);
-                        POGO_COUNT(battPackets);
-                        if (keyboard && haveBattLevel)
-                            opd2404_pogo_battery(keyboard, lastBattLevel, lastBattCharge, lastBattRaw, lastBattMa);
-                    }
-                } else if (keyboard && rx.frame[3] == 2 && rx.frame[4] >= 2) {
-                    // ONE_WIRE_BUS_PACKET_MEDIA_KEY_CMD: 16-bit LE USB HID Consumer usage.
-                    // Map the OnePlus cover top-left AC Back key (0x0224) directly to HID Escape (0x29)
-                    // so single-pressing Esc works natively across macOS and games without Fn+Esc.
-                    const uint16_t rawUsage = uint16_t(rx.frame[5]) | (uint16_t(rx.frame[6]) << 8);
-                    const bool wantEsc = (rawUsage == 0x0224);
-                    if (wantEsc != backAsEsc) {
-                        backAsEsc = wantEsc;
-                        if (submitMergedKeys(keyboard)) {
-                            POGO_COUNT(reports);
-                            if (wantEsc && !held) POGO_COUNT(presses);
-                            if (!wantEsc && held) POGO_COUNT(releases);
-                            held = wantEsc;
-                        } else POGO_COUNT(rejected);
-                    }
-                    uint16_t hidUsage = 0;
-                    switch (rawUsage) {
-                        case 0x006f: case 0x0070: case 0x00b5: case 0x00b6:
-                        case 0x00cd: case 0x00e2: case 0x00e9: case 0x00ea:
-                            hidUsage = rawUsage;
-                            break;
-                        default:
-                            break;
-                    }
-                    if (hidUsage != activeConsumer) {
-                        if (opd2404_pogo_consumer(keyboard, hidUsage)) {
-                            activeConsumer = hidUsage;
-                            if (hidUsage) POGO_COUNT(mediaKeys);
-                            if (opd2404_backlight_step) {
-                                if (hidUsage == 0x006f) (void)opd2404_backlight_step(+1);
-                                else if (hidUsage == 0x0070) (void)opd2404_backlight_step(-1);
+                    } else if (keyboard && rx.frame[3] == 2 && rx.frame[4] >= 2) {
+                        // ONE_WIRE_BUS_PACKET_MEDIA_KEY_CMD: 16-bit LE USB HID Consumer usage.
+                        // Map the OnePlus cover top-left AC Back key (0x0224) directly to HID Escape (0x29)
+                        // so single-pressing Esc works natively across macOS and games without Fn+Esc.
+                        const uint16_t rawUsage = uint16_t(rx.frame[5]) | (uint16_t(rx.frame[6]) << 8);
+                        const bool wantEsc = (rawUsage == 0x0224);
+                        if (wantEsc != backAsEsc) {
+                            backAsEsc = wantEsc;
+                            if (submitMergedKeys(keyboard)) {
+                                POGO_COUNT(reports);
+                                if (wantEsc && !held) POGO_COUNT(presses);
+                                if (!wantEsc && held) POGO_COUNT(releases);
+                                held = wantEsc;
+                            } else POGO_COUNT(rejected);
+                        }
+                        uint16_t hidUsage = 0;
+                        switch (rawUsage) {
+                            case 0x006f: case 0x0070: case 0x00b5: case 0x00b6:
+                            case 0x00cd: case 0x00e2: case 0x00e9: case 0x00ea:
+                                hidUsage = rawUsage;
+                                break;
+                            default:
+                                break;
+                        }
+                        if (hidUsage != activeConsumer) {
+                            if (opd2404_pogo_consumer(keyboard, hidUsage)) {
+                                activeConsumer = hidUsage;
+                                if (hidUsage) POGO_COUNT(mediaKeys);
+                                if (opd2404_backlight_step) {
+                                    if (hidUsage == 0x006f) (void)opd2404_backlight_step(+1);
+                                    else if (hidUsage == 0x0070) (void)opd2404_backlight_step(-1);
+                                }
                             }
                         }
+                    } else if (keyboard && rx.frame[3] == 3) {
+                        if (opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
+                            opd2404_display_sleep_request(false);
+                        }
+                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
+                        pad.update(keyboard, rx.frame + 5, rx.frame[4]);
+                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
+                    } else if (keyboard && rx.frame[3] == 1 && rx.frame[4] == 8) {
+                        const uint8_t *keys = rx.frame + 5;
+                        memcpy(lastKeys, keys, sizeof(lastKeys));
+                        if (submitMergedKeys(keyboard)) {
+                            POGO_COUNT(reports);
+                            bool down = keys[0] != 0 || backAsEsc;
+                            for (unsigned slot = 2; slot < 8; ++slot) down |= keys[slot] > 3;
+                            if (down && opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
+                                opd2404_display_sleep_request(false);
+                            }
+                            if (down && !held) POGO_COUNT(presses);
+                            if (!down && held) POGO_COUNT(releases);
+                            held = down;
+                        } else POGO_COUNT(rejected);
                     }
-                } else if (keyboard && rx.frame[3] == 3) {
-                    if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
-                    pad.update(keyboard, rx.frame + 5, rx.frame[4]);
-                    if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
-                } else if (keyboard && rx.frame[3] == 1 && rx.frame[4] == 8) {
-                    const uint8_t *keys = rx.frame + 5;
-                    memcpy(lastKeys, keys, sizeof(lastKeys));
-                    if (submitMergedKeys(keyboard)) {
-                        POGO_COUNT(reports);
-                        bool down = keys[0] != 0 || backAsEsc;
-                        for (unsigned slot = 2; slot < 8; ++slot) down |= keys[slot] > 3;
-                        if (down && !held) POGO_COUNT(presses);
-                        if (!down && held) POGO_COUNT(releases);
-                        held = down;
-                    } else POGO_COUNT(rejected);
                 }
             }
+        }
+        if (fifoError) break;
+        if (signaled || totalWords) {
+            writeRegister(se, SE_GENI_S_IRQ_CLEAR, pogoRxEvents);
+            writeRegister(se, SE_GENI_M_IRQ_CLEAR, 1u << 31);
         }
         if (signaled) {
             serviced = generation;
             armcpu_spi_mask(pogoIntid, false);
         }
         if (keyboard) {
+            const bool wantCoverSleep = opd2404_gop_asleep && opd2404_gop_asleep();
+            if (wantCoverSleep != coverLcdAsleep && now - lastTx >= timerHz / 4) {
+                if (wantCoverSleep) pogoSleepCover(keyboard);
+                else pogoWakeCover(keyboard);
+                coverLcdAsleep = wantCoverSleep;
+                lastTx = now;
+            }
             // Poll cover battery level (0x08) and charge current (0x09) periodically
             // once awake handshake finishes and no active touch burst is in progress.
             const uint64_t pollInterval = lastBattTx ? 30 * timerHz : 3 * timerHz;
-            if (attempts >= 3 && !pad.count && !held &&
+            if (!coverLcdAsleep && attempts >= 3 && !pad.count && !held &&
                 now - lastTx >= timerHz && now - lastBattTx >= pollInterval) {
                 pogoQueryBattery(keyboard, (battQueryStep & 1) ? 0x09 : 0x08);
                 ++battQueryStep;
@@ -664,7 +695,11 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             rx = {};
             IOSleep(100);
         } else if (irqRegistered) {
-            unsigned ms = irqWorking ? 100 : 2;
+            if ((readRegister(se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffff) != 0) {
+                timedOut = false;
+                continue;
+            }
+            unsigned ms = irqWorking ? (pad.count ? 8 : 100) : 2;
             if (!irqWorking) POGO_COUNT(polls);
             timedOut = pogoWaitForData(serviced, ms);
             if (timedOut) POGO_COUNT(timeouts);

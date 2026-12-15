@@ -77,12 +77,45 @@ def main():
         if hid_driver not in roots:
             roots.append(hid_driver)
     # Keep the OS credential and FairPlay providers (including AppleFairplayTextCrypter
-    # for FairPlay-encrypted App Store binaries with cryptid=1) available.
+    # for FairPlay-encrypted App Store binaries with cryptid=1) plus complete stock USB
+    # peripheral class drivers (Audio, Storage/CardReader/SCSI, HID, Networking/Ethernet/CDC,
+    # Serial, Billboard, iOS device, Video, optical filesystems) available in the prelinked KC.
     roots = ctx.board["kernel"]["prelink"]["roots"]
     for extra_root in (
         "com.apple.driver.AppleCredentialManager",
         "com.apple.driver.FairPlayIOKit",
         "com.apple.IOTextEncryptionFamily",
+        # USB Audio (DACs, headsets, USB-C audio adapters, capture audio)
+        "com.apple.driver.AppleUSBAudio",
+        # USB Storage, SD/TF Card Readers, Optical & SCSI passthrough
+        "com.apple.driver.AppleUSBCardReader",
+        "com.apple.driver.AppleUSBMassStorageInterfaceNub",
+        "com.apple.iokit.IOSCSIMultimediaCommandsDevice",
+        "com.apple.iokit.IOSCSIReducedBlockCommandsDevice",
+        "com.apple.iokit.SCSITaskUserClient",
+        "com.apple.filesystems.cd9660",
+        "com.apple.filesystems.udf",
+        # USB HID Mice, Ambient Light Sensor, Billboard (USB-C docks), iOS devices & helpers
+        "com.apple.driver.AppleHIDALSService",
+        "com.apple.driver.AppleHIDMouse",
+        "com.apple.driver.AppleUSBHIDMouse",
+        "com.apple.driver.AppleUSBMergeNub",
+        "com.apple.driver.usb.AppleUSBHostBillboardDevice",
+        "com.apple.driver.usb.AppleUSBHostDeviceSupport",
+        "com.apple.driver.usb.AppleUSBHostiOSDevice",
+        # USB Networking / Ethernet (Realtek 8152/8153/8156, ASIX, CDC-ECM/NCM, DriverKit ECM, iPhone tethering)
+        "com.apple.driver.usb.networking",
+        "com.apple.driver.usb.cdc",
+        "com.apple.driver.usb.cdc.ecm",
+        "com.apple.driver.usb.cdc.ncm",
+        "com.apple.driver.usb.ethernet.asix",
+        "com.apple.driver.usb.realtek8153patcher",
+        "com.apple.iokit.IOUserEthernet",
+        "com.apple.macos.driver.AppleUSBEthernetHost",
+        # USB Serial (CDC-ACM, FTDI/CH340/CP210x/PL2303) & Video
+        "com.apple.driver.usb.cdc.acm",
+        "com.apple.driver.usb.serial",
+        "com.apple.iokit.IOVideoFamily",
     ):
         if extra_root not in roots:
             roots.append(extra_root)

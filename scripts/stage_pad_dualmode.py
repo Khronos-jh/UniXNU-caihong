@@ -129,6 +129,8 @@ def main() -> None:
                     help="ADT /arm-io/bluetooth transport-encoding (3 = native macOS UART HCI)")
     ap.add_argument("--extra-boot-args", type=str, default="",
                     help="Optional extra kernel boot-args appended to unixnu.toml")
+    ap.add_argument("--remove-boot-arg", action="append", default=[],
+                    help="Optional exact token(s) to remove from kernel_args in unixnu.toml")
     ap.add_argument("--output", type=Path,
                     default=ROOT / "out/power-caihong/hid-standard-dualmode")
     args = ap.parse_args()
@@ -352,19 +354,27 @@ def main() -> None:
         entry_args = [e["args"] for e in tomllib.loads(raw)["entry"] if e["id"] == "xnu"]
         if entry_args != [old_args] or raw.count(old_args) != 1:
             raise ValueError("Boot loader and manifest disagree on XNU arguments")
-        if args.extra_boot_args.strip():
-            new_args = old_args
-            if len((new_args + " " + args.extra_boot_args.strip()).encode("ascii")) > 1020:
+        if args.extra_boot_args.strip() or args.remove_boot_arg:
+            tokens = old_args.split()
+            if args.remove_boot_arg:
+                drop = set(args.remove_boot_arg)
+                tokens = [t for t in tokens if t not in drop]
+            if args.extra_boot_args.strip():
+                extra_tokens = args.extra_boot_args.strip().split()
+                for t in extra_tokens:
+                    if t not in tokens:
+                        tokens.append(t)
+            new_args = " ".join(tokens)
+            if len(new_args.encode("ascii")) > 1020:
                 # Reclaim non-essential diagnostic args while preserving opd2404-boot-trace=1!
                 new_args = new_args.replace(" armcpu-diagnostics=1", "")
                 new_args = new_args.replace(" exec-log=0", "")
                 new_args = new_args.replace(" opd2404-page-diag=1", "")
-            new_args = new_args + " " + args.extra_boot_args.strip()
-            if len(new_args.encode("ascii")) > 1020:
+            if len(new_args.encode("ascii")) > 1023:
                 raise ValueError(f"kernel_args too long: {len(new_args)}")
             config.write_text(raw.replace(old_args, new_args, 1))
             payload["kernel_args"] = new_args
-        elif len(payload["kernel_args"].encode("ascii")) > 1020:
+        elif len(payload["kernel_args"].encode("ascii")) > 1023:
             raise ValueError(f"kernel_args too long: {len(payload['kernel_args'])}")
 
         after = inventory(tree)

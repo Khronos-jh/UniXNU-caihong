@@ -6,6 +6,7 @@
 #include "coverd_bt.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1424,6 +1425,52 @@ static int ctl_cli_request(const char *req) {
     return strncmp(resp, "OK", 2) == 0 ? 0 : 2;
 }
 
+static int clean_stale_powerlog_store(int *archives_out, int *db_reset_out) {
+    const char *dir_path = "/var/db/powerlog/Library/BatteryLife/Archives";
+    int removed = 0;
+    DIR *d = opendir(dir_path);
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (strncmp(de->d_name, "powerlog_20", 11) == 0 &&
+                de->d_name[11] >= '3' && de->d_name[11] <= '9') {
+                char full[512];
+                int fn = snprintf(full, sizeof(full), "%s/%s", dir_path, de->d_name);
+                if (fn > 0 && (size_t)fn < sizeof(full) && unlink(full) == 0) removed++;
+            }
+        }
+        closedir(d);
+    }
+    int db_reset = 0;
+    const char *db_path = "/var/db/powerlog/Library/BatteryLife/CurrentPowerlog.PLSQL";
+    struct stat st;
+    if (stat(db_path, &st) == 0) {
+        FILE *fp = popen(
+            "/usr/bin/sqlite3 -readonly /var/db/powerlog/Library/BatteryLife/CurrentPowerlog.PLSQL "
+            "\"SELECT count(*) FROM PLStorageOperator_EventPoint_Archive WHERE StartDate > 2524608000;\" 2>/dev/null",
+            "r");
+        long bad_rows = 0;
+        if (fp) {
+            if (fscanf(fp, "%ld", &bad_rows) != 1) bad_rows = 0;
+            pclose(fp);
+        }
+        if (bad_rows > 0) {
+            (void)system("/usr/bin/killall -STOP PerfPowerServices >/dev/null 2>&1");
+            unlink(db_path);
+            unlink("/var/db/powerlog/Library/BatteryLife/CurrentPowerlog.PLSQL-shm");
+            unlink("/var/db/powerlog/Library/BatteryLife/CurrentPowerlog.PLSQL-wal");
+            db_reset = 1;
+        }
+    }
+    int krc = 0;
+    if (removed > 0 || db_reset > 0) {
+        krc = system("/usr/bin/killall -KILL PerfPowerServices >/dev/null 2>&1");
+    }
+    if (archives_out) *archives_out = removed;
+    if (db_reset_out) *db_reset_out = db_reset;
+    return krc;
+}
+
 static void ctl_handle_one(int ctl_fd, const char *cover_mac, bool native_bt_uart,
                            bool *force_bt_refresh) {
     int cfd = accept(ctl_fd, NULL, NULL);
@@ -1468,6 +1515,48 @@ static void ctl_handle_one(int ctl_fd, const char *cover_mac, bool native_bt_uar
         if (native_bt_uart) coverd_bt_reset_backoff();
         snprintf(reply, sizeof(reply), "OK bt_reconnect_scheduled\n");
         if (force_bt_refresh) *force_bt_refresh = true;
+    } else if (strncmp(buf, "sysctl hw.opd2404_", 18) == 0) {
+        char name[64];
+        int32_t val = 0;
+        if (sscanf(buf + 7, "%63s %d", name, &val) == 2 && strncmp(name, "hw.opd2404_", 11) == 0) {
+            bool valid = true;
+            for (const char *p = name; *p; ++p) {
+                if (!((*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') || *p == '_' || *p == '.')) {
+                    valid = false;
+                    break;
+                }
+            }
+            if (!valid) {
+                snprintf(reply, sizeof(reply), "ERR bad sysctl name\n");
+            } else if (sysctlbyname(name, NULL, NULL, &val, sizeof(val)) == 0) {
+                snprintf(reply, sizeof(reply), "OK %s=%d\n", name, val);
+            } else {
+                snprintf(reply, sizeof(reply), "ERR %s errno=%d\n", name, errno);
+            }
+        } else {
+            snprintf(reply, sizeof(reply), "ERR usage: sysctl hw.opd2404_<name> <int>\n");
+        }
+    } else if (strcmp(buf, "fix_wifi_service") == 0) {
+        // Migrate stale "Ethernet Adapter (en0)" SCNetworkService to native "Wi-Fi" on en0
+        // without dropping the live en0 interface or SSH session.
+        int rc = system(
+            "/usr/sbin/networksetup -listallnetworkservices | /usr/bin/grep -qx 'Wi-Fi' || "
+            "/usr/sbin/networksetup -createnetworkservice 'Wi-Fi' 'Wi-Fi' >/dev/null 2>&1 || "
+            "/usr/sbin/networksetup -createnetworkservice 'Wi-Fi' en0 >/dev/null 2>&1; "
+            "/usr/sbin/networksetup -setdhcp 'Wi-Fi' >/dev/null 2>&1; "
+            "/usr/sbin/networksetup -listallnetworkservices | /usr/bin/grep -qx 'Ethernet Adapter (en0)' && "
+            "/usr/sbin/networksetup -removenetworkservice 'Ethernet Adapter (en0)' >/dev/null 2>&1; "
+            "/usr/sbin/networksetup -setnetworkserviceenabled 'Wi-Fi' on >/dev/null 2>&1"
+        );
+        snprintf(reply, sizeof(reply), "OK fix_wifi_service rc=%d\n", rc);
+    } else if (strcmp(buf, "displaysleepnow") == 0) {
+        int rc = system("/usr/bin/pmset displaysleepnow >/dev/null 2>&1");
+        snprintf(reply, sizeof(reply), "OK displaysleepnow rc=%d\n", rc);
+    } else if (strcmp(buf, "clean_stale_powerlog") == 0) {
+        int removed = 0, db_reset = 0;
+        int krc = clean_stale_powerlog_store(&removed, &db_reset);
+        snprintf(reply, sizeof(reply), "OK clean_stale_powerlog removed=%d db_reset=%d kill_rc=%d\n",
+                 removed, db_reset, krc);
     } else if (strcmp(buf, "reboot") == 0) {
         snprintf(reply, sizeof(reply), "OK rebooting\n");
         do_reboot = true;
@@ -1538,6 +1627,14 @@ int main(int argc, char **argv) {
             return ctl_cli_request(cmd);
         }
         if (strcmp(argv[1], "--bt-reconnect") == 0) return ctl_cli_request("bt_reconnect");
+        if (strcmp(argv[1], "--sysctl") == 0 && argc >= 4) {
+            char cmd[112];
+            snprintf(cmd, sizeof(cmd), "sysctl %s %s", argv[2], argv[3]);
+            return ctl_cli_request(cmd);
+        }
+        if (strcmp(argv[1], "--fix-wifi-service") == 0) return ctl_cli_request("fix_wifi_service");
+        if (strcmp(argv[1], "--displaysleepnow") == 0) return ctl_cli_request("displaysleepnow");
+        if (strcmp(argv[1], "--clean-stale-powerlog") == 0) return ctl_cli_request("clean_stale_powerlog");
         if (strcmp(argv[1], "--reboot") == 0) return ctl_cli_request("reboot");
     }
     signal(SIGTERM, on_signal);
@@ -1545,6 +1642,14 @@ int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
     battery_publisher_init();
+    {
+        int removed = 0, db_reset = 0;
+        (void)clean_stale_powerlog_store(&removed, &db_reset);
+        if (removed > 0 || db_reset > 0) {
+            fprintf(stderr, "unixnu-coverd: purged %d stale powerlog archives (db_reset=%d)\n",
+                    removed, db_reset);
+        }
+    }
     kernel_wireless_detach(); // Release a previous daemon session before opening HCI.
     int ctl_fd = ctl_socket_open();
 
@@ -1618,12 +1723,17 @@ int main(int argc, char **argv) {
             }
             bool do_bt_poll = (transition || force_bt_refresh || now_mono() >= next_wired_bt_check);
             if (native_bt_uart && do_bt_poll) {
+                bool need_disconnect = (transition || force_bt_refresh);
                 force_bt_refresh = false;
-                if (have_addr) {
+                CoverNativeBtStatus nst;
+                if (have_addr && need_disconnect) {
                     coverd_bt_on_wired_attached(st.serial);
                 }
-                CoverNativeBtStatus nst;
                 coverd_bt_query(have_addr ? st.serial : NULL, &nst);
+                if (have_addr && !need_disconnect && nst.connected) {
+                    coverd_bt_on_wired_attached(st.serial);
+                    coverd_bt_query(st.serial, &nst);
+                }
                 st.bonded = nst.paired;
                 next_wired_bt_check = now_mono() + 15.0;
             }

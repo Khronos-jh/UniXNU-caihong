@@ -61,9 +61,18 @@ Region gGcc, gScratch, gPhy, gTcsrMap, gSmmu;
 bool gSuperSpeed = false;
 int gOrientation = -1; // -1 unknown, 0 normal (CC1), 1 reverse (CC2)
 uint32_t gAltmodeNotifyCount = 0;
+uint32_t gCcOriCount = 0;
 uint32_t gAltmodeLastMux = 0;
+uint32_t gAltmodeLastSvid = 0;
+uint32_t gAltmodeW[4] = {};
 uint32_t gHostPowerForced = 0;
 uint32_t gHostPortsPowered = 0;
+uint32_t gHostHubsPowered = 0;
+uint32_t gHostDevsPowered = 0;
+uint32_t gHostClassPmForced = 0;
+uint32_t gHostDevIds[8] = {};
+uint32_t gHostDevIdCount = 0;
+uint32_t gQmpReinitCount = 0;
 uint32_t gXdciPowerForced = 0;
 uint32_t gGpio29State = 0;
 uint32_t gQmpTypecStatus = 0;
@@ -137,7 +146,7 @@ bool powerRails() {
             static const struct { const char *name; uint32_t mv; } rails[] = {
                 {"ldoi1", 880},
                 {"ldoi3", 1200},
-                {"ldog3", 880},
+                {"ldog3", 912},
                 {"ldob15", 1800},
                 {"ldob5", 3104},
             };
@@ -381,8 +390,8 @@ bool qmpInit(bool useSwOri, bool reverse) {
     } else {
         wr(kPadQmpComTypec, 0u); // hardware usb_phy portselect via GPIO29
     }
-    wr(kPadQmpComMode, 1u); // USB3_MODE
-    wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) & ~0xcu);
+    wr(kPadQmpComMode, 3u); // USB3_MODE | DP_MODE (concurrent combo PHY)
+    wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) & ~0xfu);
     wr(kPadQmpComSwi, rd(kPadQmpComSwi) & ~3u);
     wr(kPadQmpComReset, rd(kPadQmpComReset) & ~1u);
     wr(kPadQmpPowerDown, rd(kPadQmpPowerDown) | 1u);
@@ -750,6 +759,7 @@ bool bringUp() {
 
 static QcomDwc3Xdci *gController = nullptr;
 static int gVbusOn = -1;
+static int gOtgHint = 0;
 static QcomUcsi gUcsi{};
 enum Role { kRoleNone = 0, kRoleDevice = 1, kRoleHost = 2 };
 static IOLock *gRoleLock = nullptr;
@@ -757,6 +767,9 @@ static int gRoleWanted = kRoleNone, gRoleApplied = kRoleNone, gCoreRole = kRoleD
 static int gRoleOverride = 0; // 0=auto(UCSI/VBUS), 1=force device, 2=force host, 3=force none
 static QcomDwc3Nub *gDeviceNub = nullptr, *gHostNub = nullptr;
 static QcomDwc3Xhci *gHost = nullptr;
+static bool gAudioAccAttached = false;
+
+extern "C" void opd2404_audio_usb_headset_notify(bool connected, uint8_t orientation) __attribute__((weak_import));
 
 static void wantRole(int role) {
     if (!gRoleLock) return;
@@ -772,13 +785,32 @@ static void cableChanged() {
     if (ov == 2) { wantRole(kRoleHost);   return; }
     if (ov == 3) { wantRole(kRoleNone);   return; }
 
-    int role = gVbusOn > 0 ? kRoleDevice : kRoleNone;
+    const int otg = __atomic_load_n(&gOtgHint, __ATOMIC_ACQUIRE);
+    int role = otg > 0 ? kRoleHost : (gVbusOn > 0 ? kRoleDevice : kRoleNone);
+    bool audioAcc = false;
     if (gUcsi.status_valid) {
         role = kRoleNone;
-        if (gUcsi.connected && gUcsi.usb) {
-            if (gUcsi.partner == kUcsiPartnerDfp) role = kRoleDevice;
-            else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) role = kRoleHost;
+        if (gUcsi.connected) {
+            if (gUcsi.partner == 4u) { // UCSI_CONSTAT_PARTNER_TYPE_AUDIO (passive USB-C analog headset)
+                audioAcc = true;
+                role = kRoleNone;
+            } else if (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) {
+                // Enter Host mode for all UFP peripherals (docks, hubs, passive OTG adapters),
+                // even when non-PD adapters leave PARTNER_FLAG_USB cleared.
+                role = kRoleHost;
+            } else if (gUcsi.partner == kUcsiPartnerDfp && gUcsi.usb) {
+                role = kRoleDevice;
+            } else if (gUcsi.partner == 0 && otg > 0) {
+                role = kRoleHost;
+            }
+        } else if (otg > 0) {
+            role = kRoleHost;
         }
+    }
+    if (audioAcc != gAudioAccAttached) {
+        gAudioAccAttached = audioAcc;
+        if (opd2404_audio_usb_headset_notify)
+            opd2404_audio_usb_headset_notify(audioAcc, 0u);
     }
     wantRole(role);
 }
@@ -794,20 +826,6 @@ static void forceHostThread(void *seconds, wait_result_t) {
         cableChanged();
     }
     thread_terminate(current_thread());
-}
-
-static IOService *gPoweredHostObjs[16]{};
-static uint32_t gPoweredHostCount = 0;
-
-static bool hostObjAlreadyPowered(IOService *svc) {
-    for (uint32_t i = 0; i < gPoweredHostCount; ++i) {
-        if (gPoweredHostObjs[i] == svc) return true;
-    }
-    return false;
-}
-
-static void recordHostObjPowered(IOService *svc) {
-    if (gPoweredHostCount < 16u) gPoweredHostObjs[gPoweredHostCount++] = svc;
 }
 
 static void leaveRole(int role) {
@@ -827,7 +845,10 @@ static void leaveRole(int role) {
         gHostNub = nullptr;
         gHost = nullptr;
         gHostPortsPowered = 0;
-        gPoweredHostCount = 0;
+        gHostHubsPowered = 0;
+        gHostDevsPowered = 0;
+        gHostClassPmForced = 0;
+        gHostDevIdCount = 0;
         QcomDwc3Nub::route(nullptr);
     }
 }
@@ -866,6 +887,7 @@ static void followOrientation() {
     const uint32_t reverse = (ori == 1) ? 1u : 0u;
     if (gSuperSpeed && reverse != native_usb_stats[34]) {
         gSuperSpeed = qmpInit(true, reverse != 0);
+        ++gQmpReinitCount;
         if (!gSuperSpeed) selectUtmiClock();
     }
 }
@@ -887,39 +909,85 @@ static void attachNubPower(QcomDwc3Nub *nub) {
 }
 
 // On OPD2404, IOPMrootDomain stays at CurrentPowerState=0, so IOPM does not dispatch
-// power transitions automatically to xHCI root ports or attached IOUSBHostDevices.
-// Advance child root ports to kPowerStateOn (3) and child USB devices to kPowerStateOn (2).
-static void ensureHostTreePower(QcomDwc3Xhci *host) {
-    if (!host) return;
-    OSIterator *ports = host->getChildIterator(gIOServicePlane);
-    if (!ports) return;
-    uint32_t powered = 0;
-    while (OSObject *obj = ports->getNextObject()) {
-        IOService *port = OSDynamicCast(IOService, obj);
-        if (!port || !port->metaCast("AppleUSBHostPort")) continue;
-        if (port->getPowerState() < 3 && !hostObjAlreadyPowered(port)) {
-            (void)port->powerStateWillChangeTo(kIOPMPowerOn, 3, port);
-            (void)port->setPowerState(3, port);
-            (void)port->powerStateDidChangeTo(kIOPMPowerOn, 3, port);
-            recordHostObjPowered(port);
-        }
-        ++powered;
-        OSIterator *devs = port->getChildIterator(gIOServicePlane);
-        if (devs) {
-            while (OSObject *dobj = devs->getNextObject()) {
-                IOService *dev = OSDynamicCast(IOService, dobj);
-                if (!dev || !dev->metaCast("IOUSBHostDevice")) continue;
-                if (dev->getPowerState() < 2 && !hostObjAlreadyPowered(dev)) {
-                    (void)dev->powerStateDidChangeTo(kIOPMPowerOn, 3, port);
-                    (void)dev->setPowerState(2, dev);
-                    recordHostObjPowered(dev);
+// power transitions automatically down the xHCI host tree (root ports -> hubs -> hub ports ->
+// devices -> class drivers such as Mass Storage/SCSI, USB Audio, USB Ethernet, Card Readers).
+// Recursively power on every active PM-registered IOService in the QcomDwc3Xhci subtree.
+static constexpr const char *kPadPmForcedKey = "opd2404-pm-forced";
+
+static void walkHostTreePower(IOService *parent, unsigned depth,
+                              uint32_t &ports, uint32_t &hubs, uint32_t &devs, uint32_t &clsPm,
+                              uint32_t *devIds, uint32_t &devIdCount) {
+    if (!parent || depth > 16u) return;
+    OSIterator *it = parent->getChildIterator(gIOServicePlane);
+    if (!it) return;
+    while (OSObject *obj = it->getNextObject()) {
+        IOService *svc = OSDynamicCast(IOService, obj);
+        if (!svc || svc->isInactive() || svc->metaCast("IOUserClient")) continue;
+
+        const bool hasPm = (svc->getProperty("IOPowerManagement") != nullptr);
+        if (svc->metaCast("AppleUSBHostPort")) {
+            ++ports;
+            if (hasPm && svc->getPowerState() < 3 && !svc->getProperty(kPadPmForcedKey)) {
+                (void)svc->powerStateWillChangeTo(kIOPMPowerOn, 3, svc);
+                (void)svc->setPowerState(3, svc);
+                (void)svc->powerStateDidChangeTo(kIOPMPowerOn, 3, svc);
+                svc->setProperty(kPadPmForcedKey, kOSBooleanTrue);
+            }
+        } else if (svc->metaCast("IOUSBHostDevice")) {
+            ++devs;
+            if (devIdCount < 8u) {
+                OSNumber *v = OSDynamicCast(OSNumber, svc->getProperty("idVendor"));
+                OSNumber *p = OSDynamicCast(OSNumber, svc->getProperty("idProduct"));
+                if (v && p) {
+                    devIds[devIdCount++] = (v->unsigned32BitValue() << 16) | (p->unsigned32BitValue() & 0xffffu);
                 }
             }
-            devs->release();
+            if (hasPm && svc->getPowerState() < 2 && !svc->getProperty(kPadPmForcedKey)) {
+                (void)svc->powerStateDidChangeTo(kIOPMPowerOn, 3, parent);
+                (void)svc->setPowerState(2, svc);
+                svc->setProperty(kPadPmForcedKey, kOSBooleanTrue);
+            }
+        } else if (svc->metaCast("AppleUSBHub") || svc->metaCast("AppleUSBHostHub")) {
+            ++hubs;
+            if (hasPm && !svc->getProperty(kPadPmForcedKey)) {
+                unsigned long targetPs = svc->maxCapabilityForDomainState(kIOPMPowerOn);
+                if (targetPs > 0 && svc->getPowerState() < targetPs) {
+                    (void)svc->powerStateWillChangeTo(kIOPMPowerOn, targetPs, svc);
+                    (void)svc->setPowerState(targetPs, svc);
+                    (void)svc->powerStateDidChangeTo(kIOPMPowerOn, targetPs, svc);
+                }
+                svc->setProperty(kPadPmForcedKey, kOSBooleanTrue);
+            }
+        } else if (hasPm && !svc->getProperty(kPadPmForcedKey)) {
+            // Advance PM-registered USB class drivers (IOUSBMassStorage*, IOSCSIProtocolInterface,
+            // AppleUSBCardReader*, IOAudioDevice/AppleUSBAudio, AppleUSBECMData/Ethernet, Skywalk)
+            // to their active power state under IOPMrootDomain=0.
+            unsigned long targetPs = svc->maxCapabilityForDomainState(kIOPMPowerOn);
+            if (targetPs > 0 && svc->getPowerState() < targetPs) {
+                (void)svc->powerStateWillChangeTo(kIOPMPowerOn, targetPs, svc);
+                (void)svc->setPowerState(targetPs, svc);
+                (void)svc->powerStateDidChangeTo(kIOPMPowerOn, targetPs, svc);
+                ++clsPm;
+            }
+            svc->setProperty(kPadPmForcedKey, kOSBooleanTrue);
         }
+        walkHostTreePower(svc, depth + 1u, ports, hubs, devs, clsPm, devIds, devIdCount);
     }
-    ports->release();
-    gHostPortsPowered = powered;
+    it->release();
+}
+
+static void ensureHostTreePower(QcomDwc3Xhci *host) {
+    if (!host) return;
+    uint32_t ports = 0, hubs = 0, devs = 0, clsPm = 0, ids[8] = {}, idCount = 0;
+    walkHostTreePower(host, 0, ports, hubs, devs, clsPm, ids, idCount);
+    gHostPortsPowered = ports;
+    gHostHubsPowered = hubs;
+    gHostDevsPowered = devs;
+    if (clsPm) gHostClassPmForced += clsPm;
+    for (uint32_t i = 0; i < idCount; ++i) gHostDevIds[i] = ids[i];
+    gHostDevIdCount = idCount;
+    native_usb_stats[52] = devs;
+    if (idCount > 0) native_usb_stats[53] = ids[idCount - 1u];
 }
 
 static void hostStats();
@@ -935,6 +1003,7 @@ static void enterHost() {
         nub->setDeviceMemory(ranges);
         nub->setName("usb-host0");
         nub->setProperty("bus-number", zero);
+        nub->setProperty("kUSBWakeExtraCurrentLimit", 1000ULL, 32);
         if (nub->attach(IOService::getPlatform())) {
             attachNubPower(nub);
             nub->registerService();
@@ -977,6 +1046,12 @@ static void enterHost() {
 
 static void enterRole(int role) {
     if (role == kRoleNone) return;
+    if (role == kRoleHost && __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE) < 0) {
+        // Give Altmode/CC orientation up to 300 ms to settle before QMP init & xHCI bring-up.
+        for (unsigned w = 0; w < 15 && __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE) < 0; ++w) {
+            IOSleep(20);
+        }
+    }
     followOrientation();
     setCoreRole(role);
     if (role == kRoleHost) {
@@ -1023,21 +1098,6 @@ static void hostStats() {
     if (gHost) {
         native_usb_stats[46] = (native_usb_stats[46] & 0xffff00ffu) | (static_cast<uint32_t>(gHost->getPowerState()) << 8);
     }
-    OSDictionary *match = IOService::serviceMatching("IOUSBHostDevice");
-    OSIterator *devices = match ? IOService::getMatchingServices(match) : nullptr;
-    uint32_t count = 0;
-    while (OSObject *object = devices ? devices->getNextObject() : nullptr) {
-        ++count;
-        IORegistryEntry *entry = OSDynamicCast(IORegistryEntry, object);
-        OSNumber *vendor = entry ? OSDynamicCast(OSNumber, entry->getProperty("idVendor")) : nullptr;
-        OSNumber *product = entry ? OSDynamicCast(OSNumber, entry->getProperty("idProduct")) : nullptr;
-        if (vendor && product) {
-            native_usb_stats[53] = (vendor->unsigned32BitValue() << 16) | (product->unsigned32BitValue() & 0xffffu);
-        }
-    }
-    native_usb_stats[52] = count;
-    OSSafeReleaseNULL(devices);
-    OSSafeReleaseNULL(match);
 }
 
 static void roleThread(void *, wait_result_t) {
@@ -1049,9 +1109,19 @@ static void roleThread(void *, wait_result_t) {
                 IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
             } else {
                 uint64_t deadline;
-                clock_interval_to_deadline(1, kSecondScale, &deadline);
+                clock_interval_to_deadline(250, kMillisecondScale, &deadline);
                 IOLockSleepDeadline(gRoleLock, &gRoleWanted, deadline, THREAD_UNINT);
+                IOLockUnlock(gRoleLock);
+                // If CC/Altmode orientation arrived after Host mode started and SuperSpeed port
+                // has not trained yet (CCS == 0), re-orient the QMP PHY so USB 3.x works either way.
+                const int ori = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
+                if (ori >= 0 && gSuperSpeed &&
+                    static_cast<uint32_t>(ori == 1 ? 1u : 0u) != native_usb_stats[34] &&
+                    (native_usb_stats[50] & 1u) == 0u) {
+                    followOrientation();
+                }
                 hostStats();
+                IOLockLock(gRoleLock);
             }
         }
         const int role = gRoleWanted;
@@ -1059,6 +1129,9 @@ static void roleThread(void *, wait_result_t) {
         if (role == kRoleHost) gDeviceStackAllowed = false;
         leaveRole(gRoleApplied);
         gRoleApplied = kRoleNone;
+        if (role == kRoleNone) {
+            __atomic_store_n(&gOrientation, -1, __ATOMIC_RELEASE);
+        }
         enterRole(role);
         gRoleApplied = role;
         if (role == kRoleHost) hostStats();
@@ -1075,11 +1148,52 @@ extern "C" void qcom_dwc3_vbus(int online) {
     cableChanged();
 }
 
+extern "C" void qcom_dwc3_otg_hint(int online) {
+    __atomic_store_n(&gOtgHint, (online != 0) ? 1 : 0, __ATOMIC_RELEASE);
+    cableChanged();
+}
+
+extern "C" void qcom_dwc3_altmode(uint16_t svid, uint8_t, uint8_t, uint8_t,
+                                  uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    __atomic_store_n(&gAltmodeLastSvid, static_cast<uint32_t>(svid), __ATOMIC_RELAXED);
+    gAltmodeW[0] = w0;
+    gAltmodeW[1] = w1;
+    gAltmodeW[2] = w2;
+    gAltmodeW[3] = w3;
+}
+
+extern "C" void qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {
+    Region phy = {};
+    if (!mapRegion(phy, kQmpPhy, 0x3000)) return;
+    volatile uint8_t *base = reinterpret_cast<volatile uint8_t *>(phy.va);
+    auto rd = [&](uint32_t o) -> uint32_t { return *reinterpret_cast<volatile uint32_t *>(base + o); };
+    auto wr = [&](uint32_t o, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(base + o) = v; barrier(); };
+    wr(kPadQmpComPower, rd(kPadQmpComPower) | 1u);
+    wr(kPadQmpComTypec, (1u << 1) | (reverse ? 1u : 0u));
+    const uint32_t mode = dpActive ? (fourLane ? 2u : 3u) : 1u;
+    wr(kPadQmpComMode, mode);
+    const uint32_t clr = dpActive ? (fourLane ? 0x3u : 0xfu) : 0xcu;
+    wr(kPadQmpComResetOvrd, rd(kPadQmpComResetOvrd) & ~clr);
+    wr(kPadQmpComSwi, rd(kPadQmpComSwi) & ~3u);
+    wr(kPadQmpComReset, rd(kPadQmpComReset) & ~1u);
+    phy.map->release();
+}
+
 extern "C" void qcom_dwc3_orientation(int orientation, uint32_t muxCtrl) {
-    __atomic_fetch_add(&gAltmodeNotifyCount, 1u, __ATOMIC_RELAXED);
-    __atomic_store_n(&gAltmodeLastMux, muxCtrl, __ATOMIC_RELAXED);
-    if (orientation == 0 || orientation == 1) {
+    if (muxCtrl == 0x100u) {
+        __atomic_fetch_add(&gCcOriCount, 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_fetch_add(&gAltmodeNotifyCount, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gAltmodeLastMux, muxCtrl, __ATOMIC_RELAXED);
+    }
+    const int prev = __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE);
+    if (orientation == 0 || orientation == 1 || (orientation == -1 && muxCtrl == 0x100u)) {
         __atomic_store_n(&gOrientation, orientation, __ATOMIC_RELEASE);
+        if (orientation != prev && orientation >= 0 && gRoleLock) {
+            IOLockLock(gRoleLock);
+            IOLockWakeup(gRoleLock, &gRoleWanted, false);
+            IOLockUnlock(gRoleLock);
+        }
     }
 }
 
@@ -1114,6 +1228,11 @@ extern "C" uint32_t qcom_ucsi_tick(uint8_t *out) {
 }
 
 extern "C" bool qcom_ucsi_polling(void) { return gUcsi.polling != 0; }
+
+extern "C" bool qcom_ucsi_power_source(void) {
+    // UCSI GET_CONNECTOR_STATUS bit 19 = Connect Status, bit 20 = Power Direction (1 = Provider/Source).
+    return gUcsi.status_valid != 0 && gUcsi.connected != 0 && ((gUcsi.status & (1u << 20)) != 0);
+}
 
 extern "C" bool opd2404_usb_active(void) {
     return static_cast<int>(__atomic_load_n(&native_usb_stats[0], __ATOMIC_ACQUIRE)) >= 2;
@@ -1214,32 +1333,45 @@ extern "C" unsigned opd2404_usb_report(char *out, size_t room) {
         xdciPs   = static_cast<uint32_t>(gController->getPowerState());
     }
     if (gCoreRole == kRoleHost) hostStats();
+    char devList[128] = "none";
+    if (gHostDevIdCount > 0) {
+        size_t pos = 0;
+        for (uint32_t i = 0; i < gHostDevIdCount && i < 8u && pos + 11 < sizeof(devList); ++i) {
+            pos += static_cast<size_t>(snprintf(devList + pos, sizeof(devList) - pos, "%s%04x:%04x",
+                                                i ? "," : "", gHostDevIds[i] >> 16, gHostDevIds[i] & 0xffffu));
+        }
+    }
     int n = snprintf(out, room,
-        "OPD2404 usb: stage=%d id=0x%x(ver=0x%x) ss=%u rails=0x%x gdsc=0x%x/0x%x smmu=0x%x(id2=0x%x,tcr2=0x%x) flt=0x%x/0x%x(far=0x%llx,syn=0x%x) rep=0x%x qmp=0x%x ori=%d(alt=%u,mux=%u,g29=0x%x,tc=0x%x)\n"
-        "  role: applied=%d wanted=%d core=%d override=%d chg=%u vbus=%d irqs=%u(reg=%u,en=%u,dis=%u) kext=0x%x/0x%x\n"
+        "OPD2404 usb: stage=%d id=0x%x(ver=0x%x) ss=%u rails=0x%x gdsc=0x%x/0x%x smmu=0x%x(id2=0x%x,tcr2=0x%x) flt=0x%x/0x%x(far=0x%llx,syn=0x%x) rep=0x%x qmp=0x%x(ori=%u,re=%u) ori=%d(alt=%u,cc=%u,svid=0x%x,mux=%u,w=%x/%x,g29=0x%x,tc=0x%x)\n"
+        "  role: applied=%d wanted=%d core=%d override=%d chg=%u vbus=%d otg=%d irqs=%u(reg=%u,en=%u,dis=%u) kext=0x%x/0x%x\n"
         "  ucsi: st=%u ver=0x%x conn=%d usb=%d partner=%d status=0x%x cci=0x%x chg=%u err=%u\n"
         "  xdci: start=%u pwr_on=%u pwr_off=%u forced=%u rc=0x%x ps=%u desc=%u/%u rst=0x%x dsts=0x%x gctl=0x%x ltssm=0x%x\n"
-        "  xhci: st=0x%x forced_pwr=%u ports=%u cmd=0x%x sts=0x%x pg=0x%x rts=0x%x db=0x%x p1=0x%x p2=0x%x hcs1=0x%x iman=0x%x crcr=0x%llx erdp=0x%llx devs=%u last=0x%x\n",
+        "  xhci: st=0x%x forced_pwr=%u ports=%u hubs=%u devs=%u(%s) cls_pm=%u cmd=0x%x sts=0x%x pg=0x%x rts=0x%x db=0x%x p1=0x%x p2=0x%x hcs1=0x%x iman=0x%x crcr=0x%llx erdp=0x%llx\n",
         static_cast<int>(native_usb_stats[0]), native_usb_stats[1], gDwc3Ver, gSuperSpeed ? 1u : 0u,
         native_usb_stats[9], native_usb_stats[5], native_usb_stats[6],
         native_usb_stats[7], gSmmuIdr2, gSmmuTcr2,
         gfsr, cbfsr, (unsigned long long)cbfar, fsynr0, native_usb_stats[8], native_usb_stats[33],
+        native_usb_stats[34], gQmpReinitCount,
         __atomic_load_n(&gOrientation, __ATOMIC_ACQUIRE),
         __atomic_load_n(&gAltmodeNotifyCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&gCcOriCount, __ATOMIC_RELAXED),
+        __atomic_load_n(&gAltmodeLastSvid, __ATOMIC_RELAXED),
         __atomic_load_n(&gAltmodeLastMux, __ATOMIC_RELAXED),
+        gAltmodeW[0], gAltmodeW[1],
         gGpio29State, gQmpTypecStatus,
         gRoleApplied, gRoleWanted, gCoreRole, __atomic_load_n(&gRoleOverride, __ATOMIC_ACQUIRE),
-        native_usb_stats[45], gVbusOn, native_usb_stats[11], gNubReg, gNubEn, gNubDis, native_usb_stats[21], native_usb_stats[46],
+        native_usb_stats[45], gVbusOn, __atomic_load_n(&gOtgHint, __ATOMIC_ACQUIRE),
+        native_usb_stats[11], gNubReg, gNubEn, gNubDis, native_usb_stats[21], native_usb_stats[46],
         static_cast<unsigned>(gUcsi.state), gUcsi.version, gUcsi.connected, gUcsi.usb, gUcsi.partner,
         gUcsi.status, gUcsi.cci, gUcsi.changes, gUcsi.errors,
         native_usb_stats[19], native_usb_stats[12], native_usb_stats[13], gXdciPowerForced,
         native_usb_stats[20], xdciPs, xdciDesc, xdciPend, native_usb_stats[14],
         dsts, gctl, ltssm,
-        native_usb_stats[46], gHostPowerForced, gHostPortsPowered,
+        native_usb_stats[46], gHostPowerForced, gHostPortsPowered, gHostHubsPowered, gHostDevsPowered, devList,
+        gHostClassPmForced,
         native_usb_stats[47], native_usb_stats[48],
         gXhciPagesize, gXhciRtsOff, gXhciDbOff,
         native_usb_stats[49], native_usb_stats[50], native_usb_stats[51],
-        gXhciIman, (unsigned long long)gXhciCrcr, (unsigned long long)gXhciErdp,
-        native_usb_stats[52], native_usb_stats[53]);
+        gXhciIman, (unsigned long long)gXhciCrcr, (unsigned long long)gXhciErdp);
     return (n > 0 && static_cast<size_t>(n) < room) ? static_cast<unsigned>(n) : 0u;
 }

@@ -42,16 +42,25 @@ static bool padReadBlockCounter(const PadBlockCounter &reg, uint64_t &value)
 // query requests a short collection window and returns the latest snapshot.
 static void padSampleBlockCycles()
 {
-    if (__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&padA750ResetInProgress, __ATOMIC_ACQUIRE)) return;
+    // Under IFPC, only sample GX block counters while active-load IFPC pause has
+    // steadily held keepalive across >= 2 DCVS ticks with zero collapse and GX awake.
+    const bool ifpcActive = __atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) != 0u;
+    if (ifpcActive && !__atomic_load_n(&padA750IfpcPaused, __ATOMIC_ACQUIRE)) return;
+    if (!padA750GxAwake()) return;
     const auto now = mach_absolute_time();
     if (now >= __atomic_load_n(&padBlockDeadline, __ATOMIC_RELAXED) || now < padNextBlockSample) return;
     clock_interval_to_deadline(50, kMillisecondScale, &padNextBlockSample);
+    if (ifpcActive) padA750KeepaliveSet(true);
     PadBlockSample next{};
     absolutetime_to_nanoseconds(now, &next.startNs);
     next.resetEpoch = __atomic_load_n(&padBlockEpoch, __ATOMIC_ACQUIRE);
-    for (unsigned i = 0; i < padBlockCount; ++i) {
-        if (padReadBlockCounter(padBlockCounters[i], next.cycles[i])) next.valid |= 1u << i;
+    if (!ifpcActive || (__atomic_load_n(&padA750IfpcPaused, __ATOMIC_ACQUIRE) && padA750GxAwake())) {
+        for (unsigned i = 0; i < padBlockCount; ++i) {
+            if (padReadBlockCounter(padBlockCounters[i], next.cycles[i])) next.valid |= 1u << i;
+        }
     }
+    if (ifpcActive) padA750KeepaliveSet(false);
     absolutetime_to_nanoseconds(mach_absolute_time(), &next.endNs);
     if (next.resetEpoch != __atomic_load_n(&padBlockEpoch, __ATOMIC_ACQUIRE)) next.valid = 0;
     IOLockLock(padPhaseLock);

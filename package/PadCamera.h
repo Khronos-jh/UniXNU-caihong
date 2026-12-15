@@ -24,6 +24,10 @@ int    opd2404_camera_stream_grab_yuy2(uint32_t camIdx, uint8_t *dstYuy2, uint32
 void   opd2404_camera_stream_close(uint32_t camIdx);
 int    opd2404_camera_capture_test(int sensorSel);
 const void *opd2404_camera_snapshot_buf(size_t *outLen);
+int    opd2404_camera_get_focus(void);
+int    opd2404_camera_set_focus(int pos);
+int    opd2404_camera_get_torch(void);
+int    opd2404_camera_set_torch(int pct);
 size_t opd2404_camera_report(char *dst, size_t cap);
 
 // Pure-kernel Virtual UVC 1.1 controller entry & status

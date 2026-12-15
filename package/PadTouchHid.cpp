@@ -12,6 +12,8 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void padHidClassInit(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" void opd2404_pogo_start(IOService *);
+extern "C" void opd2404_als_start(IOService *);
+extern "C" void opd2404_sensor_hid_start(IOService *);
 extern "C" IOService *opd2404_pointer_start(IOService *);
 extern "C" void opd2404_pen_start(IOService *);
 extern "C" void opd2404_pen_reset();
@@ -93,6 +95,10 @@ static IOService *prepareBoardHid()
     const auto *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
     OSSafeReleaseNULL(name);
     if (!parent || parent->getClassSize() != 0xd0) return nullptr;
+    auto esName = OSSymbol::withCString("IOHIDEventService");
+    const auto *esParent = esName ? OSMetaClass::getMetaClassWithName(esName) : nullptr;
+    OSSafeReleaseNULL(esName);
+    if (!esParent || esParent->getClassSize() != 0xc8) return nullptr;
     auto match = IOService::serviceMatching("IOHIDResource");
     IOService *provider = match ? IOService::waitForMatchingService(match, 5000000000ULL) : nullptr;
     OSSafeReleaseNULL(match);
@@ -115,6 +121,8 @@ extern "C" void opd2404_hid_start(bool pogo)
     static IOService *provider;
     if (!provider) provider = prepareBoardHid();
     if (!provider) return;
+    opd2404_als_start(provider);
+    opd2404_sensor_hid_start(provider);
     if (pogo) {
         opd2404_pogo_start(provider);
         return;

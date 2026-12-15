@@ -15,6 +15,10 @@
 extern "C" {
 void qcom_dwc3_vbus(int) __attribute__((weak_import));
 void qcom_dwc3_orientation(int, uint32_t) __attribute__((weak_import));
+void qcom_dwc3_otg_hint(int) __attribute__((weak_import));
+void qcom_dwc3_altmode(uint16_t, uint8_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
+void opd2404_dp_altmode_notify(uint16_t, uint8_t, uint8_t, uint8_t, uint32_t, uint32_t, uint32_t, uint32_t) __attribute__((weak_import));
+bool qcom_ucsi_power_source(void) __attribute__((weak_import));
 uint32_t qcom_ucsi_start(uint8_t *) __attribute__((weak_import));
 uint32_t qcom_ucsi_receive(const uint8_t *, uint32_t, uint8_t *) __attribute__((weak_import));
 uint32_t qcom_ucsi_tick(uint8_t *) __attribute__((weak_import));
@@ -30,22 +34,44 @@ constexpr uint32_t kSmemSize = 0x200000, kOwner = 32778, kUcsiOwner = 32779, kAl
 constexpr uint32_t kBatteryGet = 0x30, kBatterySet = 0x31, kUsbGet = 0x32, kUsbSet = 0x33;
 constexpr uint32_t kBattPropFv = 8, kBattPropFcc = 10, kBattPropChgEnable = 24, kBattPropPdConfig = 25, kBattPropQcConfig = 26;
 constexpr uint32_t kUsbPropIcl = 5;
+// Exact OPD2404 SM8650 oplus_chg_v2.ko USB property IDs (verified from stock /vendor_dlkm/lib/modules/oplus_chg_v2.ko).
+constexpr uint32_t kUsbPropOtgApEnable = 17; // 0x11: OPLUS_USB_OTG_AP_ENABLE
+constexpr uint32_t kUsbPropOtgSwitch   = 18; // 0x12: OPLUS_USB_OTG_SWITCH
+constexpr uint32_t kUsbPropTypecCcOri  = 20; // 0x14: OPLUS_USB_TYPEC_CC_ORIENTATION (0=none, 1=CC1, 2=CC2)
+constexpr uint32_t kUsbPropCidStatus   = 21; // 0x15: OPLUS_USB_CID_STATUS (0=unplugged, 1=plugged)
+constexpr uint32_t kUsbPropTypecMode   = 22; // 0x16: OPLUS_USB_TYPEC_MODE (SET: 0=DRP, 1=SNK; GET: 0=SNK/idle, 1=SRC)
+constexpr uint32_t kUsbPropOtgVbusEn   = 24; // 0x18: OPLUS_USB_OTG_VBUS_REGULATOR_ENABLE (PM8550B 5V OTG boost)
+constexpr uint32_t kTypecRoleDrp       = 0;
+constexpr uint32_t kTypecRoleSnk       = 1;
+constexpr uint32_t kBcNotifyInd        = 0x07;
+constexpr uint32_t kBcOtgEnable        = 0x50;
+constexpr uint32_t kBcOtgDisable       = 0x51;
+constexpr uint32_t kBcCidDetect        = 0x53;
+constexpr uint32_t kBcTypecStateChange = 0x55;
+constexpr uint32_t kBcPluginIrq        = 0x57;
 constexpr uint8_t kHvIdle = 0, kHvDropIcl = 1, kHvWait9V = 2, kHvActive9V = 3, kHvFallback5V = 4;
 constexpr uint32_t kUcsiBufMax = 560;
 // qcom,intents for the stock adsp_apps channel is <0x200 0x14>.
 constexpr unsigned audioIntentCount = 20, audioBufferBytes = GPR_MAX_PACKET * audioIntentCount;
+// Stock ADSP IPCRTR QRTR channel (4096 B intents x 8 = 32 KiB for SEE protobuf indications)
+constexpr unsigned qrtrIntentSize = 4096, qrtrIntentCount = 8, qrtrBufferBytes = qrtrIntentSize * qrtrIntentCount;
+// Stock ADSP fastrpcglink-apps-dsp channel (128 B intents x 16 = 2 KiB for FastRPC invoke responses)
+constexpr unsigned fastrpcIntentSize = 128, fastrpcIntentCount = 16, fastrpcBufferBytes = fastrpcIntentSize * fastrpcIntentCount;
 struct Property { uint32_t op, id; };
 struct SetCmd { uint32_t op, id, value; };
 // Order matches PadBatteryField. See oplus_hal_sm8350 / oplus_chg_v2.ko BC_BATTERY_STATUS_GET/BC_USB_STATUS_GET.
 constexpr Property properties[] = {{kUsbGet,0},{kBatteryGet,0},{kBatteryGet,2},{kBatteryGet,4},
     {kBatteryGet,7},{kBatteryGet,9},{kBatteryGet,14},{kBatteryGet,12},{kUsbGet,1},{kUsbGet,3},
     {kUsbGet,5},{kBatteryGet,17},{kUsbGet,4},{kBatteryGet,24},{kBatteryGet,1},{kBatteryGet,3},
-    {kUsbGet,7},{kBatteryGet,16},{kUsbGet,2},{kUsbGet,13},{kUsbGet,14},{kBatteryGet,8}};
+    {kUsbGet,7},{kBatteryGet,16},{kUsbGet,2},{kUsbGet,13},{kUsbGet,14},{kBatteryGet,8},
+    {kUsbGet,kUsbPropTypecCcOri},{kUsbGet,kUsbPropCidStatus},{kUsbGet,kUsbPropTypecMode}};
 static_assert(sizeof(properties) / sizeof(properties[0]) == FieldCount, "battery field count");
 struct Session {
     QcomGlink link;
     uint8_t buffers[8 * 1024];
     uint8_t *audioBuffers;
+    uint8_t *qrtrBuffers;
+    uint8_t *fastrpcBuffers;
     GprSpfProbe spf;
     uint64_t nextAudioAction, audioDeadline;
     PadBatteryReading reading;
@@ -53,8 +79,8 @@ struct Session {
     int gaugeResult;
     bool waiting;
     bool changed;
-    // Fast-charging SET command queue & state (serialized with GET polls on caihong-pmic-glink).
-    SetCmd cmdQueue[8];
+    // Fast-charging + OTG/DRP SET command queue & state (serialized with GET polls on caihong-pmic-glink).
+    SetCmd cmdQueue[16];
     uint8_t cmdHead, cmdTail;
     bool cmdWaiting;
     SetCmd activeCmd;
@@ -67,6 +93,20 @@ struct Session {
     bool fastPollNeeded;
     uint32_t fastPollMs;
     PadChargerState chg;
+    // OPLUS Type-C OTG / DRP / 5V VBUS boost state
+    bool otgInitPending;
+    bool otgRearmPending;
+    int otgApplied;
+    int vbusBoostApplied;
+    uint8_t otgOnline;
+    uint32_t otgNotifyCount;
+    uint32_t cidNotifyCount;
+    uint32_t otgRearmCount;
+    uint32_t vbusBoostCmdCount;
+    uint32_t lastNotifyCode;
+    uint64_t nextOtgRearm;
+    uint64_t nextBoostRetry;
+    uint64_t nextIdleDrpRefresh;
     // UCSI + Altmode PAN state on PMIC_RTR_ADSP_APPS
     uint8_t ucsiTx[kUcsiBufMax];
     uint32_t ucsiTxLen;
@@ -83,17 +123,43 @@ struct PowerTrace {
     int gaugeResult;
     PadBatteryReading reading;
     PadChargerState chg;
+    uint8_t otgEnabled;
+    uint8_t otgOnline;
+    uint8_t vbusBoostOn;
+    uint32_t otgNotifyCount;
+    uint32_t cidNotifyCount;
+    uint32_t otgRearmCount;
+    uint32_t vbusBoostCmdCount;
+    uint32_t lastNotifyCode;
+    char ssrReason[128];
 };
 PowerTrace trace;
 IOLock *traceLock;
 IOLock *glinkLock;
 Session *activeSession;
+QcomGlinkChannel *activePmicChannel;
 QcomGlinkChannel *activeAudioChannel;
+QcomGlinkChannel *activeQrtrChannel;
+QcomGlinkChannel *activeFastrpcChannel;
+volatile unsigned hboostAck;
+volatile int32_t hboostRc;
 typedef void (*Opd2404AdspRxFn)(void *ctx, const uint8_t *data, uint32_t length);
+typedef void (*Opd2404AdspStateFn)(void *ctx, int up);
 Opd2404AdspRxFn audioRxCallback;
 void *audioRxContext;
+Opd2404AdspStateFn qrtrStateCallback;
+Opd2404AdspRxFn qrtrRxCallback;
+void *qrtrCbContext;
+volatile unsigned qrtrLinkUp;
+volatile unsigned qrtrActive;
+Opd2404AdspStateFn fastrpcStateCallback;
+Opd2404AdspRxFn fastrpcRxCallback;
+void *fastrpcCbContext;
+volatile unsigned fastrpcLinkUp;
+volatile unsigned fastrpcActive;
 volatile unsigned audioActive;
 volatile int fastchgEnabled = 1;
+volatile int otgEnabled = 1;
 unsigned started;
 int step;
 void phase(int value) { __atomic_store_n(&step, value, __ATOMIC_RELEASE); }
@@ -130,7 +196,7 @@ void resetFastChargeSession(Session *s) {
 }
 
 bool enqueueSetCmd(Session *s, uint32_t op, uint32_t id, uint32_t value) {
-    const uint8_t nextTail = static_cast<uint8_t>((s->cmdTail + 1u) & 7u);
+    const uint8_t nextTail = static_cast<uint8_t>((s->cmdTail + 1u) & 15u);
     if (nextTail == s->cmdHead) return false;
     s->cmdQueue[s->cmdTail] = {op, id, value};
     s->cmdTail = nextTail;
@@ -448,6 +514,14 @@ void state(void *ctx, QcomGlinkChannel *, int up) {
     s->altmodeNeedEnable = (up != 0);
     s->altmodeNeedAck = false;
     s->nextUcsiTick = 0;
+    s->otgInitPending = (up != 0);
+    s->otgRearmPending = false;
+    s->otgApplied = -1;
+    s->vbusBoostApplied = -1;
+    s->otgOnline = 0;
+    s->nextOtgRearm = 0;
+    s->nextBoostRetry = 0;
+    s->nextIdleDrpRefresh = 0;
 }
 // The official oplus_ap_init_adsp_gague sends this once when the service opens.
 constexpr Property gaugeInit{0x31, 38};  // BATT_ADSP_GAUGE_INIT
@@ -465,10 +539,16 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
     }
     if (header[0] == kAltmodeOwner) {
         const uint32_t op = header[2] & 0xffu;
-        if (op == 0x16u && bytes >= 16) { // USBC_NOTIFY_IND (SM8550/SM8650)
+        const uint16_t svid = static_cast<uint16_t>(header[2] >> 16);
+        if (op == 0x16u && bytes >= 16) { // USBC_NOTIFY_IND (SM8550/SM8650: 32 bytes total)
             const uint8_t portIdx = data[12];
             const uint8_t ori = data[13];
             const uint8_t mux = data[14];
+            uint32_t w[4] = {};
+            const uint32_t copyLen = bytes > 28 ? 16u : (bytes - 12u);
+            memcpy(w, data + 12, copyLen);
+            if (qcom_dwc3_altmode) qcom_dwc3_altmode(svid, portIdx, ori, mux, w[0], w[1], w[2], w[3]);
+            if (opd2404_dp_altmode_notify) opd2404_dp_altmode_notify(svid, portIdx, ori, mux, w[0], w[1], w[2], w[3]);
             if (qcom_dwc3_orientation) qcom_dwc3_orientation(ori <= 1 ? static_cast<int>(ori) : -1, mux);
             s->altmodeAckPort = portIdx;
             s->altmodeNeedAck = true;
@@ -478,14 +558,63 @@ void receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t bytes)
             const uint8_t portIdx = static_cast<uint8_t>(notif & 0xffu);
             const uint8_t ori = static_cast<uint8_t>((notif >> 8) & 0xffu);
             const uint8_t mux = static_cast<uint8_t>((notif >> 16) & 0xffu);
+            if (qcom_dwc3_altmode) qcom_dwc3_altmode(svid, portIdx, ori, mux, notif, 0u, 0u, 0u);
+            if (opd2404_dp_altmode_notify) opd2404_dp_altmode_notify(svid, portIdx, ori, mux, notif, 0u, 0u, 0u);
             if (qcom_dwc3_orientation) qcom_dwc3_orientation(ori <= 1 ? static_cast<int>(ori) : -1, mux);
             s->altmodeAckPort = portIdx;
             s->altmodeNeedAck = true;
         }
         return;
     }
+    if (header[0] == 32785u) { // MSG_OWNER_HBOOST (oplus_wireless_pen_glink)
+        if (header[1] == 1u && header[2] == 0x10007u && bytes >= 16) {
+            int32_t rc = 0;
+            memcpy(&rc, data + 12, sizeof(rc));
+            __atomic_store_n(&hboostRc, rc, __ATOMIC_RELEASE);
+            __atomic_store_n(&hboostAck, 1u, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     if (header[0] != kOwner) return;
-    if (header[2] == 0x07 && header[1] == 2 && bytes == 16) { // BC_NOTIFY_IND
+    if (header[1] == 2 && header[2] == kBcNotifyInd && bytes >= 16) {
+        uint32_t notif = 0;
+        memcpy(&notif, data + 12, sizeof(notif));
+        s->lastNotifyCode = notif;
+        if (notif == kBcOtgEnable) {
+            s->otgOnline = 1;
+            ++s->otgNotifyCount;
+            s->changed = true;
+            if (__atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0 && s->vbusBoostApplied != 1) {
+                enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 1u);
+                s->vbusBoostApplied = 1;
+                ++s->vbusBoostCmdCount;
+            }
+            if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(1);
+            return;
+        }
+        if (notif == kBcOtgDisable) {
+            s->otgOnline = 0;
+            ++s->otgNotifyCount;
+            s->changed = true;
+            if (s->vbusBoostApplied != 0) {
+                enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 0u);
+                s->vbusBoostApplied = 0;
+                ++s->vbusBoostCmdCount;
+            }
+            s->otgRearmPending = true;
+            if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
+            return;
+        }
+        if (notif == kBcCidDetect) {
+            ++s->cidNotifyCount;
+            s->changed = true;
+            s->otgRearmPending = true;
+            return;
+        }
+        if (notif == kBcTypecStateChange || notif == kBcPluginIrq) {
+            s->changed = true;
+            return;
+        }
         s->changed = true;
         return;
     }
@@ -550,6 +679,28 @@ void audioReceive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t l
         packet.src_port != GPR_PORT_APM) return;
     if (gpr_spf_receive(&s->spf, data, length) != SpfIgnored)
         clock_interval_to_deadline(500, kMillisecondScale, &s->nextAudioAction);
+}
+
+void qrtrState(void *, QcomGlinkChannel *, int up) {
+    __atomic_store_n(&qrtrLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+    auto *cb = __atomic_load_n(&qrtrStateCallback, __ATOMIC_ACQUIRE);
+    if (cb) cb(__atomic_load_n(&qrtrCbContext, __ATOMIC_RELAXED), up);
+}
+
+void qrtrReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    auto *cb = __atomic_load_n(&qrtrRxCallback, __ATOMIC_ACQUIRE);
+    if (cb) cb(__atomic_load_n(&qrtrCbContext, __ATOMIC_RELAXED), data, length);
+}
+
+void fastrpcState(void *, QcomGlinkChannel *, int up) {
+    __atomic_store_n(&fastrpcLinkUp, up ? 1u : 0u, __ATOMIC_RELEASE);
+    auto *cb = __atomic_load_n(&fastrpcStateCallback, __ATOMIC_ACQUIRE);
+    if (cb) cb(__atomic_load_n(&fastrpcCbContext, __ATOMIC_RELAXED), up);
+}
+
+void fastrpcReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    auto *cb = __atomic_load_n(&fastrpcRxCallback, __ATOMIC_ACQUIRE);
+    if (cb) cb(__atomic_load_n(&fastrpcCbContext, __ATOMIC_RELAXED), data, length);
 }
 
 void queryAudio(Session *s, QcomGlinkChannel *channel, uint64_t now) {
@@ -632,9 +783,20 @@ int run(Session *s) {
     if (!channel) return -8;
     const QcomGlinkClient audioClient{audioState, audioReceive};
     auto *audio = qcom_glink_channel(&s->link, "adsp_apps", GPR_MAX_PACKET, audioIntentCount, s->audioBuffers, &audioClient, s, 0);
+    const QcomGlinkClient qrtrClient{qrtrState, qrtrReceive};
+    auto *qrtr = s->qrtrBuffers
+        ? qcom_glink_channel(&s->link, "IPCRTR", qrtrIntentSize, qrtrIntentCount, s->qrtrBuffers, &qrtrClient, s, 0)
+        : nullptr;
+    const QcomGlinkClient fastrpcClient{fastrpcState, fastrpcReceive};
+    auto *fastrpc = s->fastrpcBuffers
+        ? qcom_glink_channel(&s->link, "fastrpcglink-apps-dsp", fastrpcIntentSize, fastrpcIntentCount, s->fastrpcBuffers, &fastrpcClient, s, 0)
+        : nullptr;
     IOLockLock(glinkLock);
     activeSession = s;
+    activePmicChannel = channel;
     activeAudioChannel = audio;
+    activeQrtrChannel = qrtr;
+    activeFastrpcChannel = fastrpc;
     IOLockUnlock(glinkLock);
     phase(3);
     uint64_t deadline = 0, nextPoll = 0, earliestChangePoll = 0;
@@ -650,9 +812,35 @@ int run(Session *s) {
             __asm__ volatile("dsb sy" ::: "memory");
         }
         if (value & 1) {
+            char reason[128]{};
+            uint32_t rsz = 0;
+            volatile uint8_t *rp = item(423, rsz);
+            if (!rp) {
+                QcomSmemPartition gpart{};
+                uint32_t at = 0;
+                if (qcom_smem_partition(&smem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &gpart) == 0 &&
+                    qcom_smem_find(&smem, &gpart, 423, &at, &rsz) == 0 &&
+                    !(at & 3) && at <= kSmemSize && rsz <= kSmemSize - at) {
+                    rp = smem.base + at;
+                }
+            }
+            if (rp && rsz) {
+                const uint32_t lim = rsz < sizeof(reason) - 1u ? rsz : static_cast<uint32_t>(sizeof(reason) - 1u);
+                for (uint32_t k = 0; k < lim; ++k) {
+                    const uint8_t ch = rp[k];
+                    if (!ch) break;
+                    reason[k] = (ch >= 32 && ch < 127) ? static_cast<char>(ch) : ' ';
+                }
+            }
+            IOLockLock(traceLock);
+            strlcpy(trace.ssrReason, reason, sizeof(trace.ssrReason));
+            IOLockUnlock(traceLock);
             IOLockLock(glinkLock);
             activeSession = nullptr;
+            activePmicChannel = nullptr;
             activeAudioChannel = nullptr;
+            activeQrtrChannel = nullptr;
+            activeFastrpcChannel = nullptr;
             IOLockUnlock(glinkLock);
             return -15;
         }
@@ -661,7 +849,10 @@ int run(Session *s) {
             if (auto *rx = item(480, rxSize)) {
                 if (rxSize < 64 || rxSize > part.size || (rxSize & 7) || d[3] >= rxSize) {
                     activeSession = nullptr;
+                    activePmicChannel = nullptr;
                     activeAudioChannel = nullptr;
+                    activeQrtrChannel = nullptr;
+                    activeFastrpcChannel = nullptr;
                     IOLockUnlock(glinkLock);
                     return -3;
                 }
@@ -671,6 +862,8 @@ int run(Session *s) {
         if (qcom_glink_poll(&s->link) < 0) {
             activeSession = nullptr;
             activeAudioChannel = nullptr;
+            activeQrtrChannel = nullptr;
+            activeFastrpcChannel = nullptr;
             IOLockUnlock(glinkLock);
             return -9;
         }
@@ -709,7 +902,44 @@ int run(Session *s) {
                 }
             }
         }
-        // Drain queued fast-charge SET commands serialized cleanly with GET polls.
+        // OPLUS Type-C OTG / DRP initialization & persistence (runs once BC_SET_NOTIFY_REQ & gaugeInit complete).
+        if (channel->up && s->cursor >= 0) {
+            const int wantOtg = __atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+            if (s->otgInitPending) {
+                enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
+                enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, static_cast<uint32_t>(wantOtg));
+                enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, wantOtg ? kTypecRoleDrp : kTypecRoleSnk);
+                s->otgInitPending = false;
+                s->otgApplied = wantOtg;
+                clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
+            } else if (s->otgApplied != wantOtg) {
+                if (wantOtg) {
+                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgApEnable, 1u);
+                }
+                enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, static_cast<uint32_t>(wantOtg));
+                enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, wantOtg ? kTypecRoleDrp : kTypecRoleSnk);
+                if (!wantOtg) {
+                    s->otgOnline = 0;
+                    if (s->vbusBoostApplied != 0) {
+                        enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 0u);
+                        s->vbusBoostApplied = 0;
+                        ++s->vbusBoostCmdCount;
+                    }
+                    if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
+                }
+                s->otgApplied = wantOtg;
+                clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
+                clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
+            } else if (s->otgRearmPending && wantOtg && now >= s->nextOtgRearm) {
+                enqueueSetCmd(s, kUsbSet, kUsbPropOtgSwitch, 1u);
+                enqueueSetCmd(s, kUsbSet, kUsbPropTypecMode, kTypecRoleDrp);
+                s->otgRearmPending = false;
+                ++s->otgRearmCount;
+                clock_interval_to_deadline(2000, kMillisecondScale, &s->nextOtgRearm);
+                clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
+            }
+        }
+        // Drain queued fast-charge / OTG SET commands serialized cleanly with GET polls.
         if (channel->up && !s->waiting && (s->cmdWaiting || s->cmdHead != s->cmdTail)) {
             if (s->cmdWaiting && now >= s->cmdDeadline) {
                 s->cmdWaiting = false;
@@ -719,7 +949,7 @@ int run(Session *s) {
                 const SetCmd cmd = s->cmdQueue[s->cmdHead];
                 uint32_t req[6] = {kOwner, 1u, cmd.op, 0u, cmd.id, cmd.value};
                 if (qcom_glink_send(&s->link, channel, req, sizeof(req)) == QcomGlinkOk) {
-                    s->cmdHead = static_cast<uint8_t>((s->cmdHead + 1u) & 7u);
+                    s->cmdHead = static_cast<uint8_t>((s->cmdHead + 1u) & 15u);
                     s->activeCmd = cmd;
                     s->cmdWaiting = true;
                     ++s->chg.cmdSent;
@@ -732,27 +962,77 @@ int run(Session *s) {
         } else if (channel->up && now >= nextPoll) {
             if (s->waiting && now >= deadline) { s->waiting = false; ++s->cursor; }
             if (s->cursor == FieldCount) {
+                const bool online = (s->reading.valid & (1u << Online)) && s->reading.value[Online] == 1;
                 if (qcom_dwc3_vbus && (s->reading.valid & (1u << Online))) {
                     qcom_dwc3_vbus(s->reading.value[Online]);
+                }
+                if (s->reading.valid & (1u << TypecCcOrientation)) {
+                    const int32_t cc = s->reading.value[TypecCcOrientation];
+                    if (qcom_dwc3_orientation) {
+                        if (cc == 1) qcom_dwc3_orientation(0, 0x100u);      // CC1 normal
+                        else if (cc == 2) qcom_dwc3_orientation(1, 0x100u); // CC2 reverse
+                        else if (cc == 0 && !online && !s->otgOnline) qcom_dwc3_orientation(-1, 0x100u);
+                    }
+                }
+                // Drive PM8550B 5V OTG VBUS boost regulator whenever we are the Type-C Power Source
+                // (matching Android oplus_chg_8350_otg_boost_enable -> USB_OTG_VBUS_REGULATOR_ENABLE=24).
+                // Handles both live hotplug (BC_OTG_ENABLE) and boot-time already-plugged docks/hubs.
+                const bool wantOtg = (__atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE) != 0);
+                const int32_t cid = (s->reading.valid & (1u << CidStatus)) ? s->reading.value[CidStatus] : 0;
+                const int32_t tc = (s->reading.valid & (1u << TypecMode)) ? s->reading.value[TypecMode] : 0;
+                const int32_t usbUv = (s->reading.valid & (1u << UsbVoltage)) ? s->reading.value[UsbVoltage] : 0;
+                const bool ucsiSrc = (qcom_ucsi_power_source && qcom_ucsi_power_source());
+                // Safeguard against missed BC_OTG_DISABLE on abrupt unplug: if CID=0 and UCSI is not Source,
+                // clear otgOnline immediately so 5V boost turns off and DRP re-arms cleanly.
+                if (cid == 0 && !ucsiSrc && s->otgOnline) {
+                    s->otgOnline = 0;
+                    s->otgRearmPending = true;
+                    if (qcom_dwc3_otg_hint) qcom_dwc3_otg_hint(0);
+                }
+                // Prevent OPLUS ADSP's 10-minute idle OTG auto-disable timer from dropping DRP while unplugged.
+                if (wantOtg && cid == 0 && !online && !ucsiSrc && !s->otgOnline && now >= s->nextIdleDrpRefresh) {
+                    s->otgRearmPending = true;
+                    clock_interval_to_deadline(60000, kMillisecondScale, &s->nextIdleDrpRefresh);
+                }
+                const bool needBoost = wantOtg && !online && (s->otgOnline || ucsiSrc || (cid != 0 && tc != 0));
+                const int wantBoost = needBoost ? 1 : 0;
+                if (s->vbusBoostApplied != wantBoost) {
+                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, static_cast<uint32_t>(wantBoost));
+                    s->vbusBoostApplied = wantBoost;
+                    ++s->vbusBoostCmdCount;
+                    clock_interval_to_deadline(3000, kMillisecondScale, &s->nextBoostRetry);
+                    if (wantBoost) s->fastPollNeeded = true;
+                } else if (wantBoost == 1 && usbUv < 4000000 && now >= s->nextBoostRetry) {
+                    // Retry once every 3s if PM8550B boost did not rise yet (e.g. raced with initial DRP attach).
+                    enqueueSetCmd(s, kUsbSet, kUsbPropOtgVbusEn, 1u);
+                    ++s->vbusBoostCmdCount;
+                    clock_interval_to_deadline(3000, kMillisecondScale, &s->nextBoostRetry);
                 }
                 evaluateFastCharge(s, s->reading);
                 IOLockLock(traceLock);
                 trace.chg = s->chg;
                 IOLockUnlock(traceLock);
                 bool published = opd2404_battery_update(&s->reading);
-                const bool online = (s->reading.valid & (1u << Online)) && s->reading.value[Online] == 1;
                 const uint32_t pollMs = s->fastPollNeeded
                     ? (s->fastPollMs ? s->fastPollMs : 1000u)
-                    : ((s->cmdHead != s->cmdTail) ? 1000u : (online ? 5000u : 10000u));
+                    : ((s->cmdHead != s->cmdTail) ? 1000u : ((online || needBoost) ? 5000u : 10000u));
                 IOLockLock(traceLock);
                 trace.reading = s->reading;
                 trace.chg = s->chg;
                 trace.published = published;
+                trace.otgEnabled = wantOtg ? 1u : 0u;
+                trace.otgOnline = s->otgOnline;
+                trace.vbusBoostOn = (s->vbusBoostApplied == 1) ? 1u : 0u;
+                trace.otgNotifyCount = s->otgNotifyCount;
+                trace.cidNotifyCount = s->cidNotifyCount;
+                trace.otgRearmCount = s->otgRearmCount;
+                trace.vbusBoostCmdCount = s->vbusBoostCmdCount;
+                trace.lastNotifyCode = s->lastNotifyCode;
                 ++trace.cycles;
                 IOLockUnlock(traceLock);
                 s->reading = {}; s->cursor = 0;
                 clock_interval_to_deadline(pollMs, kMillisecondScale, &nextPoll);
-                clock_interval_to_deadline(1000, kMillisecondScale, &earliestChangePoll);
+                clock_interval_to_deadline(250, kMillisecondScale, &earliestChangePoll);
             } else if (!s->waiting) {
                 uint32_t request[7] = {kOwner, 2, 0x04}; // BC_SET_NOTIFY_REQ
                 unsigned bytes = sizeof(request);
@@ -778,9 +1058,11 @@ int run(Session *s) {
         trace.up = channel->up; trace.rx = s->link.rx_messages; trace.tx = s->link.tx_messages;
         IOLockUnlock(traceLock);
         const bool fastAudio = __atomic_load_n(&audioActive, __ATOMIC_ACQUIRE) != 0;
+        const bool fastRpc = __atomic_load_n(&fastrpcActive, __ATOMIC_ACQUIRE) != 0;
+        const bool fastQrtr = __atomic_load_n(&qrtrActive, __ATOMIC_ACQUIRE) != 0;
         const bool fastUcsi = channel->up && (s->ucsiTxLen != 0 || (qcom_ucsi_polling && qcom_ucsi_polling()));
         const bool fastCmd = channel->up && (s->cmdWaiting || s->cmdHead != s->cmdTail);
-        IOSleep(fastAudio ? 2 : ((channel->up && now >= nextPoll) || fastUcsi || fastCmd ? 10 : 100));
+        IOSleep((fastAudio || fastRpc) ? 2 : (fastQrtr || (channel->up && now >= nextPoll) || fastUcsi || fastCmd ? 10 : 100));
     }
 }
 
@@ -812,25 +1094,132 @@ extern "C" int opd2404_adsp_audio_send(const void *data, uint32_t length) {
     return rc;
 }
 
+extern "C" void opd2404_adsp_qrtr_attach(Opd2404AdspStateFn st, Opd2404AdspRxFn rx, void *ctx) {
+    __atomic_store_n(&qrtrCbContext, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&qrtrRxCallback, rx, __ATOMIC_RELEASE);
+    __atomic_store_n(&qrtrStateCallback, st, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&qrtrLinkUp, __ATOMIC_ACQUIRE) && st) st(ctx, 1);
+}
+
+extern "C" void opd2404_adsp_qrtr_set_active(bool active) {
+    __atomic_store_n(&qrtrActive, active ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" bool opd2404_adsp_qrtr_is_up(void) {
+    return __atomic_load_n(&qrtrLinkUp, __ATOMIC_ACQUIRE) != 0;
+}
+
+extern "C" int opd2404_adsp_qrtr_send(const void *data, uint32_t length) {
+    if (!glinkLock || !data || !length) return -10;
+    IOLockLock(glinkLock);
+    int rc = -2;
+    if (activeSession && activeQrtrChannel && activeQrtrChannel->up) {
+        rc = qcom_glink_send(&activeSession->link, activeQrtrChannel, data, length);
+    }
+    IOLockUnlock(glinkLock);
+    return rc;
+}
+
+extern "C" void opd2404_adsp_fastrpc_attach(Opd2404AdspStateFn st, Opd2404AdspRxFn rx, void *ctx) {
+    __atomic_store_n(&fastrpcCbContext, ctx, __ATOMIC_RELEASE);
+    __atomic_store_n(&fastrpcRxCallback, rx, __ATOMIC_RELEASE);
+    __atomic_store_n(&fastrpcStateCallback, st, __ATOMIC_RELEASE);
+    if (__atomic_load_n(&fastrpcLinkUp, __ATOMIC_ACQUIRE) && st) st(ctx, 1);
+}
+
+extern "C" void opd2404_adsp_fastrpc_set_active(bool active) {
+    __atomic_store_n(&fastrpcActive, active ? 1u : 0u, __ATOMIC_RELEASE);
+}
+
+extern "C" bool opd2404_adsp_fastrpc_is_up(void) {
+    return __atomic_load_n(&fastrpcLinkUp, __ATOMIC_ACQUIRE) != 0;
+}
+
+extern "C" int opd2404_adsp_fastrpc_send(const void *data, uint32_t length) {
+    if (!glinkLock || !data || !length) return -10;
+    IOLockLock(glinkLock);
+    int rc = -2;
+    if (activeSession && activeFastrpcChannel && activeFastrpcChannel->up) {
+        rc = qcom_glink_send(&activeSession->link, activeFastrpcChannel, data, length);
+    }
+    IOLockUnlock(glinkLock);
+    return rc;
+}
+
+extern "C" void opd2404_adsp_glink_unknown_names(char *out, size_t room) {
+    if (!out || !room) return;
+    out[0] = 0;
+    if (!glinkLock) return;
+    IOLockLock(glinkLock);
+    if (activeSession) {
+        strlcpy(out, activeSession->link.unknown_names, room);
+    }
+    IOLockUnlock(glinkLock);
+}
+
+extern "C" bool opd2404_pmic_glink_is_up(void) {
+    if (!glinkLock || __atomic_load_n(&step, __ATOMIC_ACQUIRE) != 3) return false;
+    IOLockLock(glinkLock);
+    const bool up = activeSession && activePmicChannel && activePmicChannel->up;
+    IOLockUnlock(glinkLock);
+    return up;
+}
+
+extern "C" int opd2404_pmic_glink_set_hboost(uint8_t reg_vout) {
+    if (!glinkLock) return -1;
+    struct {
+        uint32_t owner;
+        uint32_t type;
+        uint32_t opcode;
+        uint8_t vout;
+        uint8_t pad[3];
+    } req = { 32785u, 1u, 0x10007u, reg_vout, {0, 0, 0} };
+    __atomic_store_n(&hboostAck, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&hboostRc, -110, __ATOMIC_RELEASE);
+    IOLockLock(glinkLock);
+    int rc = -2;
+    if (activeSession && activePmicChannel && activePmicChannel->up) {
+        rc = qcom_glink_send(&activeSession->link, activePmicChannel, &req, 13u) == QcomGlinkOk ? 0 : -3;
+    }
+    IOLockUnlock(glinkLock);
+    if (rc != 0) return rc;
+    for (unsigned i = 0; i < 250; ++i) {
+        if (__atomic_load_n(&hboostAck, __ATOMIC_ACQUIRE)) {
+            return static_cast<int>(__atomic_load_n(&hboostRc, __ATOMIC_ACQUIRE));
+        }
+        IOSleep(10);
+    }
+    return -110;
+}
+
 extern "C" unsigned opd2404_audio_report(char *out, size_t room) {
     const int stage = __atomic_load_n(&step, __ATOMIC_ACQUIRE);
     if (!stage || stage == -11) return 0;
     IOLockLock(traceLock);
     const auto spf = trace.spf;
     const unsigned up = trace.audioUp;
+    char ssr[128]{};
+    strlcpy(ssr, trace.ssrReason, sizeof(ssr));
     IOLockUnlock(traceLock);
-    const int n = snprintf(out, room, "glink=%d channel=%u ready=%u state=%u queries=%u replies=%u errors=%u timeouts=%u dsp_status=%u\n",
+    const int n = snprintf(out, room, "glink=%d channel=%u ready=%u state=%u queries=%u replies=%u errors=%u timeouts=%u dsp_status=%u%s%s%s\n",
         stage, up, stage == 3 && up && spf.state == SpfReady ? 1u : 0u,
-        spf.state, spf.queries, spf.answers, spf.errors, spf.timeouts, spf.last_status);
+        spf.state, spf.queries, spf.answers, spf.errors, spf.timeouts, spf.last_status,
+        ssr[0] ? " ssr='" : "", ssr[0] ? ssr : "", ssr[0] ? "'" : "");
     return n > 0 && size_t(n) < room ? unsigned(n) : 0;
 }
 void worker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "caihong-pmic-glink");
     if (opd2404_sc8547_init) opd2404_sc8547_init();
     auto *session = IONewZero(Session, 1);
-    if (session) session->audioBuffers = IONewZero(uint8_t, audioBufferBytes);
+    if (session) {
+        session->audioBuffers = IONewZero(uint8_t, audioBufferBytes);
+        session->qrtrBuffers = IONewZero(uint8_t, qrtrBufferBytes);
+        session->fastrpcBuffers = IONewZero(uint8_t, fastrpcBufferBytes);
+    }
     phase(session ? run(session) : -10);
     if (session) {
+        if (session->fastrpcBuffers) IODelete(session->fastrpcBuffers, uint8_t, fastrpcBufferBytes);
+        if (session->qrtrBuffers) IODelete(session->qrtrBuffers, uint8_t, qrtrBufferBytes);
         if (session->audioBuffers) IODelete(session->audioBuffers, uint8_t, audioBufferBytes);
         IODelete(session, Session, 1);
     }
@@ -877,6 +1266,20 @@ extern "C" int opd2404_fastchg_set_enable(int enable) {
     return 0;
 }
 
+extern "C" int opd2404_usb_otg_get_enable(void) {
+    return __atomic_load_n(&otgEnabled, __ATOMIC_ACQUIRE);
+}
+
+extern "C" int opd2404_usb_otg_set_enable(int enable) {
+    __atomic_store_n(&otgEnabled, enable != 0 ? 1 : 0, __ATOMIC_RELEASE);
+    if (glinkLock) {
+        IOLockLock(glinkLock);
+        if (activeSession) activeSession->changed = true;
+        IOLockUnlock(glinkLock);
+    }
+    return 0;
+}
+
 extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
     int stage = __atomic_load_n(&step, __ATOMIC_ACQUIRE);
     if (!stage || stage == -11) return 0;
@@ -890,7 +1293,8 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         "batt_uv=%d batt_ua=%d uah=%d temp=%d usb_uv=%d usb_vmax=%d usb_ua=%d icl_ua=%d max_ua=%d "
         "enabled=%d health=%d type=%d gauge=%d adapter=%d subtype=%d collapse=%d fv=%d published=%u "
         "fastchg=%u mode=%u hv=%u therm_susp=%u pd_mv=%u qc_mv=%u fv_set=%u tgt_icl=%u app_icl=%u "
-        "tgt_fcc=%u app_fcc=%u ceil_icl=%u cmd=%u/%u/%u/%u last=%x:%u=%u(rc=%d)\n",
+        "tgt_fcc=%u app_fcc=%u ceil_icl=%u cmd=%u/%u/%u/%u last=%x:%u=%u(rc=%d) "
+        "otg(en=%u,on=%u,boost=%u/%u,cid=%d,tc=%d,cc=%d,ntf=%u/%u,lastn=0x%x,rearm=%u)\n",
         stage, t.up, t.rx, t.tx, t.cycles, t.reading.valid, v[Online], v[Status], v[Capacity],
         v[Voltage], v[Current], v[Charge], v[Temperature], v[UsbVoltage], v[UsbVoltageMax],
         v[UsbCurrent], v[UsbLimit], v[UsbMax], v[ChargerEnabled], v[Health], v[ChargeType],
@@ -898,7 +1302,9 @@ extern "C" unsigned opd2404_pmic_report(char *out, size_t room) {
         t.published, c.fastchgEnabled, c.mode, c.hvStage, c.thermalSuspended, c.pdRequestedMv,
         c.qcRequestedMv, c.appliedFvMv, c.targetIclUa, c.appliedIclUa, c.targetFccUa, c.appliedFccUa,
         c.collapseCeilingUa, c.cmdSent, c.cmdOk, c.cmdErr, c.cmdTimeout, c.lastSetOp, c.lastSetId,
-        c.lastSetVal, c.lastSetRc);
+        c.lastSetVal, c.lastSetRc,
+        t.otgEnabled, t.otgOnline, t.vbusBoostOn, t.vbusBoostCmdCount, v[CidStatus], v[TypecMode],
+        v[TypecCcOrientation], t.otgNotifyCount, t.cidNotifyCount, t.lastNotifyCode, t.otgRearmCount);
     if (n <= 0 || static_cast<size_t>(n) >= room) return 0;
     size_t used = static_cast<size_t>(n);
     if (opd2404_sc8547_report && used + 1 < room) {

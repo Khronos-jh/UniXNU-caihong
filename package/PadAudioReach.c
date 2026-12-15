@@ -23,22 +23,30 @@
 #define PARAM_HW_EP_MF 0x08001017u
 #define PARAM_FRAME_SIZE_FACTOR 0x08001018u
 #define PARAM_TDM_INTF 0x0800101Bu
+#define PARAM_CODEC_DMA_INTF 0x08001063u
 #define PARAM_DMA_DATA_ALIGN 0x0800106Au
+#define PARAM_DP_INTF 0x08001154u
+#define PARAM_HW_EP_POWER_MODE 0x08001176u
 #define CONTAINER_GC 0x0B001001u
 #define MEDIA_PCM 0x09001000u
 #define PERF_LOW_LATENCY 2u
 #define DIR_TX 1u
 #define DIR_RX 2u
 #define SCENARIO_PLAYBACK 1u
+#define SCENARIO_RECORD 2u
 #define POS_STREAM 1u
+#define POS_GLOBAL_DEV 4u
 #define DOMAIN_ADSP 2u
 #define STACK 8192u
 #define OUT_PORT 1u
 #define IN_PORT 2u
 #define LPAIF_MAIN 0u
+#define LPAIF_RXTX 1u
 #define TDM_SECONDARY 1u
 #define TDM_SHORT_SYNC 1u
 #define TDM_SYNC_INTERNAL 1u
+#define CODEC_RX0 1u
+#define CODEC_TX3 4u
 #define INTERLEAVED 1u
 #define DEINTERLEAVED_UNPACKED 3u
 
@@ -163,6 +171,81 @@ uint32_t pad_ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t p
     return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
 }
 
+uint32_t pad_ar_open_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { PAD_AR_SG_MIC, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD };
+    static const Container c = { PAD_AR_SG_MIC, POS_GLOBAL_DEV };
+    static const Module m[] = { { PAD_AR_MOD_CODEC_DMA_SOURCE, PAD_AR_IID_MIC_DMA, 0, 1 } };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t pad_ar_open_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { PAD_AR_SG_CAPTURE, PERF_LOW_LATENCY, DIR_TX, SCENARIO_RECORD };
+    static const Container c = { PAD_AR_SG_CAPTURE, POS_GLOBAL_DEV };
+    static const Module m[] = {
+        { PAD_AR_MOD_PCM_CNV,  PAD_AR_IID_CAP_CNV,   1, 1 },
+        { PAD_AR_MOD_PCM_ENC,  PAD_AR_IID_CAP_ENC,   1, 1 },
+        { PAD_AR_MOD_RD_SHMEM, PAD_AR_IID_CAP_SHMEM, 1, 0 },
+    };
+    static const Link l[] = {
+        { PAD_AR_IID_MIC_DMA, PAD_AR_IID_CAP_CNV },
+        { PAD_AR_IID_CAP_CNV, PAD_AR_IID_CAP_ENC },
+        { PAD_AR_IID_CAP_ENC, PAD_AR_IID_CAP_SHMEM },
+    };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
+}
+
+uint32_t pad_ar_open_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { PAD_AR_SG_DP_DEV, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK };
+    static const Container c = { PAD_AR_SG_DP_DEV, POS_STREAM };
+    static const Module m[] = { { PAD_AR_MOD_DP_SINK, PAD_AR_IID_DP_SINK, 1, 0 } };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t pad_ar_open_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { PAD_AR_SG_DP_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK };
+    static const Container c = { PAD_AR_SG_DP_PLAY, POS_STREAM };
+    static const Module m[] = {
+        { PAD_AR_MOD_WR_SHMEM, PAD_AR_IID_DP_SHMEM, 0, 1 },
+        { PAD_AR_MOD_PCM_DEC,  PAD_AR_IID_DP_DEC,   1, 1 },
+        { PAD_AR_MOD_PCM_CNV,  PAD_AR_IID_DP_CNV,   1, 1 },
+    };
+    static const Link l[] = {
+        { PAD_AR_IID_DP_SHMEM, PAD_AR_IID_DP_DEC },
+        { PAD_AR_IID_DP_DEC,   PAD_AR_IID_DP_CNV },
+        { PAD_AR_IID_DP_CNV,   PAD_AR_IID_DP_SINK },
+    };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
+}
+
+uint32_t pad_ar_open_hph_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { PAD_AR_SG_HPH_DEV, PERF_LOW_LATENCY, DIR_TX, SCENARIO_PLAYBACK };
+    static const Container c = { PAD_AR_SG_HPH_DEV, POS_STREAM };
+    static const Module m[] = { { PAD_AR_MOD_CODEC_DMA_SINK, PAD_AR_IID_HPH_SINK, 1, 0 } };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 1, 0, 0);
+}
+
+uint32_t pad_ar_open_hph_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token)
+{
+    static const Sg sg = { PAD_AR_SG_HPH_PLAY, PERF_LOW_LATENCY, DIR_RX, SCENARIO_PLAYBACK };
+    static const Container c = { PAD_AR_SG_HPH_PLAY, POS_STREAM };
+    static const Module m[] = {
+        { PAD_AR_MOD_WR_SHMEM, PAD_AR_IID_HPH_SHMEM, 0, 1 },
+        { PAD_AR_MOD_PCM_DEC,  PAD_AR_IID_HPH_DEC,   1, 1 },
+        { PAD_AR_MOD_PCM_CNV,  PAD_AR_IID_HPH_CNV,   1, 1 },
+    };
+    static const Link l[] = {
+        { PAD_AR_IID_HPH_SHMEM, PAD_AR_IID_HPH_DEC },
+        { PAD_AR_IID_HPH_DEC,   PAD_AR_IID_HPH_CNV },
+        { PAD_AR_IID_HPH_CNV,   PAD_AR_IID_HPH_SINK },
+    };
+    return graph_open(out, capacity, port, token, &sg, &c, m, 3, l, 3);
+}
+
 static void channel_map(W *w, unsigned channels)
 {
     for (unsigned i = 0; i < channels; ++i) put8(w, i + 1u);
@@ -212,6 +295,95 @@ uint32_t pad_ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t 
     return finish(&w);
 }
 
+uint32_t pad_ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f, uint32_t channel_mask)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+
+    uint32_t at = param_begin(&w, PAD_AR_IID_MIC_DMA, PARAM_HW_EP_MF);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, f->channels);
+    put32(&w, 1); /* fixed-point */
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_MIC_DMA, PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, 1);
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_MIC_DMA, PARAM_CODEC_DMA_INTF);
+    put32(&w, LPAIF_RXTX);
+    put32(&w, CODEC_TX3);
+    put32(&w, channel_mask);
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_MIC_DMA, PARAM_HW_EP_POWER_MODE);
+    put32(&w, 0);
+    param_end(&w, at);
+
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t pad_ar_config_dp_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f, uint32_t dptx_idx)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+
+    uint32_t at = param_begin(&w, PAD_AR_IID_DP_SINK, PARAM_HW_EP_MF);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, f->channels);
+    put32(&w, 1); /* fixed-point */
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_DP_SINK, PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, 1);
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_DP_SINK, PARAM_DP_INTF);
+    put32(&w, 0); /* channel_allocation: 0 = FL/FR stereo */
+    put32(&w, 0); /* mst_idx: SST = 0 */
+    put32(&w, dptx_idx);
+    param_end(&w, at);
+
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t pad_ar_config_hph_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f, uint32_t channel_mask)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+
+    uint32_t at = param_begin(&w, PAD_AR_IID_HPH_SINK, PARAM_HW_EP_MF);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, f->channels);
+    put32(&w, 1); /* fixed-point */
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_HPH_SINK, PARAM_FRAME_SIZE_FACTOR);
+    put32(&w, 1);
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_HPH_SINK, PARAM_CODEC_DMA_INTF);
+    put32(&w, LPAIF_RXTX);
+    put32(&w, CODEC_RX0);
+    put32(&w, channel_mask);
+    param_end(&w, at);
+
+    at = param_begin(&w, PAD_AR_IID_HPH_SINK, PARAM_HW_EP_POWER_MODE);
+    put32(&w, 0);
+    param_end(&w, at);
+
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 static void pcm_output(W *w, uint32_t iid, const PadArFormat *f, uint32_t interleaving)
 {
     const uint32_t at = param_begin(w, iid, PARAM_PCM_OUTPUT);
@@ -241,12 +413,91 @@ uint32_t pad_ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t
     return finish(&w);
 }
 
+uint32_t pad_ar_config_capture_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, PAD_AR_IID_CAP_CNV, f, INTERLEAVED);
+    pcm_output(&w, PAD_AR_IID_CAP_ENC, f, INTERLEAVED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 uint32_t pad_ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f)
 {
     W w;
     begin(&w, out, capacity, port, PAD_AR_IID_PLAY_SHMEM, token, PAD_AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
     const uint32_t at = param_begin(&w, PAD_AR_IID_PLAY_SHMEM, PARAM_MEDIA_FORMAT);
+    const uint32_t body = align8(12u + 16u + f->channels);
+    put32(&w, 1);
+    put32(&w, MEDIA_PCM);
+    put32(&w, body + PARAM_HEADER - 12u);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, 1);
+    put16(&w, f->bits);
+    put16(&w, f->bits - 1u);
+    put16(&w, 1);
+    put16(&w, f->channels);
+    channel_map(&w, f->channels);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t pad_ar_config_dp_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, PAD_AR_IID_DP_DEC, f, INTERLEAVED);
+    pcm_output(&w, PAD_AR_IID_DP_CNV, f, DEINTERLEAVED_UNPACKED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t pad_ar_config_dp_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_IID_DP_SHMEM, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, PAD_AR_IID_DP_SHMEM, PARAM_MEDIA_FORMAT);
+    const uint32_t body = align8(12u + 16u + f->channels);
+    put32(&w, 1);
+    put32(&w, MEDIA_PCM);
+    put32(&w, body + PARAM_HEADER - 12u);
+    put32(&w, f->rate);
+    put16(&w, f->bits);
+    put16(&w, 1);
+    put16(&w, f->bits);
+    put16(&w, f->bits - 1u);
+    put16(&w, 1);
+    put16(&w, f->channels);
+    channel_map(&w, f->channels);
+    param_end(&w, at);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t pad_ar_config_hph_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_APM_IID, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    pcm_output(&w, PAD_AR_IID_HPH_DEC, f, INTERLEAVED);
+    pcm_output(&w, PAD_AR_IID_HPH_CNV, f, DEINTERLEAVED_UNPACKED);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t pad_ar_config_hph_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const PadArFormat *f)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_IID_HPH_SHMEM, token, PAD_AR_OP_SET_CFG);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, PAD_AR_IID_HPH_SHMEM, PARAM_MEDIA_FORMAT);
     const uint32_t body = align8(12u + 16u + f->channels);
     put32(&w, 1);
     put32(&w, MEDIA_PCM);
@@ -313,6 +564,74 @@ uint32_t pad_ar_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t t
     return finish(&w);
 }
 
+uint32_t pad_ar_dp_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_IID_DP_SHMEM, token, PAD_AR_OP_WRITE);
+    put32(&w, (uint32_t)address);
+    put32(&w, (uint32_t)(address >> 32));
+    put32(&w, handle);
+    put32(&w, bytes);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    return finish(&w);
+}
+
+uint32_t pad_ar_hph_write(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_IID_HPH_SHMEM, token, PAD_AR_OP_WRITE);
+    put32(&w, (uint32_t)address);
+    put32(&w, (uint32_t)(address >> 32));
+    put32(&w, handle);
+    put32(&w, bytes);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    return finish(&w);
+}
+
+uint32_t pad_ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint64_t address, uint32_t handle, uint32_t bytes)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_IID_CAP_SHMEM, token, PAD_AR_OP_READ);
+    put32(&w, (uint32_t)address);
+    put32(&w, (uint32_t)(address >> 32));
+    put32(&w, handle);
+    put32(&w, bytes);
+    put32(&w, 0); put32(&w, 0); put32(&w, 0); put32(&w, 0);
+    return finish(&w);
+}
+
+uint32_t pad_ar_prm_clock_attr(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz, uint32_t attribute)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_PRM_IID, token, hz ? PAD_AR_OP_PRM_REQUEST : PAD_AR_OP_PRM_RELEASE);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, PAD_AR_PRM_IID, 0x0800102Cu); /* audio hardware clock */
+    put32(&w, 1);
+    put32(&w, clock_id);
+    if (hz) {
+        put32(&w, hz);
+        put32(&w, attribute);
+        put32(&w, 0);
+    }
+    set32(&w, at + 8u, w.n - at - PARAM_HEADER);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
+uint32_t pad_ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t block, int enable)
+{
+    W w;
+    begin(&w, out, capacity, port, PAD_AR_PRM_IID, token, enable ? PAD_AR_OP_PRM_REQUEST : PAD_AR_OP_PRM_RELEASE);
+    const uint32_t cmd = cmd_payload_start(&w);
+    const uint32_t at = param_begin(&w, PAD_AR_PRM_IID, 0x08001032u); /* hardware core */
+    put32(&w, block);
+    set32(&w, at + 8u, w.n - at - PARAM_HEADER);
+    cmd_payload_end(&w, cmd);
+    return finish(&w);
+}
+
 int pad_ar_parse(const uint8_t *in, uint32_t length, PadArAnswer *a)
 {
     GprPacket p;
@@ -328,6 +647,11 @@ int pad_ar_parse(const uint8_t *in, uint32_t length, PadArAnswer *a)
         a->result_opcode = le32(d);
         a->status = le32(d + 4);
         return PadArBasicResult;
+    case PAD_AR_OP_PRM_REQUEST_DONE:
+    case PAD_AR_OP_PRM_RELEASE_DONE:
+        if (p.payload_bytes < 4) return PadArBad;
+        a->status = le32(d + (p.payload_bytes >= 8 ? 4 : 0));
+        return PadArPrmDone;
     case GPR_OP_APM_SPF_STATE:
         if (p.payload_bytes < 4) return PadArBad;
         a->status = le32(d);
@@ -342,6 +666,14 @@ int pad_ar_parse(const uint8_t *in, uint32_t length, PadArAnswer *a)
         a->handle = le32(d + 8);
         a->status = le32(d + 12);
         return PadArWriteDone;
+    case PAD_AR_OP_READ_DONE:
+        if (p.payload_bytes < 20) return PadArBad;
+        a->status = le32(d);
+        a->address = (uint64_t)le32(d + 4) | ((uint64_t)le32(d + 8) << 32);
+        a->handle = le32(d + 12);
+        a->data_bytes = le32(d + 16);
+        a->offset = p.payload_bytes >= 24 ? le32(d + 20) : 0;
+        return PadArReadDone;
     default:
         return PadArUnknown;
     }

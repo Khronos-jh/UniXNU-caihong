@@ -46,16 +46,20 @@ extern "C" volatile int opd2404_watchdog_force_freeze = 0;
 extern "C" volatile uint32_t armcpu_wdt_armed __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_wdt_cpu0_check __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_wdt_freq __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_wdt_reset_started __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_last_pet_cnt __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_arm_deadline __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_panic_cnt __attribute__((weak_import));
+extern "C" volatile uint64_t armcpu_wdt_gpu_reset_cnt __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_cpu0_cnt __attribute__((weak_import));
 extern "C" volatile uint64_t armcpu_wdt_core_cnt[8] __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_set_1ofn(uint32_t, uint64_t *) __attribute__((weak_import));
 extern "C" IOReturn armcpu_spi_route_core(uint32_t, uint32_t, uint8_t, uint64_t *, uint32_t *) __attribute__((weak_import));
 extern "C" void armcpu_wdt_ping_core(uint32_t) __attribute__((weak_import));
+extern "C" void __attribute__((noreturn)) armcpu_emergency_reset(uint32_t eoiIntId, bool hasEoi) __attribute__((weak_import));
 static uint64_t padWatchdogArmDeadline = 0;
 static uint32_t padWatchdogGpuStallTicks = 0;
+static uint32_t padWatchdogGpuLockTicks = 0;
 static uint32_t padWatchdogGpuLastDone = 0;
 static uint32_t padWatchdogGpuLastSub = 0;
 static uint32_t padWatchdogBarkAttached = 0;
@@ -65,17 +69,446 @@ static uint32_t padWatchdogTcsrBefore = 0xffffffffu;
 static uint32_t padWatchdogTcsrAfter = 0xffffffffu;
 static int32_t padWatchdogTcsrRc = -1;
 static int32_t padWatchdogScmDloadRc = -1;
+static int32_t padWatchdogSdiRc = -1;
+static uint64_t padWatchdogSdiRes = 0;
+static uint64_t padWatchdogSdiFn = 0;
 static uint32_t padWatchdogImemBefore = 0xffffffffu;
 static uint32_t padWatchdogImemAfter = 0xffffffffu;
 static unsigned padWatchdogThreadsStarted = 0;
 
-static void padWatchdogBarkIrq(void *)
+// Layer 0: External PMK8550 PMIC Hardware Watchdog (SID 0, pon_pbs@800, PPID 0x008)
+// over SPMI PMIC Arbiter v7. Runs in independent PMIC silicon clocked by its own
+// 32 kHz sleep crystal; physically HARD_RESETs all SoC rails on expiry even if all
+// 8 CPUs, Gunyah EL2, QSEE/TZ EL3, SDI, SMMU, or GPU/NoC buses are deadlocked.
+static IOMemoryMap *gPmicWdtObsMap = nullptr;
+static IOMemoryMap *gPmicWdtChnMap = nullptr;
+static volatile uint32_t *gPmicWdtObsCh = nullptr;
+static volatile uint32_t *gPmicWdtChnCh = nullptr;
+static volatile uint32_t gPmicWdtSpmiLock = 0;
+static volatile int32_t gPmicWdtStage = 0; // 1 = ready & verified, <0 = init error
+static int32_t gPmicWdtApid = -1;
+static int32_t gPmicWdtOwner = -1;
+static uint8_t gPmicWdtType = 0;
+static uint8_t gPmicWdtSubtype = 0;
+static uint8_t gPmicWdtInitS1 = 0;
+static uint8_t gPmicWdtInitS2 = 0;
+static uint8_t gPmicWdtInitCtl = 0;
+static uint8_t gPmicWdtInitEn = 0;
+static uint8_t gPmicWdtCurS1 = 0;
+static uint8_t gPmicWdtCurS2 = 0;
+static uint8_t gPmicWdtCurCtl = 0;
+static uint8_t gPmicWdtCurEn = 0;
+static uint8_t gPmicWdtInitIntEn = 0;
+static uint8_t gPmicWdtInitPsHoldCtl = 0;
+static uint8_t gPmicWdtInitPsHoldEn = 0;
+static uint8_t gPmicWdtCurIntEn = 0;
+static uint8_t gPmicWdtCurRtSts = 0;
+static uint8_t gPmicWdtCurLatSts = 0;
+static uint8_t gPmicWdtCurPsHoldCtl = 0;
+static uint8_t gPmicWdtCurPsHoldEn = 0;
+static volatile uint64_t gPmicWdtPausePetUntil = 0;
+static volatile uint32_t gPmicWdtRestoreDefault = 0;
+static volatile uint32_t gPmicWdtPets = 0;
+static volatile uint32_t gPmicWdtErrors = 0;
+
+static constexpr uint32_t kPmicPonPbsPpid     = 0x008u; // PMK8550 SID 0, base 0x0800
+static constexpr uint8_t  kPmicRegPerphType   = 0x04u;
+static constexpr uint8_t  kPmicRegPerphSub    = 0x05u;
+static constexpr uint8_t  kPmicRegIntRtSts    = 0x10u;
+static constexpr uint8_t  kPmicRegIntSetType  = 0x11u;
+static constexpr uint8_t  kPmicRegIntPolHi    = 0x12u;
+static constexpr uint8_t  kPmicRegIntPolLo    = 0x13u;
+static constexpr uint8_t  kPmicRegIntLatClr   = 0x14u; // W1C
+static constexpr uint8_t  kPmicRegIntEnSet    = 0x15u; // W1S (read = INT_EN_STS); never RMW W1C 0x16!
+static constexpr uint8_t  kPmicRegIntLatSts   = 0x18u;
+static constexpr uint8_t  kPmicRegWdS1Timer   = 0x4cu; // PON Gen3 WD_RESET_S1_TIMER (bits 6:0, seconds)
+static constexpr uint8_t  kPmicRegWdS2Timer   = 0x4du; // PON Gen3 WD_RESET_S2_TIMER (bits 6:0, seconds)
+static constexpr uint8_t  kPmicRegWdS2Ctl     = 0x4eu; // PON Gen3 WD_RESET_S2_CTL (bits 3:0, 7=HARD_RESET)
+static constexpr uint8_t  kPmicRegWdS2Ctl2    = 0x4fu; // PON Gen3 WD_RESET_S2_CTL2 (bit 7=ENABLE)
+static constexpr uint8_t  kPmicRegWdPet       = 0x50u; // PON Gen3 WD_RESET_PET (bit 0=PET, WO)
+static constexpr uint8_t  kPmicRegPsHoldCtl   = 0x52u; // PON Gen3 PS_HOLD_RST_CTL (bits 3:0)
+static constexpr uint8_t  kPmicRegPsHoldCtl2  = 0x53u; // PON Gen3 PS_HOLD_RST_CTL2 (bit 7=ENABLE)
+static constexpr uint8_t  kPmicRegSwRstCtl    = 0x62u; // PON Gen3 SW_RST_S2_CTL (bits 3:0)
+static constexpr uint8_t  kPmicRegSwRstCtl2   = 0x63u; // PON Gen3 SW_RST_S2_CTL2 (bit 7=ENABLE)
+static constexpr uint8_t  kPmicRegSwRstGo     = 0x64u; // PON Gen3 SW_RST_GO (write 0xA5 to execute)
+static constexpr uint8_t  kPmicResetShutdown  = 0x04u; // PON_POWER_OFF_TYPE_SHUTDOWN
+static constexpr uint8_t  kPmicWdResetHard    = 0x07u; // PON_POWER_OFF_TYPE_HARD_RESET
+static constexpr uint8_t  kPmicWdDefaultSec   = 40u;
+
+// Pure cntvct_el0 busy-wait usable with IRQs disabled and in panic/FIQ context.
+// Required by Qualcomm PMK8550 PON Gen3 hardware: >= 10 sleep clock cycles (32.768 kHz,
+// ~305 us; stock qpnp-power-on.c uses udelay(500); we use 1000 us for safety margin).
+static void padPmicDelayUs(uint64_t us)
 {
-    // Gunyah watchdog 28s Bark hardware IRQ (GIC SPI 0 = INTID 32, routed to a
-    // dedicated secondary core at priority 0x40) fires 4s before the 32s Bite.
-    // Immediately issue clean PSCI SYSTEM_RESET straight back to Android!
+    const uint64_t freq = PadGunyahWatchdog::frequency();
+    if (!freq) {
+        for (uint64_t i = 0; i < us * 20ULL; ++i) {
+            __asm__ volatile("yield" ::: "memory");
+        }
+        return;
+    }
+    const uint64_t ticks = (freq * us + 999999ULL) / 1000000ULL;
+    const uint64_t start = PadGunyahWatchdog::counter();
+    while ((PadGunyahWatchdog::counter() - start) < ticks) {
+        __asm__ volatile("yield" ::: "memory");
+    }
+}
+
+static bool padPmicSpmiWait(volatile uint32_t *ch)
+{
+    const uint64_t freq = PadGunyahWatchdog::frequency();
+    const uint64_t start = PadGunyahWatchdog::counter();
+    const uint64_t limit = freq ? (freq / 200ULL) : 0ULL; // 5 ms
+    for (unsigned i = 0; i < 200000u; ++i) {
+        const uint32_t st = ch[2];
+        if (st & 1u) {
+            return (st & 0xeu) == 0u;
+        }
+        if (limit && (PadGunyahWatchdog::counter() - start) >= limit) {
+            break;
+        }
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return false;
+}
+
+static bool padPmicSpmiRead8Raw(uint8_t reg, uint8_t *out)
+{
+    volatile uint32_t *ch = __atomic_load_n(&gPmicWdtObsCh, __ATOMIC_ACQUIRE);
+    if (!ch || !out) return false;
+    ch[0] = (1u << 27) | (uint32_t(reg) << 4); // BR_OP_EXT_READL, bc=0 (1 byte)
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!padPmicSpmiWait(ch)) return false;
+    *out = static_cast<uint8_t>(ch[6]);
+    return true;
+}
+
+static bool padPmicSpmiWrite8Raw(uint8_t reg, uint8_t val)
+{
+    volatile uint32_t *ch = __atomic_load_n(&gPmicWdtChnCh, __ATOMIC_ACQUIRE);
+    if (!ch) return false;
+    ch[4] = val;
+    __asm__ volatile("dsb sy" ::: "memory");
+    ch[0] = (0u << 27) | (uint32_t(reg) << 4); // BR_OP_EXT_WRITEL, bc=0 (1 byte)
+    __asm__ volatile("dsb sy" ::: "memory");
+    return padPmicSpmiWait(ch);
+}
+
+static bool padPmicSpmiUpdateBitsRaw(uint8_t reg, uint8_t mask, uint8_t val)
+{
+    uint8_t cur = 0;
+    if (!padPmicSpmiRead8Raw(reg, &cur)) return false;
+    const uint8_t next = static_cast<uint8_t>((cur & ~mask) | (val & mask));
+    return padPmicSpmiWrite8Raw(reg, next);
+}
+
+static bool padPmicSpmiAcquire(bool emergency)
+{
+    const uint64_t freq = PadGunyahWatchdog::frequency();
+    const uint64_t start = PadGunyahWatchdog::counter();
+    const uint64_t limit = freq ? (freq / (emergency ? 200ULL : 100ULL)) : 0ULL; // 5ms emergency / 10ms normal
+    for (unsigned i = 0; i < 200000u; ++i) {
+        if (__atomic_exchange_n(&gPmicWdtSpmiLock, 1u, __ATOMIC_ACQUIRE) == 0u) {
+            return true;
+        }
+        if (limit && (PadGunyahWatchdog::counter() - start) >= limit) {
+            break;
+        }
+        __asm__ volatile("yield" ::: "memory");
+    }
+    return false;
+}
+
+static void padPmicSpmiRelease()
+{
+    __atomic_store_n(&gPmicWdtSpmiLock, 0u, __ATOMIC_RELEASE);
+}
+
+static void padPmicReadStateRaw()
+{
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS1Timer, &gPmicWdtCurS1);
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS2Timer, &gPmicWdtCurS2);
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS2Ctl, &gPmicWdtCurCtl);
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS2Ctl2, &gPmicWdtCurEn);
+    (void)padPmicSpmiRead8Raw(kPmicRegIntEnSet, &gPmicWdtCurIntEn);
+    (void)padPmicSpmiRead8Raw(kPmicRegIntRtSts, &gPmicWdtCurRtSts);
+    (void)padPmicSpmiRead8Raw(kPmicRegIntLatSts, &gPmicWdtCurLatSts);
+    (void)padPmicSpmiRead8Raw(kPmicRegPsHoldCtl, &gPmicWdtCurPsHoldCtl);
+    (void)padPmicSpmiRead8Raw(kPmicRegPsHoldCtl2, &gPmicWdtCurPsHoldEn);
+}
+
+static bool padPmicSetPsHoldTypeRaw(uint8_t resetType)
+{
+    // Match stock qpnp-power-on.c qpnp_pon_reset_config() on PMK8550 PON Gen3:
+    // disable CTL2 (0x53) -> wait >= 10 sleep clk cycles -> set CTL (0x52) -> enable CTL2 (0x53).
+    bool ok = padPmicSpmiUpdateBitsRaw(kPmicRegPsHoldCtl2, 0x80u, 0x00u);
+    padPmicDelayUs(1000ULL);
+    ok = padPmicSpmiUpdateBitsRaw(kPmicRegPsHoldCtl, 0x0fu, resetType & 0x0fu) && ok;
+    ok = padPmicSpmiUpdateBitsRaw(kPmicRegPsHoldCtl2, 0x80u, 0x80u) && ok;
+    padPmicDelayUs(1000ULL);
+    return ok;
+}
+
+static bool padPmicWdtProgramSplitRaw(uint8_t s1, uint8_t s2, uint8_t rstype, bool enable)
+{
+    if (s1 > 127u) s1 = 127u;
+    if (s2 > 127u) s2 = 127u;
+    // Match Qualcomm PMK8550 PON Gen3 32.768 kHz sleep-clock domain synchronization:
+    // disable EN -> wait 1 ms (>= 32 sleep clk cycles) -> program S2/S1/CTL ->
+    // clear latched WD bark -> enable EN -> wait 1 ms -> direct PET write.
+    bool ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x00u);
+    padPmicDelayUs(1000ULL);
+    ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Timer, 0x7fu, s2) && ok;
+    ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS1Timer, 0x7fu, s1) && ok;
+    ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl, 0x0fu, rstype & 0x0fu) && ok;
+    (void)padPmicSpmiWrite8Raw(kPmicRegIntLatClr, 0x08u);
+    if (enable) {
+        ok = padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x80u) && ok;
+        padPmicDelayUs(1000ULL);
+        ok = padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u) && ok;
+    }
+    padPmicReadStateRaw();
+    return ok;
+}
+
+static bool padPmicWdtProgramRaw(uint8_t seconds, uint8_t rstype, bool enable)
+{
+    // Always keep BOTH S1 >= 1 and S2 >= 1 so PMK8550 PON Gen3 transitions cleanly
+    // through Stage 1 (bark / RT_STS bit 3) into Stage 2 (HARD_RESET).
+    uint8_t s1, s2;
+    if (seconds < 2u) {
+        s1 = 1u;
+        s2 = 1u;
+    } else {
+        s1 = static_cast<uint8_t>(seconds / 2u);
+        s2 = static_cast<uint8_t>(seconds - s1);
+        if (s1 > 127u) s1 = 127u;
+        if (s2 > 127u) s2 = 127u;
+    }
+    return padPmicWdtProgramSplitRaw(s1, s2, rstype, enable);
+}
+
+static void padPmicWdtInit(uint8_t timeoutSec)
+{
+    auto coreMap = padMapA750Mmio(0x0c400000ULL, 0x3000u, false);
+    auto cnfgMap = padMapA750Mmio(0x0c42d000ULL, 0x4000u, false);
+    if (!coreMap || !cnfgMap) {
+        __atomic_store_n(&gPmicWdtStage, -1, __ATOMIC_RELEASE);
+        return;
+    }
+    const volatile uint32_t *core = reinterpret_cast<const volatile uint32_t *>(coreMap->getVirtualAddress());
+    const volatile uint32_t *cnfg = reinterpret_cast<const volatile uint32_t *>(cnfgMap->getVirtualAddress());
+    const uint32_t version = core[0];
+    const uint32_t count = core[1] & 0x7ffu;
+    if (version < 0x70000000u || version >= 0x80000000u || !count || count > 1024u) {
+        __atomic_store_n(&gPmicWdtStage, -2, __ATOMIC_RELEASE);
+        return;
+    }
+    int bestApid = -1;
+    int bestOwner = -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t map = core[(0x2000u + 4u * i) / 4u];
+        if (!map || ((map >> 8) & 0xfffu) != kPmicPonPbsPpid) continue;
+        const int owner = static_cast<int>(cnfg[i] & 7u);
+        if (bestApid < 0 || owner == 0) {
+            bestApid = static_cast<int>(i);
+            bestOwner = owner;
+        }
+    }
+    gPmicWdtApid = bestApid;
+    gPmicWdtOwner = bestOwner;
+    if (bestApid < 0 || bestOwner != 0) {
+        __atomic_store_n(&gPmicWdtStage, bestApid < 0 ? -3 : -4, __ATOMIC_RELEASE);
+        return;
+    }
+    const uint64_t obsPa = 0x0c440000ULL + 0x20ULL * static_cast<uint32_t>(bestApid);
+    const uint64_t obsBase = obsPa & ~0xfffULL;
+    const uint32_t obsOff = static_cast<uint32_t>(obsPa - obsBase);
+    const uint64_t chnPa = 0x0c500000ULL + 0x1000ULL * static_cast<uint32_t>(bestApid);
+    IODeviceMemory *obsMem = IODeviceMemory::withRange(obsBase, 0x1000ULL);
+    IODeviceMemory *chnMem = IODeviceMemory::withRange(chnPa, 0x1000ULL);
+    if (!obsMem || !chnMem) {
+        if (obsMem) obsMem->release();
+        if (chnMem) chnMem->release();
+        __atomic_store_n(&gPmicWdtStage, -5, __ATOMIC_RELEASE);
+        return;
+    }
+    IOMemoryMap *obsMap = obsMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    IOMemoryMap *chnMap = chnMem->map(kIOMapAnywhere | kIOMapInhibitCache);
+    obsMem->release();
+    chnMem->release();
+    if (!obsMap || !chnMap) {
+        if (obsMap) obsMap->release();
+        if (chnMap) chnMap->release();
+        __atomic_store_n(&gPmicWdtStage, -6, __ATOMIC_RELEASE);
+        return;
+    }
+    gPmicWdtObsMap = obsMap;
+    gPmicWdtChnMap = chnMap;
+    __atomic_store_n(&gPmicWdtObsCh,
+        reinterpret_cast<volatile uint32_t *>(obsMap->getVirtualAddress() + obsOff), __ATOMIC_RELEASE);
+    __atomic_store_n(&gPmicWdtChnCh,
+        reinterpret_cast<volatile uint32_t *>(chnMap->getVirtualAddress()), __ATOMIC_RELEASE);
+
+    if (!padPmicSpmiAcquire(false)) {
+        __atomic_store_n(&gPmicWdtStage, -7, __ATOMIC_RELEASE);
+        return;
+    }
+    uint8_t ptype = 0, psub = 0;
+    const bool idOk = padPmicSpmiRead8Raw(kPmicRegPerphType, &ptype) &&
+                      padPmicSpmiRead8Raw(kPmicRegPerphSub, &psub);
+    gPmicWdtType = ptype;
+    gPmicWdtSubtype = psub;
+    if (!idOk || ptype != 0x01u || (psub & 0xfeu) != 0x08u) {
+        padPmicSpmiRelease();
+        __atomic_store_n(&gPmicWdtStage, -8, __ATOMIC_RELEASE);
+        return;
+    }
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS1Timer, &gPmicWdtInitS1);
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS2Timer, &gPmicWdtInitS2);
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS2Ctl, &gPmicWdtInitCtl);
+    (void)padPmicSpmiRead8Raw(kPmicRegWdS2Ctl2, &gPmicWdtInitEn);
+    (void)padPmicSpmiRead8Raw(kPmicRegIntEnSet, &gPmicWdtInitIntEn);
+    (void)padPmicSpmiRead8Raw(kPmicRegPsHoldCtl, &gPmicWdtInitPsHoldCtl);
+    (void)padPmicSpmiRead8Raw(kPmicRegPsHoldCtl2, &gPmicWdtInitPsHoldEn);
+    // Match live OPD2404 Android PON_PBS interrupt configuration (0x15=0xbf, bit 3 ENABLED):
+    // PON_PBS routes triggers internally to PBS (NOT HLOS). Never RMW W1C register 0x16
+    // (INT_EN_CLR) because reading 0x16 returns INT_EN_STS and writing it back clears all bits!
+    (void)padPmicSpmiUpdateBitsRaw(kPmicRegIntSetType, 0x08u, 0x00u);
+    (void)padPmicSpmiUpdateBitsRaw(kPmicRegIntPolHi,   0x08u, 0x08u);
+    (void)padPmicSpmiUpdateBitsRaw(kPmicRegIntPolLo,   0x08u, 0x00u);
+    (void)padPmicSpmiWrite8Raw(kPmicRegIntLatClr, 0x08u);
+    (void)padPmicSpmiWrite8Raw(kPmicRegIntEnSet,  0x08u);
+    // Configure PS_HOLD_RST_CTL (0x52) = HARD_RESET (0x07) instead of WARM_RESET (0x01)
+    // so every PSCI_SYSTEM_RESET / Gunyah WDT bite performs a clean hardware rail reset
+    // rather than entering warm-reset SDI/ramdump paths.
+    (void)padPmicSetPsHoldTypeRaw(kPmicWdResetHard);
+
+    const uint8_t wantS1 = static_cast<uint8_t>(timeoutSec / 2u);
+    const uint8_t wantS2 = static_cast<uint8_t>(timeoutSec - wantS1);
+    const bool progOk = padPmicWdtProgramSplitRaw(wantS1, wantS2, kPmicWdResetHard, true);
+    padPmicSpmiRelease();
+    if (!progOk || (gPmicWdtCurS1 & 0x7fu) != wantS1 || (gPmicWdtCurS2 & 0x7fu) != wantS2 ||
+        (gPmicWdtCurCtl & 0x0fu) != kPmicWdResetHard || (gPmicWdtCurEn & 0x80u) != 0x80u) {
+        __atomic_store_n(&gPmicWdtStage, -9, __ATOMIC_RELEASE);
+        return;
+    }
+    __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&gPmicWdtStage, 1, __ATOMIC_RELEASE);
+}
+
+static bool padPmicWdtPet()
+{
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return false;
+    if (!padPmicSpmiAcquire(false)) {
+        __atomic_add_fetch(&gPmicWdtErrors, 1u, __ATOMIC_RELAXED);
+        return false;
+    }
+    const bool ok = padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u);
+    padPmicSpmiRelease();
+    if (ok) {
+        __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
+    } else {
+        __atomic_add_fetch(&gPmicWdtErrors, 1u, __ATOMIC_RELAXED);
+    }
+    return ok;
+}
+
+extern "C" void opd2404_pmic_wdt_arm_emergency(uint8_t seconds)
+{
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return;
+    if (seconds < 2u) seconds = 2u;
+    const bool locked = padPmicSpmiAcquire(true);
+    (void)padPmicSetPsHoldTypeRaw(kPmicWdResetHard);
+    (void)padPmicWdtProgramRaw(seconds, kPmicWdResetHard, true);
+    if (locked) padPmicSpmiRelease();
+}
+
+extern "C" void opd2404_pmic_sw_hard_reset(void)
+{
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return;
+    const bool locked = padPmicSpmiAcquire(true);
+    // Match stock qpnp-power-on.c qpnp_pon_modem_pwr_off() SW_RST_GO sequence (0x62..0x64).
+    (void)padPmicSpmiWrite8Raw(kPmicRegSwRstCtl2, 0x00u);
+    padPmicDelayUs(1000ULL);
+    (void)padPmicSpmiWrite8Raw(kPmicRegSwRstCtl, kPmicWdResetHard);
+    (void)padPmicSpmiWrite8Raw(kPmicRegSwRstCtl2, 0x80u);
+    padPmicDelayUs(1000ULL);
+    (void)padPmicSpmiWrite8Raw(kPmicRegSwRstGo, 0xa5u);
+    if (locked) padPmicSpmiRelease();
+}
+
+extern "C" void opd2404_pmic_wdt_disable(void)
+{
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return;
+    const bool locked = padPmicSpmiAcquire(true);
+    (void)padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u);
+    (void)padPmicSpmiUpdateBitsRaw(kPmicRegWdS2Ctl2, 0x80u, 0x00u);
+    padPmicDelayUs(1000ULL);
+    // Configure PS_HOLD for clean SHUTDOWN before PSCI_SYSTEM_OFF.
+    (void)padPmicSetPsHoldTypeRaw(kPmicResetShutdown);
+    padPmicReadStateRaw();
+    if (locked) padPmicSpmiRelease();
+}
+
+extern "C" void opd2404_sdi_disable_atomic(void)
+{
+    // STRICTLY atomic FAST_CALL SMC matching stock qcom_scm_disable_sdi() ->
+    // qcom_scm_call_atomic() (0xc2000109 = FAST_CALL | SMC_64 | SIP | 0x0109).
+    // NEVER issue a STD_CALL (bit 31 == 0, e.g. 0x42000109) with IRQs masked,
+    // as TZ WAITQ/mutex calls hang EL3 and freeze the SoC!
+    uint64_t next = __atomic_load_n(&padWatchdogSdiFn, __ATOMIC_ACQUIRE);
+    if (!next || (next & (1ULL << 31)) == 0ULL) {
+        return;
+    }
+    uint64_t cookie = 0;
+    for (unsigned attempt = 0; attempt < 8u; ++attempt) {
+        register uint64_t x0 __asm__("x0") = next;
+        register uint64_t x1 __asm__("x1") = 2ULL;
+        register uint64_t x2 __asm__("x2") = 1ULL;
+        register uint64_t x3 __asm__("x3") = 0ULL;
+        register uint64_t x4 __asm__("x4") = 0ULL;
+        register uint64_t x5 __asm__("x5") = 0ULL;
+        register uint64_t x6 __asm__("x6") = cookie;
+        register uint64_t x7 __asm__("x7") = 0ULL;
+        __asm__ volatile("dsb sy\n\tsmc #0"
+            : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+            :: "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "cc", "memory");
+        if (static_cast<int64_t>(x0) == 1) {
+            next = 1ULL;
+            cookie = x6;
+        } else {
+            break;
+        }
+    }
+}
+
+static void __attribute__((noreturn)) padSafeEmergencyReset(uint32_t eoiIntId, bool hasEoi)
+{
+    if (&armcpu_emergency_reset) {
+        armcpu_emergency_reset(eoiIntId, hasEoi);
+    }
+    if (hasEoi) {
+        const uint64_t id = eoiIntId;
+        __asm__ volatile("msr icc_eoir1_el1, %0\n\tisb" :: "r"(id) : "memory");
+    }
+    __asm__ volatile("msr daifset, #0xf\n\tisb" ::: "memory");
+    opd2404_pmic_wdt_arm_emergency(4u);
+    opd2404_sdi_disable_atomic();
     __asm__ volatile("dsb sy" ::: "memory");
     (void)PadGunyahWatchdog::call(0x84000009);
+    opd2404_pmic_wdt_arm_emergency(2u);
+    opd2404_pmic_sw_hard_reset();
+    for (;;) {
+        __asm__ volatile("wfe" ::: "memory");
+    }
+}
+
+static void padWatchdogBarkIrq(void *)
+{
+    // Gunyah watchdog 28s Bark hardware IRQ (GIC SPI 0 = INTID 32).
+    // Route through the unified single-CPU EOI + 4s PMIC hard-reset + SDI-disable + PSCI path.
+    padSafeEmergencyReset(32u, true);
 }
 extern "C" void opd2404_display_wait_snapshot(bool);
 extern "C" bool opd2404_desktop_processes_running();
@@ -126,11 +559,12 @@ extern "C" volatile uint64_t native_adreno_submit_us[8];
 static constexpr uint32_t kPadTraceBlocks = 256;
 static uint64_t padTraceFirst = 0;
 static constexpr uint32_t kPadPanicSector = kPadTraceBlocks - 1;
+static constexpr uint32_t kPadGpuHangSector = kPadPanicSector - 1;
 static constexpr uint32_t kPadFrameFirst = 231;
-static constexpr uint32_t kPadDesktopFrameFirst = kPadFrameFirst - (kPadPanicSector - kPadFrameFirst);
+static constexpr uint32_t kPadDesktopFrameFirst = kPadFrameFirst - (kPadGpuHangSector - kPadFrameFirst);
 static constexpr size_t kPadFrameBlockBytes = 4096 - 48;
-static constexpr size_t kPadFrameBufferBytes = (kPadPanicSector - kPadFrameFirst) * 4096;
-static constexpr size_t kPadFrameCapacity = (kPadPanicSector - kPadFrameFirst) * kPadFrameBlockBytes;
+static constexpr size_t kPadFrameBufferBytes = (kPadGpuHangSector - kPadFrameFirst) * 4096;
+static constexpr size_t kPadFrameCapacity = (kPadGpuHangSector - kPadFrameFirst) * kPadFrameBlockBytes;
 static constexpr uint16_t kPadFrameWidth = 256;
 
 struct PadBootTraceSample {
@@ -157,8 +591,10 @@ struct PadBootFrameChunk {
 static_assert(sizeof(PadBootFrameChunk) == 4096, "OPD2404 scanout chunk must fit one UFS sector");
 
 static PadBootTraceSample padPanicSample;
+static PadBootTraceSample padGpuHangSample;
 static uint64_t padTraceToken;
 static unsigned padPanicStarted;
+static unsigned padGpuHangTraceCount;
 static unsigned padWatchdogRefreshes;
 static bool padDesktopKeepalive;
 static uint64_t padOutsideEligibleBytes;
@@ -451,18 +887,114 @@ extern "C" void opd2404_record_upl_error(int error, uint32_t bytes)
     }
 }
 
+static void __attribute__((format(printf, 4, 5)))
+padAppendFmt(char *dst, size_t cap, size_t &used, const char *fmt, ...)
+{
+    if (used + 1 >= cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(dst + used, cap - used, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        const size_t avail = cap - 1 - used;
+        used += static_cast<size_t>(n) < avail ? static_cast<size_t>(n) : avail;
+    }
+}
+
+static size_t padAppendGpuAndWdtDiag(char *dst, size_t cap)
+{
+    if (!dst || cap < 64) return 0;
+    size_t used = 0;
+    padAppendFmt(dst, cap, used,
+        "OPD2404 WDT: pmic_stage=%d apid=%d own=%d ts=%02x:%02x s1=%u s2=%u ctl=%02x en=%02x inten=%02x rt=%02x lat=%02x pshold=%02x/%02x pets=%u err=%u sdi_rc=%d(fn=%llx) tcsr=%x->%x\n",
+        __atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE), gPmicWdtApid, gPmicWdtOwner,
+        gPmicWdtType, gPmicWdtSubtype, gPmicWdtCurS1, gPmicWdtCurS2, gPmicWdtCurCtl, gPmicWdtCurEn,
+        gPmicWdtCurIntEn, gPmicWdtCurRtSts, gPmicWdtCurLatSts,
+        gPmicWdtCurPsHoldCtl, gPmicWdtCurPsHoldEn,
+        __atomic_load_n(&gPmicWdtPets, __ATOMIC_RELAXED), __atomic_load_n(&gPmicWdtErrors, __ATOMIC_RELAXED),
+        padWatchdogSdiRc, static_cast<unsigned long long>(padWatchdogSdiFn),
+        padWatchdogTcsrBefore, padWatchdogTcsrAfter);
+    if (opd2404_flip_stats) {
+        padAppendFmt(dst, cap, used, "OPD2404 flips: %u,%u,%u,%u,%u\n",
+            opd2404_flip_stats[0], opd2404_flip_stats[1], opd2404_flip_stats[2],
+            opd2404_flip_stats[3], opd2404_flip_stats[4]);
+    }
+#if defined(XNU_PAD_A750_GRAPHICS)
+    padAppendFmt(dst, cap, used,
+        "OPD2404 A750: temp=%d peak_mhz=%u busy=%u ifpc=%u paused=%u pwrclk=%#x hfi=%u smmu_gf=%u reset_in_prog=%u\n",
+        __atomic_load_n(&padDcvsTemperature, __ATOMIC_RELAXED),
+        __atomic_load_n(&padDcvsPeakMHz, __ATOMIC_RELAXED),
+        __atomic_load_n(&padDcvsBusy, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750IfpcActive, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750IfpcPaused, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GfxPwrClkStatus, __ATOMIC_RELAXED),
+        padA750HfiHealthy() ? 1u : 0u,
+        __atomic_load_n(&padA750SmmuGlobalFault, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750ResetInProgress, __ATOMIC_RELAXED));
+    padAppendFmt(dst, cap, used,
+        "OPD2404 A750 rec: hangs=%u restarts=%u fails=%u r3=%u r4=%u r5=%u r6=%u r7=%u trace=%u,%u,%u,%u unstick=%u,%u\n",
+        native_adreno_recovery[0], native_adreno_recovery[1], native_adreno_recovery[2],
+        native_adreno_recovery[3], native_adreno_recovery[4], native_adreno_recovery[5],
+        native_adreno_recovery[6], native_adreno_recovery[7],
+        native_adreno_recover_trace[0], native_adreno_recover_trace[1],
+        native_adreno_recover_trace[2], native_adreno_recover_trace[3],
+        native_adreno_unstick[0], native_adreno_unstick[4]);
+    padAppendFmt(dst, cap, used,
+        "OPD2404 A750 irq/cf: fault=%#x cp=%#x prot=%#x hw=%#x rbbm=%#x storm=%u cf=%u cnt=%u far=%#llx syn=%#x,%#x fence=%u\n",
+        __atomic_load_n(&padA750GpuIrqFaultStatus, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuIrqCpStatus, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuIrqCpProtect, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuIrqCpHwFault, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuIrqRbbmStatus, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuIrqStormMasked, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuContextFault, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuContextFaultCount, __ATOMIC_RELAXED),
+        static_cast<unsigned long long>(__atomic_load_n(&padA750GpuContextFaultFar, __ATOMIC_RELAXED)),
+        __atomic_load_n(&padA750GpuContextFaultSyn0, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuContextFaultSyn1, __ATOMIC_RELAXED),
+        __atomic_load_n(&padA750GpuContextFaultFence, __ATOMIC_RELAXED));
+#endif
+    return used;
+}
+
+#if defined(XNU_PAD_A750_GRAPHICS)
+static void padWriteGpuHangTrace(uint32_t completed)
+{
+    const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
+    if (!token || !padTraceFirst || !gHost.ready || gSlotCount < 2) return;
+    const unsigned seq = __atomic_add_fetch(&padGpuHangTraceCount, 1u, __ATOMIC_RELAXED);
+    auto &sample = padGpuHangSample;
+    memset(&sample, 0, sizeof(sample));
+    memcpy(sample.magic, "PADBTGPU", sizeof(sample.magic));
+    sample.token = token;
+    sample.sequence = seq;
+    sample.displayStage = &native_legacy_stage ? native_legacy_stage : 0;
+    sample.ufsStep = native_ufs_root_step;
+    uint64_t uptimeMs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeMs);
+    uptimeMs /= 1000000ULL;
+    size_t used = snprintf(sample.text, sizeof(sample.text) - 512,
+        "OPD2404 GPU HANG PRE-RESET: seq=%u uptime_ms=%llu completed=%u\n",
+        seq, static_cast<unsigned long long>(uptimeMs), completed);
+    if (used < sizeof(sample.text)) {
+        used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
+    }
+    sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
+    (void)hostWrite4k(0, padTraceFirst + kPadGpuHangSector, 1, &sample, true);
+}
+#endif
+
 extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
 {
-    // Stamp per-CPU timer watchdog FIRST so if UFS write hangs, any other CPU's
-    // timer IRQ forces PSCI SYSTEM_RESET within 3s.
+    // Stamp per-CPU timer watchdog AND shorten external PMIC hardware watchdog FIRST
+    // so if UFS write hangs or wedges the SoC, Layer 1 resets in 3s and PMIC resets in 10s.
     if (&armcpu_wdt_panic_cnt) {
         const uint64_t now = PadGunyahWatchdog::counter();
         uint64_t expected = 0;
         __atomic_compare_exchange_n(&armcpu_wdt_panic_cnt, &expected, now ? now : 1ULL, false,
             __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
-    // Also ensure the verified Gunyah hardware watchdog is armed BEFORE touching
-    // UFS so even a double-fault or UFS hang during panic resets to Android (<=32s).
+    opd2404_pmic_wdt_arm_emergency(10u);
     if (!PadGunyahWatchdog::enabled()) {
         (void)PadGunyahWatchdog::call(0x86000008, 28000, 32000);
         (void)PadGunyahWatchdog::call(0x86000005, 3);
@@ -471,39 +1003,49 @@ extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
     const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
     // The existing panic transport reserves the last command slot when the
     // controller has multiple slots. A single-slot host may have live DMA.
-    if (token && format && arguments && gHost.ready && gSlotCount >= 2 &&
+    if (token && gHost.ready && gSlotCount >= 2 &&
         !__atomic_exchange_n(&padPanicStarted, 1, __ATOMIC_RELAXED)) {
         auto &sample = padPanicSample;
+        memset(&sample, 0, sizeof(sample));
         memcpy(sample.magic, "PADBTPAN", sizeof(sample.magic));
         sample.token = token;
         sample.sequence = kPadPanicSector;
         sample.displayStage = &native_legacy_stage ? native_legacy_stage : 0;
         sample.ufsStep = native_ufs_root_step;
-        va_list copy;
-        va_copy(copy, *arguments);
-        vsnprintf(sample.text, sizeof(sample.text) - 768, format, copy);
-        va_end(copy);
+        if (format && arguments) {
+            va_list copy;
+            va_copy(copy, *arguments);
+            vsnprintf(sample.text, sizeof(sample.text) - 1024, format, copy);
+            va_end(copy);
+        } else {
+            snprintf(sample.text, sizeof(sample.text) - 1024, "%s", format ? format : "panic(null)");
+        }
         sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
         uintptr_t frames[24];
         const unsigned frameCount = backtrace(frames, sizeof(frames) / sizeof(frames[0]), nullptr, nullptr);
         size_t used = sample.textBytes;
         used += snprintf(sample.text + used, sizeof(sample.text) - used,
             "\nOPD2404 panic stack: slide=0x%llx frames=", static_cast<unsigned long long>(vm_kernel_slide));
-        for (unsigned index = 0; index < frameCount; ++index) {
+        for (unsigned index = 0; index < frameCount && used + 24 < sizeof(sample.text); ++index) {
             used += snprintf(sample.text + used, sizeof(sample.text) - used,
                 " 0x%llx", static_cast<unsigned long long>(frames[index]));
         }
         const uint64_t uplError = __atomic_load_n(&padUplLastError, __ATOMIC_ACQUIRE);
-        used += snprintf(sample.text + used, sizeof(sample.text) - used,
-            "\nOPD2404 ubc_upl_map errors=%u last_kr=%u upl_bytes=%u",
-            __atomic_load_n(&padUplErrorCount, __ATOMIC_RELAXED),
-            static_cast<unsigned>(uplError), static_cast<unsigned>(uplError >> 32));
-        if (used + 180 < sizeof(sample.text) && __atomic_load_n(&padUplRangeState, __ATOMIC_ACQUIRE) == 2)
+        if (used + 128 < sizeof(sample.text)) {
             used += snprintf(sample.text + used, sizeof(sample.text) - used,
-                "\nOPD2404 shared VA bytes=%llu free=%llu largest=%llu entries=%llu largest_tag=%llu tag_bytes=%llu",
+                "\nOPD2404 ubc_upl_map errors=%u last_kr=%u upl_bytes=%u\n",
+                __atomic_load_n(&padUplErrorCount, __ATOMIC_RELAXED),
+                static_cast<unsigned>(uplError), static_cast<unsigned>(uplError >> 32));
+        }
+        if (used + 180 < sizeof(sample.text) && __atomic_load_n(&padUplRangeState, __ATOMIC_ACQUIRE) == 2) {
+            used += snprintf(sample.text + used, sizeof(sample.text) - used,
+                "OPD2404 shared VA bytes=%llu free=%llu largest=%llu entries=%llu largest_tag=%llu tag_bytes=%llu\n",
                 padUplRange[0], padUplRange[1], padUplRange[2], padUplRange[3], padUplRange[4], padUplRange[5]);
-        sample.text[used++] = '\n';
-        sample.textBytes = static_cast<uint32_t>(used);
+        }
+        if (used + 64 < sizeof(sample.text)) {
+            used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
+        }
+        sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
 
         if (padTraceFirst) {
             gHostPanic = true;
@@ -511,10 +1053,8 @@ extern "C" void opd2404_ufs_panic_trace(const char *format, va_list *arguments)
         }
     }
 
-    // Immediately trigger PSCI SYSTEM_RESET so panic auto-reboots to Android
-    // after persisting PADBTPAN (with Gunyah watchdog as hardware fallback).
-    __asm__ volatile("dsb sy" ::: "memory");
-    (void)PadGunyahWatchdog::call(0x84000009);
+    // Trigger unified single-CPU reset (4s PMIC hard-reset + SDI disable + single PSCI + 1s PMIC fallback).
+    padSafeEmergencyReset(0u, false);
 }
 
 extern "C" unsigned opd2404_pogo_report(char *, size_t);
@@ -1112,14 +1652,15 @@ static bool padWriteBootFrame(PadBootFrameChunk *chunk, uint16_t *pixels, uint64
 
 static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_t gpuDone, uint64_t wdtdAgeMs)
 {
-    // Stamp per-CPU timer watchdog FIRST so if hostWrite4k hangs on a wedged UFS
-    // or Apps SMMU, any live CPU's PPI 27 timer ISR forces PSCI SYSTEM_RESET in 3s.
+    // Stamp Layer 1 3s panic deadline AND shorten PMIC hardware watchdog to 10s FIRST
+    // so even if hostWrite4k hangs on a wedged UFS/SMMU, reset is hardware-guaranteed.
     if (&armcpu_wdt_panic_cnt) {
         const uint64_t now = PadGunyahWatchdog::counter();
         uint64_t expected = 0;
         __atomic_compare_exchange_n(&armcpu_wdt_panic_cnt, &expected, now ? now : 1ULL, false,
             __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     }
+    opd2404_pmic_wdt_arm_emergency(10u);
     __atomic_store_n(&opd2404_watchdog_force_freeze, 1, __ATOMIC_RELEASE);
     if (!PadGunyahWatchdog::enabled()) {
         (void)PadGunyahWatchdog::call(0x86000008, 28000, 32000);
@@ -1129,6 +1670,7 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
     if (token && gHost.ready && gSlotCount >= 2 &&
         !__atomic_exchange_n(&padPanicStarted, 1, __ATOMIC_RELAXED)) {
         auto &sample = padPanicSample;
+        memset(&sample, 0, sizeof(sample));
         memcpy(sample.magic, "PADBTPAN", sizeof(sample.magic));
         sample.token = token;
         sample.sequence = kPadPanicSector;
@@ -1137,7 +1679,7 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
         uint64_t uptimeMs = 0;
         absolutetime_to_nanoseconds(mach_absolute_time(), &uptimeMs);
         uptimeMs /= 1000000ULL;
-        size_t used = snprintf(sample.text, sizeof(sample.text) - 256,
+        size_t used = snprintf(sample.text, sizeof(sample.text) - 512,
             "OPD2404 WATCHDOG RESET: reason=%s uptime_ms=%llu gpu_fence=%u:%u wdtd_ext=%u wdtd_age_ms=%llu "
             "wdtd_dis=%u refreshes=%u boot_stage=%d\n",
             reason ? reason : "unknown",
@@ -1148,23 +1690,16 @@ static void padWatchdogDumpAndReset(const char *reason, uint32_t gpuSub, uint32_
             __atomic_load_n(&opd2404_watchdog_disable_count, __ATOMIC_RELAXED),
             __atomic_load_n(&padWatchdogRefreshes, __ATOMIC_RELAXED),
             __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED));
-#if defined(XNU_PAD_A750_GRAPHICS)
-        if (used + 180 < sizeof(sample.text)) {
-            used += snprintf(sample.text + used, sizeof(sample.text) - used,
-                "OPD2404 A750 state: temp_deci_c=%d peak_mhz=%u busy_pct=%u\n",
-                __atomic_load_n(&padDcvsTemperature, __ATOMIC_RELAXED),
-                __atomic_load_n(&padDcvsPeakMHz, __ATOMIC_RELAXED),
-                __atomic_load_n(&padDcvsBusy, __ATOMIC_RELAXED));
+        if (used < sizeof(sample.text)) {
+            used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
         }
-#endif
         sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
         if (padTraceFirst) {
             gHostPanic = true;
             hostWrite4k(0, padTraceFirst + kPadPanicSector, 1, &sample, true);
         }
     }
-    __asm__ volatile("dsb sy" ::: "memory");
-    (void)PadGunyahWatchdog::call(0x84000009);
+    padSafeEmergencyReset(0u, false);
 }
 
 extern "C" int opd2404_watchdog_arm_sec(int seconds)
@@ -1182,7 +1717,8 @@ extern "C" int opd2404_watchdog_arm_sec(int seconds)
     if (seconds > 600) seconds = 600;
     const uint64_t dl = PadGunyahWatchdog::counter() + static_cast<uint64_t>(seconds) * freq;
     __atomic_store_n(&padWatchdogArmDeadline, dl, __ATOMIC_RELEASE);
-    if (&armcpu_wdt_arm_deadline) __atomic_store_n(&armcpu_wdt_arm_deadline, dl, __ATOMIC_RELEASE);
+    // Give Layer 3 a 6-second head start to persist PADBTPAN before Layer 1 forces reset.
+    if (&armcpu_wdt_arm_deadline) __atomic_store_n(&armcpu_wdt_arm_deadline, dl + 6ULL * freq, __ATOMIC_RELEASE);
     if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, 1u, __ATOMIC_RELEASE);
     return 0;
 }
@@ -1191,7 +1727,7 @@ extern "C" int opd2404_watchdog_trigger_test(int mode)
 {
     if (mode == 1) {
         // Test 1: Stop all petting and disarm Layer 1 timer WDT so Gunyah 28s Bark IRQ
-        // on the dedicated secondary core fires PSCI SYSTEM_RESET.
+        // (and 40s PMIC hardware WDT fallback) triggers clean reset back to Android.
         if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, 0u, __ATOMIC_RELEASE);
         if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, 0u, __ATOMIC_RELEASE);
         if (!PadGunyahWatchdog::enabled()) {
@@ -1202,13 +1738,41 @@ extern "C" int opd2404_watchdog_trigger_test(int mode)
         return 0;
     }
     if (mode == 2) {
-        // Test 2: Exercise PADBTPAN diagnostic flush + immediate PSCI SYSTEM_RESET.
+        // Test 2: Exercise PADBTPAN diagnostic flush + unified single-CPU reset.
         __atomic_store_n(&opd2404_watchdog_force_freeze, 2, __ATOMIC_RELEASE);
         return 0;
     }
     if (mode == 3) {
-        // Test 3: Stop petting while keeping Layer 1 Per-CPU Timer IRQ WDT armed -> PSCI reset in <=16s.
+        // Test 3: Stop petting while keeping Layer 1 Per-CPU Timer IRQ WDT armed -> safe single-CPU reset in <=16s.
         __atomic_store_n(&opd2404_watchdog_force_freeze, 3, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (mode == 4) {
+        // Test 4: Pure external PMK8550 PMIC hardware watchdog test!
+        // Disarm Layer 1 and disable Gunyah WDT, shorten PMIC WDT to 10s (S1=5, S2=5) HARD_RESET,
+        // and stop petting -> verifies physical PMIC silicon hard-resets the board in 10s.
+        if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return -19;
+        if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, 0u, __ATOMIC_RELEASE);
+        if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, 0u, __ATOMIC_RELEASE);
+        (void)PadGunyahWatchdog::call(0x86000005, 2); // disable Gunyah WDT
+        opd2404_pmic_wdt_arm_emergency(10u);
+        __atomic_store_n(&opd2404_watchdog_force_freeze, 4, __ATOMIC_RELEASE);
+        return 0;
+    }
+    if (mode == 5) {
+        // Test 5: Non-destructive 3s S1 bark verification on PMK8550 PON_PBS!
+        // Programs S1=3s, S2=60s and pauses PMIC petting for 7s while keeping Gunyah WDT
+        // and Layer 1 armed. Reading hw.opd2404_watchdog_status at t=4..6s observes
+        // rt_sts/lat_sts bit 3 (0x08) assert without rebooting, then auto-restores 20/20s!
+        if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) != 1) return -19;
+        const uint64_t freq = PadGunyahWatchdog::frequency();
+        if (!freq) return -19;
+        if (!padPmicSpmiAcquire(false)) return -16;
+        const bool ok = padPmicWdtProgramSplitRaw(3u, 60u, kPmicWdResetHard, true);
+        padPmicSpmiRelease();
+        if (!ok) return -5;
+        __atomic_store_n(&gPmicWdtPausePetUntil, PadGunyahWatchdog::counter() + 7ULL * freq, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPmicWdtRestoreDefault, 1u, __ATOMIC_RELEASE);
         return 0;
     }
     return -22;
@@ -1217,6 +1781,10 @@ extern "C" int opd2404_watchdog_trigger_test(int mode)
 extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
 {
     if (!out || cap < 64) return 0;
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1 && padPmicSpmiAcquire(false)) {
+        padPmicReadStateRaw();
+        padPmicSpmiRelease();
+    }
     const uint64_t freq = PadGunyahWatchdog::frequency();
     const uint64_t now = PadGunyahWatchdog::counter();
     const uint64_t lastExt = __atomic_load_n(&opd2404_watchdog_last_extend_tick, __ATOMIC_ACQUIRE);
@@ -1232,8 +1800,23 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
     }
 #endif
     return static_cast<unsigned>(snprintf(out, cap,
-        "enabled=%u bark_irq=%u bark_core=%u bark_router=%llx timer_wdt=%u cpu0_chk=%u cpu0_age_ms=%llu dload_scm=%d imem=%x->%x tcsr=%x->%x(rc=%d) refreshes=%u wdtd_ext=%u wdtd_dis=%u wdtd_age_ms=%llu gpu_fence=%u:%u gpu_stall_ticks=%u arm_left_ms=%llu force=%d boot_stage=%d\n",
+        "enabled=%u pmic_wdt=%d(apid=%d,own=%d,ts=%02x:%02x,init=%u/%u/%02x/%02x/%02x/%02x:%02x,cur=%u/%u/%02x/%02x,ie=%02x,rt=%02x,lat=%02x,psh=%02x:%02x,pets=%u,err=%u) "
+        "sdi=%d(fn=%llx,res=%llx) bark_irq=%u bark_core=%u bark_router=%llx timer_wdt=%u cpu0_chk=%u cpu0_age_ms=%llu "
+        "dload_scm=%d imem=%x->%x tcsr=%x->%x(rc=%d) refreshes=%u wdtd_ext=%u wdtd_dis=%u wdtd_age_ms=%llu "
+        "gpu_fence=%u:%u gpu_stall_ticks=%u gpu_lock_ticks=%u arm_left_ms=%llu force=%d boot_stage=%d\n",
         PadGunyahWatchdog::enabled() ? 1u : 0u,
+        __atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE),
+        gPmicWdtApid, gPmicWdtOwner, gPmicWdtType, gPmicWdtSubtype,
+        gPmicWdtInitS1, gPmicWdtInitS2, gPmicWdtInitCtl, gPmicWdtInitEn,
+        gPmicWdtInitIntEn, gPmicWdtInitPsHoldCtl, gPmicWdtInitPsHoldEn,
+        gPmicWdtCurS1, gPmicWdtCurS2, gPmicWdtCurCtl, gPmicWdtCurEn,
+        gPmicWdtCurIntEn, gPmicWdtCurRtSts, gPmicWdtCurLatSts,
+        gPmicWdtCurPsHoldCtl, gPmicWdtCurPsHoldEn,
+        __atomic_load_n(&gPmicWdtPets, __ATOMIC_RELAXED),
+        __atomic_load_n(&gPmicWdtErrors, __ATOMIC_RELAXED),
+        padWatchdogSdiRc,
+        static_cast<unsigned long long>(padWatchdogSdiFn),
+        static_cast<unsigned long long>(padWatchdogSdiRes),
         __atomic_load_n(&padWatchdogBarkAttached, __ATOMIC_RELAXED),
         __atomic_load_n(&padWatchdogBarkCore, __ATOMIC_RELAXED),
         static_cast<unsigned long long>(__atomic_load_n(&padWatchdogBarkRouter, __ATOMIC_RELAXED)),
@@ -1249,6 +1832,7 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
         static_cast<unsigned long long>(extAgeMs),
         gpuSub, gpuDone,
         __atomic_load_n(&padWatchdogGpuStallTicks, __ATOMIC_RELAXED),
+        __atomic_load_n(&padWatchdogGpuLockTicks, __ATOMIC_RELAXED),
         static_cast<unsigned long long>(armLeftMs),
         __atomic_load_n(&opd2404_watchdog_force_freeze, __ATOMIC_RELAXED),
         __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED)));
@@ -1258,14 +1842,31 @@ extern "C" int opd2404_wifi_is_up(void) __attribute__((weak_import));
 
 static void padClearQcomDloadCookie()
 {
-    // 1. Disable TZ/QSEE download/minidump state via QCOM_SCM_SVC_BOOT (0x01)
-    //    QCOM_SCM_BOOT_SET_DLOAD_MODE (0x10) -> mode = 0 (NODUMP).
-    constexpr uint64_t kQcomScmBootSetDloadStd = 0x42000110ULL;
-    constexpr uint64_t kQcomScmBootSetDloadFast = 0xc2000110ULL;
-    auto bootDload = padScmCall(kQcomScmBootSetDloadStd, 2, 0, 0);
-    if (bootDload.transport != 0) {
-        bootDload = padScmCall(kQcomScmBootSetDloadFast, 2, 0, 0);
+    // 0. Disable Qualcomm SDI (Secure Debug Image) & watchdog debug via atomic FAST_CALL
+    //    QCOM_SCM_SVC_BOOT (0x01), QCOM_SCM_BOOT_WDOG_DEBUG_PART (0x09), args=(1, 0),
+    //    matching stock OPD2404 qcom_scm_disable_sdi() -> qcom_scm_call_atomic() bit-for-bit!
+    //    NEVER latch a STD_CALL (0x42000109) because calling it with IRQs disabled hangs EL3.
+    static constexpr uint64_t kSdiFns[] = {
+        0xc2000109ULL, // FAST_CALL | SMC_64 | SIP (exact stock qcom_scm_disable_sdi)
+        0x82000109ULL, // FAST_CALL | SMC_32 | SIP
+    };
+    padWatchdogSdiRc = -1;
+    padWatchdogSdiFn = 0;
+    padWatchdogSdiRes = 0;
+    for (uint64_t fn : kSdiFns) {
+        auto sdi = padScmCall(fn, 2, 1, 0);
+        padWatchdogSdiRc = static_cast<int32_t>(sdi.transport);
+        padWatchdogSdiRes = sdi.result;
+        if (sdi.transport == 0) {
+            __atomic_store_n(&padWatchdogSdiFn, fn, __ATOMIC_RELEASE);
+            break;
+        }
     }
+
+    // 1. Disable TZ/QSEE download/minidump state via QCOM_SCM_SVC_BOOT (0x01)
+    //    QCOM_SCM_BOOT_SET_DLOAD_MODE (0x10) -> args=(0 = QCOM_DOWNLOAD_NODUMP, 0).
+    constexpr uint64_t kQcomScmBootSetDloadFast = 0xc2000110ULL;
+    auto bootDload = padScmCall(kQcomScmBootSetDloadFast, 2, 0, 0);
     padWatchdogScmDloadRc = static_cast<int32_t>(bootDload.transport);
 
     // 2. Clear TCSR_BOOT_MISC_DETECT (0x01fd9000) QCOM_DLOAD_MASK (bits 5:4).
@@ -1339,8 +1940,11 @@ static void padEnsureBarkCoreRoute(uint64_t now, uint64_t frequency)
 
 static void padRefreshBootWatchdog(void *, wait_result_t)
 {
-    // Layer 0: Clear Qualcomm SCM/TCSR/IMEM DLOAD & minidump flags.
+    // Layer 0.5: Disable Qualcomm SDI & clear SCM/TCSR/IMEM DLOAD & minidump flags.
     padClearQcomDloadCookie();
+    // Layer 0: Arm physical external PMK8550 PMIC hardware watchdog (40s HARD_RESET)
+    // over SPMI Arbiter v7 so even a total SoC/Gunyah/TZ/NoC lockup hard-resets cleanly.
+    padPmicWdtInit(kPmicWdDefaultSec);
     // Layer 2: Attach Gunyah watchdog Bark IRQ (GIC SPI 0 = INTID 32, level-high)
     // and route it to a dedicated secondary core (CPU 1, MPIDR 0x100, priority 0x40)
     // because Gunyah vGICD ignores 1-of-N (IRM bit 31) and peripheral IRQs all hit CPU 0.
@@ -1377,8 +1981,11 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
         while (keepForever || PadGunyahWatchdog::counter() < deadline ||
             __atomic_load_n(&padDesktopKeepalive, __ATOMIC_ACQUIRE)) {
             const int forceMode = __atomic_load_n(&opd2404_watchdog_force_freeze, __ATOMIC_ACQUIRE);
-            if (forceMode == 1 || forceMode == 3) {
-                // Stop petting so Layer 1 (mode=3, 16s) or Layer 2 Bark IRQ (mode=1, 28s) triggers PSCI reset!
+            if (forceMode == 1 || forceMode == 3 || forceMode == 4) {
+                // Stop petting all watchdogs:
+                //   mode=3: Layer 1 (16s single-CPU reset + 4s PMIC fallback)
+                //   mode=1: Layer 2 Bark IRQ (28s + 40s PMIC fallback)
+                //   mode=4: Layer 0 Pure external PMK8550 PMIC 10s HARD_RESET
                 break;
             }
             if (forceMode == 2) {
@@ -1386,8 +1993,7 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                 break;
             }
             if (__atomic_load_n(&padPanicStarted, __ATOMIC_ACQUIRE)) {
-                __asm__ volatile("dsb sy" ::: "memory");
-                (void)PadGunyahWatchdog::call(0x84000009);
+                padSafeEmergencyReset(0u, false);
                 break;
             }
             const uint64_t now = PadGunyahWatchdog::counter();
@@ -1417,26 +2023,53 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                 padWatchdogDumpAndReset("userspace-deadman-timeout", s, d, 0);
                 break;
             }
-            // 2. Check GPU ring fence stall (>= 20s stuck with submitted != completed)
+            // 2. Check GPU fatal states, wedged hangcheck lock, and ring fence stalls
 #if defined(XNU_PAD_A750_GRAPHICS)
             if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) {
-                uint32_t sub = 0, done = 0;
-                if (native_adreno_fences(&sub, &done) && sub != done) {
-                    if (done == padWatchdogGpuLastDone) {
-                        const uint32_t ticks = __atomic_add_fetch(&padWatchdogGpuStallTicks, 1, __ATOMIC_RELAXED);
-                        if (ticks >= 5) { // 5 * 4s = 20s continuous GPU fence hang
-                            padWatchdogDumpAndReset("gpu-fence-stalled-20s", sub, done, 0);
-                            break;
-                        }
-                    } else {
-                        __atomic_store_n(&padWatchdogGpuStallTicks, 0, __ATOMIC_RELAXED);
+                uint32_t sub = 0, done = 0, detail[3] = {};
+                const bool fenceValid = native_adreno_fences_detail(&sub, &done, detail);
+                if (native_adreno_recovery[2] > 0u) {
+                    padWatchdogDumpAndReset("gpu-restart-failed", sub, done, 0);
+                    break;
+                }
+                if (!padA750HfiHealthy()) {
+                    padWatchdogDumpAndReset("gpu-hfi-dead", sub, done, 0);
+                    break;
+                }
+                if (__atomic_load_n(&padA750SmmuGlobalFault, __ATOMIC_ACQUIRE) != 0u) {
+                    padWatchdogDumpAndReset("gpu-smmu-global-fault", sub, done, 0);
+                    break;
+                }
+                if (__atomic_load_n(&padA750GpuIrqStormMasked, __ATOMIC_ACQUIRE) != 0u) {
+                    padWatchdogDumpAndReset("gpu-irq-storm", sub, done, 0);
+                    break;
+                }
+                if (!fenceValid && detail[2] == 1u) {
+                    // g.lock held across consecutive 4s ticks (e.g. hangcheck/restart wedged)
+                    const uint32_t lockTicks = __atomic_add_fetch(&padWatchdogGpuLockTicks, 1u, __ATOMIC_RELAXED);
+                    if (lockTicks >= 4u) { // 4 * 4s = 16s wedged GPU lock
+                        padWatchdogDumpAndReset("gpu-lock-wedged-16s", padWatchdogGpuLastSub, padWatchdogGpuLastDone, 0);
+                        break;
                     }
-                    padWatchdogGpuLastDone = done;
-                    padWatchdogGpuLastSub = sub;
                 } else {
-                    __atomic_store_n(&padWatchdogGpuStallTicks, 0, __ATOMIC_RELAXED);
-                    padWatchdogGpuLastDone = done;
-                    padWatchdogGpuLastSub = sub;
+                    __atomic_store_n(&padWatchdogGpuLockTicks, 0u, __ATOMIC_RELAXED);
+                    if (fenceValid && sub != done) {
+                        if (done == padWatchdogGpuLastDone) {
+                            const uint32_t ticks = __atomic_add_fetch(&padWatchdogGpuStallTicks, 1u, __ATOMIC_RELAXED);
+                            if (ticks >= 5u) { // 5 * 4s = 20s continuous GPU fence hang
+                                padWatchdogDumpAndReset("gpu-fence-stalled-20s", sub, done, 0);
+                                break;
+                            }
+                        } else {
+                            __atomic_store_n(&padWatchdogGpuStallTicks, 0u, __ATOMIC_RELAXED);
+                        }
+                        padWatchdogGpuLastDone = done;
+                        padWatchdogGpuLastSub = sub;
+                    } else {
+                        __atomic_store_n(&padWatchdogGpuStallTicks, 0u, __ATOMIC_RELAXED);
+                        padWatchdogGpuLastDone = done;
+                        padWatchdogGpuLastSub = sub;
+                    }
                 }
             }
 #endif
@@ -1454,7 +2087,7 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                     break;
                 }
             }
-            // 4. Check Wi-Fi link-loss recovery (only after Wi-Fi was previously UP, >= 180s continuously down)
+            // 4. Check Wi-Fi link-loss recovery (only after Wi-Fi was previously UP, >= 60s continuously down)
             {
                 static bool padWatchdogWifiEverUp = false;
                 static uint32_t padWatchdogWifiDownTicks = 0;
@@ -1463,14 +2096,31 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                         padWatchdogWifiEverUp = true;
                         padWatchdogWifiDownTicks = 0;
                     } else if (padWatchdogWifiEverUp) {
-                        if (++padWatchdogWifiDownTicks >= 45) {
+                        if (++padWatchdogWifiDownTicks >= 15) {
                             uint32_t s = 0, d = 0;
 #if defined(XNU_PAD_A750_GRAPHICS)
                             if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) (void)native_adreno_fences(&s, &d);
 #endif
-                            padWatchdogDumpAndReset("wifi-down-180s", s, d, padWatchdogWifiDownTicks * 4000ULL);
+                            padWatchdogDumpAndReset("wifi-down-60s", s, d, padWatchdogWifiDownTicks * 4000ULL);
                             break;
                         }
+                    }
+                }
+            }
+
+            // Pet Layer 0 external PMK8550 PMIC hardware watchdog every 4s
+            // (unless temporarily paused by non-destructive mode=5 S1 bark check).
+            {
+                const uint64_t pauseUntil = __atomic_load_n(&gPmicWdtPausePetUntil, __ATOMIC_ACQUIRE);
+                if (!pauseUntil || now >= pauseUntil) {
+                    if (__atomic_exchange_n(&gPmicWdtRestoreDefault, 0u, __ATOMIC_ACQ_REL) != 0u) {
+                        __atomic_store_n(&gPmicWdtPausePetUntil, 0ULL, __ATOMIC_RELEASE);
+                        if (padPmicSpmiAcquire(false)) {
+                            (void)padPmicWdtProgramRaw(kPmicWdDefaultSec, kPmicWdResetHard, true);
+                            padPmicSpmiRelease();
+                        }
+                    } else {
+                        (void)padPmicWdtPet();
                     }
                 }
             }
@@ -1506,7 +2156,7 @@ static void padWriteBootTrace(void *context, wait_result_t result)
         PE_parse_boot_argn("opd2404-scanout-capture", &capture, sizeof(capture)) && capture == 1;
     auto *chunk = captureEnabled ? static_cast<PadBootFrameChunk *>(IOMalloc(kPadFrameBufferBytes)) : nullptr;
     auto *pixels = chunk ? static_cast<uint16_t *>(IOMalloc(kPadFrameCapacity)) : nullptr;
-    const uint32_t lastSector = window ? (pixels ? kPadDesktopFrameFirst - 1 : kPadPanicSector - 1) : 160;
+    const uint32_t lastSector = window ? (pixels ? kPadDesktopFrameFirst - 1 : kPadGpuHangSector - 1) : 160;
     const uint32_t last = stayInMacos ? lastSector - 1 : lastSector;
     // Preserve early startup detail and keep recording after the refresh
     // deadline without expanding the fixed UFS trace window.
