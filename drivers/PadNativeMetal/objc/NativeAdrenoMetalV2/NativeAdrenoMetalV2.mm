@@ -16018,8 +16018,15 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
         const BOOL isSmallCsOnly =
             !isRt && isStorage && nm_v2_small_cs_tile63_enabled(chipId) &&
             desc.width <= 512 && desc.height <= 512;
+        // v421: Small (< 32K px, e.g. 40x44..170x54 UI glyph/icon/effect surfaces) MTLHeap RTs
+        // gain zero bandwidth savings from UBWC 4.0 while paying a 4 KiB flag plane, a GPU-timeline
+        // BLIT_FILL 4096B zero-clear pass + WFI barrier, and A750 UBWC coherency flushes per pass
+        // (34+ BLIT_FILLs and 110 barriers in a single WindowServer Zoom CB). Route < 32K px heap
+        // color targets directly to TILE6_3 (zero flag init, zero UBWC barriers).
+        const BOOL isSmallHeapRt =
+            ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
         const BOOL wantUbwc =
-            !sDisableHeapUbwc &&
+            !sDisableHeapUbwc && !isSmallHeapRt &&
             ((isRt && (!isStorage || !sDisableHeapStorageUbwc)) ||
              (!isRt && isStorage && !sDisableHeapCsOnlyUbwc && !isSmallCsOnly));
         if (wantUbwc) {
@@ -16040,7 +16047,9 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isSmallCsOnlyMip =
         !isRt && isStorage && nm_v2_small_cs_tile63_enabled(chipId) &&
         desc.width <= 512 && desc.height <= 512;
-    if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc &&
+    const BOOL isSmallHeapMipRt =
+        ((uint64_t)desc.width * (uint64_t)desc.height) < 32768ULL;
+    if (nm_v2_multimip_ubwc_enabled() && !sDisableHeapUbwc && !isSmallHeapMipRt &&
         (mips > 1 || slices > 1) &&
         nm_v2_is_tiled63_color_tex_type(desc.textureType) &&
         (desc.storageMode == MTLStorageModePrivate || desc.storageMode == MTLStorageModeMemoryless || sharedRtAllowed) &&
@@ -25260,7 +25269,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
             gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
             const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
-            wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 50000000ULL);
+            wsInExtUpdate = (nowNs >= startNs && (nowNs - startNs) < 150000000ULL);
         }
         const BOOL wsAsyncOk = isWs && !sWsInlineCommit && _queue->_rtSubmitExecutor != nullptr &&
                                !hasPresentAtCommit && !hasCapWrite &&
@@ -25332,7 +25341,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
         gNmWsInExternalUpdate.load(std::memory_order_acquire)) {
         const uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         const uint64_t startNs = gNmWsExternalUpdateStartNs.load(std::memory_order_relaxed);
-        if (nowNs >= startNs && (nowNs - startNs) < 50000000ULL) {
+        if (nowNs >= startNs && (nowNs - startNs) < 150000000ULL) {
             BOOL canAsync = NO;
             NMV2_LOCK(self) {
                 canAsync = (!_hasDirectCaptureWrite &&

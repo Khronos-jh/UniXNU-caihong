@@ -652,17 +652,22 @@ void governorThread(void *, wait_result_t) {
                         if (floorKHz < kGameFloorKHz[d]) floorKHz = kGameFloorKHz[d];
                     }
                 } else if (uiDeadlineBoost && d > 0 && (busy[d] >= 420u || effBusy >= 320u)) {
-                    // 120 Hz UI/WindowServer deadline pressure: lift active P-cores promptly
+                    // 120 Hz UI/WindowServer/AppKit deadline pressure: lift active P-cores promptly
                     // to 85% (~2.7 GHz); >62% busy jumps straight to full turbo (3.05-3.15 GHz).
                     const uint32_t uiKHz = static_cast<uint32_t>(
                         (static_cast<uint64_t>(l.khz[l.count - 1]) * 85u) / 100u);
                     if (floorKHz < uiKHz) floorKHz = uiKHz;
-                } else if (uiDeadlineBoost && d > 0 && (maxPBusy >= 380u || busy[2] >= 350u || busy[3] >= 350u)) {
-                    // Keep sibling P-core clusters warm (~58%, ~1.8 GHz) during brief 120 Hz bursts
-                    // so WindowServer / _rtSubmitExecutor never wake onto a cold 480 MHz core.
+                } else if (uiDeadlineBoost && d > 0) {
+                    // Keep all P-core clusters warm (~58%, ~1.8 GHz) across the brief 250 ms
+                    // uiDeadlineBoost window so WindowServer, _rtSubmitExecutor, and AppKit
+                    // NSResizeMoveHelper never wake onto a cold 480 MHz core between display links.
                     const uint32_t migKHz = static_cast<uint32_t>(
                         (static_cast<uint64_t>(l.khz[l.count - 1]) * 58u) / 100u);
                     if (floorKHz < migKHz) floorKHz = migKHz;
+                } else if (uiDeadlineBoost && d == 0 && (busy[0] >= 480u || effBusy >= 420u)) {
+                    const uint32_t eUiKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 70u) / 100u);
+                    if (floorKHz < eUiKHz) floorKHz = eUiKHz;
                 } else if (!activeGaming && d > 0 && effBusy >= 320) {
                     // Light interactive 120 Hz framing floor (~55% -> ~1.73 GHz) keeps desktop
                     // scrolling smooth and cool without pinning high-voltage >2.2 GHz bands.

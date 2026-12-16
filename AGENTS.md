@@ -111,7 +111,7 @@ directories, logs, and screenshots (`out/power-caihong/vXXX`,
 fixed-priority `48R` submit executor + `v414` selective upstream `NativeMetal`
 PR #73 Batch 1+2 port + `v415` full dual-chip A740/A750 upstream PR alignment &
 PR #72/`BSD-2-Clause-Patent` + PR #73 parity synced byte-for-byte back to
-`drivers/PadNativeMetal/`), and the latest staged/verified build is `v420`
+`drivers/PadNativeMetal/`), and the latest staged/verified build is `v423`
 (`v416`..`v417` monotonic PMU RTC `ERANGE` kernel + GPU-timeline lazy `MTLHeap` `UBWC_4`
 flag/pixel initialization & A750 partial-rect `BLIT_EVENT_CLEAR` alignment fix,
 eliminating Finder focus-transition `NSScrollEdgeEffect`/sidebar UBWC corruption
@@ -120,9 +120,15 @@ to 0/234 frames; `v418`..`v420` 120 Hz desktop animation root fixes: `PadA750Dcv
 boost, `nm_v2_resource_alloc_in_heap` `heap_root_idle` fast-path + batched
 `view_root_mirror` cleanup, and zero-race `WindowServer` `commit`/`commitAndWaitUntilSubmitted`
 offload to PRI 79R `_rtSubmitExecutor` synchronized at `CAWindowServerDisplay`
-`finishExternalUpdate:withFlags:debugInfo:`, lifting 120 Hz cadence to 79.7% MC /
-77.4% Genie / 91.9% Settings while cutting WindowServer Thread 0 CPU by 44–67%).
-The next build MUST be `v421`.
+`finishExternalUpdate:withFlags:debugInfo:`; `v421`..`v423` window zoom/fullscreen
+fixes: route `< 32K px` single-mip and multi-mip `MTLHeap` color RTs to `TILE6_3`
+eliminating 30+ per-CB `BLIT_FILL 4096x0` passes & WFI barriers (`blit 0.34->0.03 ms`,
+commit CPU `-38%`), fix `PadA750Dcvs.inc` `366 MHz` L3 lock (`uiHeavyAnim` `720-903 MHz`)
+and cold-wake from `231 MHz` idle (`level <= 2` `submitWake` -> `578 MHz` + IFPC pause
+within 50 us, cutting Zoom `GPU >8ms 15->2`, Smooth Resize `UntilFence 2->0`, and lifting
+MC to `81.4%` 120 Hz), widen `wsInExtUpdate` safety timeout to `150 ms`, and keep P-core
+clusters warm during `uiDeadlineBoost`).
+The next build MUST be `v424`.
 
 ## Git / GitHub policy
 
