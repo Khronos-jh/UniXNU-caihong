@@ -1,14 +1,16 @@
 //! Rule 5: Queue ordering, Event/Fence dependencies, RAW/WAR/WAW + Heap-Aliasing hazard tracking,
 //! and backend-contract-driven CPU/GPU cache ownership (planner NEVER guesses cache flush rules).
 
-use crate::FxHashMap;
+use std::sync::{Arc, RwLock};
+
+use crate::{AtomicBloom128K, FxHashMap, FxHashSet};
 
 use native_metal_schema::{
     visibility_flags, CoherencyMode, FenceOpKind, NmFenceDependency, NmResourceDescriptor,
     NmResourceToken,
 };
 
-use crate::resource::{AliasDomain, ResourceRegistry};
+use crate::resource::{AliasDomain, RegistryView, ResourceRegistry};
 
 pub const ACCESS_READ: u32 = 1 << 0;
 pub const ACCESS_WRITE: u32 = 1 << 1;
@@ -32,19 +34,65 @@ pub enum CacheAction {
 #[derive(Debug, Default)]
 pub struct CacheOwnershipTracker {
     owners: FxHashMap<u64, CacheOwner>,
+    /// Optional monotonic Bloom filter recording every `token.id` ever marked `GpuDirty`.
+    gpu_dirty_filter: Option<Arc<AtomicBloom128K>>,
+    /// Optional exact leaf mirror of currently-`GpuDirty` `token.id`s (updated only on
+    /// transitions into/out of `GpuDirty` while holding `d.inner`). Lets `is_[self_]gpu_dirty`
+    /// skip `d.inner.lock()` even for tokens that were previously `GpuDirty` and later cleaned.
+    gpu_dirty_mirror: Option<Arc<RwLock<FxHashSet<u64>>>>,
 }
 
 impl CacheOwnershipTracker {
+    pub fn with_gpu_dirty_tracking(
+        filter: Arc<AtomicBloom128K>,
+        mirror: Arc<RwLock<FxHashSet<u64>>>,
+    ) -> Self {
+        Self {
+            owners: FxHashMap::default(),
+            gpu_dirty_filter: Some(filter),
+            gpu_dirty_mirror: Some(mirror),
+        }
+    }
+
+    #[inline]
+    fn mirror_insert_dirty(&self, id: u64) {
+        if let Some(ref m) = self.gpu_dirty_mirror {
+            if let Ok(mut g) = m.write() {
+                g.insert(id);
+            }
+        }
+    }
+
+    #[inline]
+    fn mirror_remove_dirty(&self, id: u64) {
+        if let Some(ref m) = self.gpu_dirty_mirror {
+            if let Ok(mut g) = m.write() {
+                g.remove(&id);
+            }
+        }
+    }
+
     pub fn mark_cpu_written(&mut self, token: NmResourceToken) {
-        self.owners.insert(token.id, CacheOwner::CpuDirty);
+        if self.owners.insert(token.id, CacheOwner::CpuDirty) == Some(CacheOwner::GpuDirty) {
+            self.mirror_remove_dirty(token.id);
+        }
     }
 
     pub fn mark_gpu_written(&mut self, token: NmResourceToken) {
+        if self.owners.get(&token.id) == Some(&CacheOwner::GpuDirty) {
+            return;
+        }
+        if let Some(ref f) = self.gpu_dirty_filter {
+            f.insert(token.id);
+        }
         self.owners.insert(token.id, CacheOwner::GpuDirty);
+        self.mirror_insert_dirty(token.id);
     }
 
     pub fn remove(&mut self, token: NmResourceToken) {
-        self.owners.remove(&token.id);
+        if self.owners.remove(&token.id) == Some(CacheOwner::GpuDirty) {
+            self.mirror_remove_dirty(token.id);
+        }
     }
 
     pub fn owner(&self, token: NmResourceToken) -> CacheOwner {
@@ -101,8 +149,17 @@ impl CacheOwnershipTracker {
         };
 
         if (gpu_access & ACCESS_WRITE) != 0 {
-            self.owners.insert(desc.token.id, CacheOwner::GpuDirty);
+            if owner != CacheOwner::GpuDirty {
+                if let Some(ref f) = self.gpu_dirty_filter {
+                    f.insert(desc.token.id);
+                }
+                self.mirror_insert_dirty(desc.token.id);
+                self.owners.insert(desc.token.id, CacheOwner::GpuDirty);
+            }
         } else if matches!(action, CacheAction::MakeGpuVisible(_)) {
+            if owner == CacheOwner::GpuDirty {
+                self.mirror_remove_dirty(desc.token.id);
+            }
             self.owners.insert(desc.token.id, CacheOwner::Clean);
         }
         action
@@ -117,10 +174,12 @@ impl CacheOwnershipTracker {
 
         if owner == CacheOwner::GpuDirty && needs_inv {
             self.owners.insert(desc.token.id, CacheOwner::Clean);
+            self.mirror_remove_dirty(desc.token.id);
             CacheAction::MakeCpuVisible(desc.token)
         } else {
             if owner == CacheOwner::GpuDirty {
                 self.owners.insert(desc.token.id, CacheOwner::Clean);
+                self.mirror_remove_dirty(desc.token.id);
             }
             CacheAction::None
         }
@@ -352,7 +411,7 @@ impl SortedRangeVec {
     #[inline]
     fn check_overlapping(
         &self,
-        registry: &ResourceRegistry,
+        registry: RegistryView<'_>,
         token: NmResourceToken,
         heap_token: NmResourceToken,
         hr_offset: u64,
@@ -422,7 +481,7 @@ impl SortedRangeVec {
     #[inline]
     fn clear_overlapping(
         &mut self,
-        registry: &ResourceRegistry,
+        registry: RegistryView<'_>,
         token: NmResourceToken,
         heap_token: NmResourceToken,
         hr_offset: u64,
@@ -520,7 +579,7 @@ impl HeapHazardState {
     #[inline]
     fn check_subrange_hazards(
         &self,
-        registry: &ResourceRegistry,
+        registry: RegistryView<'_>,
         token: NmResourceToken,
         heap_token: NmResourceToken,
         hr_offset: u64,
@@ -565,14 +624,14 @@ pub struct HazardTracker {
     heap_states: FxHashMap<(u64, u32), HeapHazardState>,
     heap_state_pool: Vec<HeapHazardState>,
     /// R7: Split domain generation counters (`whole_gen` for standalone roots, `heap_gen` for heaps)
-    /// guarding a 64-slot direct-mapped exact RO dedup cache hashed by `(token.id, stage_mask)` so
+    /// guarding a 256-slot direct-mapped exact RO dedup cache hashed by `(token.id, stage_mask)` so
     /// Vertex and Fragment reads of the same UBO/texture never self-evict each other.
     whole_gen: u64,
     heap_gen: u64,
-    ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 64],
-    /// R7: 16-slot direct-mapped `(registry_id, domain_epoch, root_key -> AliasDomain)` cache
-    /// (O(1) single-slot probe, avoids thrashing on 7+ resource draws).
-    domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 16],
+    ro_cache: [(u64, u32, u16, u16, u32, u32, u64, u8); 256],
+    /// R7/v410: 512-slot direct-mapped `(registry_id, domain_epoch, root_key -> AliasDomain)` cache
+    /// (O(1) single-slot probe; retained across `clear()`, seeded in `prepare_batch_impl`, invalidated on epoch bump).
+    domain_cache: [Option<(u64, u64, (u64, u32, u16, u16), AliasDomain)>; 512],
     cached_reg_id: u64,
     cached_domain_epoch: u64,
 }
@@ -585,8 +644,8 @@ impl Default for HazardTracker {
             heap_state_pool: Vec::new(),
             whole_gen: 1,
             heap_gen: 1,
-            ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 64],
-            domain_cache: [None; 16],
+            ro_cache: [(0, 0, 0, 0, 0, 0, 0, 0); 256],
+            domain_cache: [None; 512],
             cached_reg_id: 0,
             cached_domain_epoch: 0,
         }
@@ -609,16 +668,21 @@ impl HazardTracker {
         let h = token_id
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ (stage_mask as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        (h >> 58) as usize
+        (h >> 56) as usize
     }
 
     #[inline]
     fn domain_slot(token_id: u64) -> usize {
-        (token_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
+        (token_id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) as usize
     }
 
     #[inline]
-    fn lookup_alias_domain(&mut self, registry: &ResourceRegistry, token: NmResourceToken) -> AliasDomain {
+    pub fn seed_alias_domain(&mut self, reg_id: u64, epoch: u64, token: NmResourceToken, dom: AliasDomain) {
+        self.domain_cache[Self::domain_slot(token.id)] = Some((reg_id, epoch, Self::root_key(token), dom));
+    }
+
+    #[inline]
+    fn lookup_alias_domain(&mut self, registry: RegistryView<'_>, token: NmResourceToken) -> AliasDomain {
         let reg_id = registry.registry_id();
         let epoch = registry.domain_epoch();
         let rkey = Self::root_key(token);
@@ -648,6 +712,17 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
+        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, true)
+    }
+
+    #[inline]
+    pub fn record_access_view(
+        &mut self,
+        registry: RegistryView<'_>,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+    ) -> Option<BarrierRequirement> {
         self.record_access_inner(registry, token, stage_mask, access_mask, true, true)
     }
 
@@ -658,6 +733,17 @@ impl HazardTracker {
     pub fn peek_prior_access(
         &mut self,
         registry: &ResourceRegistry,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+    ) -> Option<BarrierRequirement> {
+        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, false)
+    }
+
+    #[inline]
+    pub fn peek_prior_access_view(
+        &mut self,
+        registry: RegistryView<'_>,
         token: NmResourceToken,
         stage_mask: u32,
         access_mask: u32,
@@ -675,6 +761,17 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) -> Option<BarrierRequirement> {
+        self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, true, false)
+    }
+
+    #[inline]
+    pub fn sync_prior_access_view(
+        &mut self,
+        registry: RegistryView<'_>,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+    ) -> Option<BarrierRequirement> {
         self.record_access_inner(registry, token, stage_mask, access_mask, true, false)
     }
 
@@ -688,12 +785,23 @@ impl HazardTracker {
         stage_mask: u32,
         access_mask: u32,
     ) {
+        let _ = self.record_access_inner(RegistryView::Live(registry), token, stage_mask, access_mask, false, true);
+    }
+
+    #[inline]
+    pub fn push_access_only_view(
+        &mut self,
+        registry: RegistryView<'_>,
+        token: NmResourceToken,
+        stage_mask: u32,
+        access_mask: u32,
+    ) {
         let _ = self.record_access_inner(registry, token, stage_mask, access_mask, false, true);
     }
 
     fn record_access_inner(
         &mut self,
-        registry: &ResourceRegistry,
+        registry: RegistryView<'_>,
         token: NmResourceToken,
         stage_mask: u32,
         access_mask: u32,
@@ -711,7 +819,9 @@ impl HazardTracker {
         if self.cached_reg_id != reg_id || self.cached_domain_epoch != dom_epoch {
             self.cached_reg_id = reg_id;
             self.cached_domain_epoch = dom_epoch;
-            self.domain_cache = [None; 16];
+            if dom_epoch == 0 {
+                self.domain_cache = [None; 512];
+            }
             self.whole_gen = self.whole_gen.wrapping_add(1);
             self.heap_gen = self.heap_gen.wrapping_add(1);
             if self.whole_gen == 0 || self.heap_gen == 0 {
@@ -721,7 +831,7 @@ impl HazardTracker {
                 if self.heap_gen == 0 {
                     self.heap_gen = 1;
                 }
-                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 64];
+                self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 256];
             }
         }
 
@@ -1282,8 +1392,12 @@ impl HazardTracker {
     }
 
     pub fn clear(&mut self) {
-        self.root_states.clear();
-        self.domain_cache = [None; 16];
+        if !self.root_states.is_empty() {
+            self.root_states.clear();
+        }
+        // `domain_cache` entries are tagged with `(registry_id, domain_epoch)` and invalidated in
+        // `record_access_inner` whenever either changes, so skipping zero-fill here preserves warm
+        // alias-domain hits across submits.
         self.whole_gen = self.whole_gen.wrapping_add(1);
         self.heap_gen = self.heap_gen.wrapping_add(1);
         if self.whole_gen == 0 || self.heap_gen == 0 {
@@ -1293,10 +1407,10 @@ impl HazardTracker {
             if self.heap_gen == 0 {
                 self.heap_gen = 1;
             }
-            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 64];
+            self.ro_cache = [(0, 0, 0, 0, 0, 0, 0, 0); 256];
         }
         for (_, mut st) in self.heap_states.drain() {
-            if self.heap_state_pool.len() < 16
+            if self.heap_state_pool.len() < 128
                 && st.ranges.capacity() <= 8192
                 && st.written_ranges.capacity() <= 1024
                 && st.zero_ranges.capacity() <= 256

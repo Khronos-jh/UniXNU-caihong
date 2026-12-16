@@ -90,15 +90,103 @@ if direct_ufs:
     shutil.copyfile(device / "sources/UniXNU-sheng/package/GpuPowerBoard.h", ufs_source / "GpuPowerBoard.h")
     changes = {
         "constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;":
-            "constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 12, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;",
+            "constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 20, kDpuSlotBytes = 64U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;\n"
+            "static constexpr size_t kDpuL3Base = 3U * 512U;\n"
+            "static uint32_t gDpuSlotPages[kDpuSlots];\n"
+            "static uintptr_t gDpuSmmuBase;\n"
+            "static uint32_t gDpuBank, gDpuSmrSlot = 0xffffffffU, gDpuOutputSize;\n"
+            "static uint64_t gDpuL1Pa;\n"
+            "static bool gDpuColdBind;\n"
+            "static uint32_t gDpuTlbStats[3];",
+        "static bool dpuTlbFlush (uintptr_t cb)\n{\n  write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);   // TLBIALL, TLBSYNC\n  __asm__ volatile (\"dsb sy\" ::: \"memory\");\n  for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;\n  return false;\n}":
+            "static bool dpuTlbFlush (uintptr_t cb)\n{\n  write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);   // TLBIALL, TLBSYNC\n  __asm__ volatile (\"dsb sy\" ::: \"memory\");\n  for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;\n  return false;\n}\n"
+            "static bool dpuTlbFlushRange (uintptr_t cb, uint32_t iova, unsigned count)\n{\n"
+            "  if (!count) return true;\n"
+            "  if (count <= 64U) {\n"
+            "    for (unsigned i = 0; i < count; ++i)\n"
+            "      *reinterpret_cast<volatile uint64_t *> (cb + 0x620) = uint64_t ((iova + i * 4096U) >> 12);\n"
+            "    write32 (cb, 0x7f0, 0);\n"
+            "    __asm__ volatile (\"dsb sy\" ::: \"memory\");\n"
+            "    ++gDpuTlbStats[0];\n"
+            "    for (unsigned spin = 0; spin < 100000; ++spin) if (!(read32 (cb, 0x7f4) & 1)) return true;\n"
+            "    return false;\n"
+            "  }\n"
+            "  ++gDpuTlbStats[1];\n"
+            "  return dpuTlbFlush (cb);\n}",
+        "    if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&\n"
+        "        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {\n"
+        "      dpuEnable (s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9]);\n"
+        "    } else if (scanout) {\n"
+        "      native_ufs_dpu_state = 0xdead0001U;\n"
+        "    }":
+            "    if (scanout && found != 0xffffffffU && bank < banks && ((native_ufs_dpu_smmu[6] >> 16) & 3) == 0 && !(native_ufs_dpu_smmu[9] & 1) &&\n"
+            "        ((native_ufs_dpu_smmu[7] >> 16) & 3) == 1) {\n"
+            "      gDpuSmrSlot = found & 0xffffU; gDpuColdBind = false;\n"
+            "      dpuEnable (s, s + (pages + bank) * 4096, bank, native_ufs_dpu_smmu[9]);\n"
+            "    } else if (scanout && found == 0xffffffffU && groups > 0 && banks > 0 && (pages + banks) * 4096 <= 0xd0000) {\n"
+            "      unsigned pickSmr = 0xffffffffU, pickBank = 0xffffffffU;\n"
+            "      bool collision = false;\n"
+            "      for (unsigned i = 0; i < groups; ++i) {\n"
+            "        const uint32_t smr = read32 (s, 0x800 + 4 * i);\n"
+            "        if (smr & 0x80000000U) {\n"
+            "          const uint32_t cmp = ~(smr >> 16) & 0x7fffU;\n"
+            "          if (!((smr ^ 0x1c00U) & cmp) || !((smr ^ 0x1c02U) & cmp)) collision = true;\n"
+            "        } else if (pickSmr == 0xffffffffU || i == 4U) {\n"
+            "          pickSmr = i;\n"
+            "        }\n"
+            "      }\n"
+            "      auto bankFree = [&] (unsigned b) -> bool {\n"
+            "        if (b >= banks || (read32 (s, 0x1800 + 4 * b) & 1U)) return false;\n"
+            "        const uintptr_t cb = s + (pages + b) * 4096;\n"
+            "        if (read32 (cb, 0x0) & 1U) return false;\n"
+            "        for (unsigned i = 0; i < groups; ++i) {\n"
+            "          if ((read32 (s, 0x800 + 4 * i) & 0x80000000U) && (read32 (s, 0xc00 + 4 * i) & 0x300ffU) == b) return false;\n"
+            "        }\n"
+            "        return true;\n"
+            "      };\n"
+            "      if (bankFree (4U)) pickBank = 4U;\n"
+            "      else for (unsigned b = 0; b < banks && pickBank == 0xffffffffU; ++b) if (bankFree (b)) pickBank = b;\n"
+            "      if (!collision && pickSmr != 0xffffffffU && pickBank != 0xffffffffU) {\n"
+            "        write32 (s, 0x1800 + 4 * pickBank, 1U);\n"
+            "        write32 (s, 0x1000 + 4 * pickBank, 1U << 16);\n"
+            "        write32 (s, 0xc00 + 4 * pickSmr, pickBank);\n"
+            "        write32 (s, 0x800 + 4 * pickSmr, 0x80021c00U);\n"
+            "        __asm__ volatile (\"dsb sy\" ::: \"memory\");\n"
+            "        gDpuSmrSlot = pickSmr; gDpuColdBind = true;\n"
+            "        dpuEnable (s, s + (pages + pickBank) * 4096, pickBank, 0U);\n"
+            "      } else {\n"
+            "        native_ufs_dpu_state = 0xdead0013U;\n"
+            "      }\n"
+            "    } else if (scanout) {\n"
+            "      native_ufs_dpu_state = 0xdead0001U;\n"
+            "    }",
         "write32 (cb, 0x10, 5U | (7U << 15));": "write32 (cb, 0x10, outputSize | (7U << 15));",
         'PE_parse_boot_argn ("dpu-scanout", &scanout, sizeof (scanout));':
             'PE_get_default("opd2404-dpu-scanout", &scanout, sizeof(scanout));',
-        "  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;":
-            "  if (!gDpuTables || (count && !pages) || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;\n"
-            "  for (unsigned i = 0; i < count; ++i) if (!pages[i] || (pages[i] & 4095) || pages[i] >= (1ull << 36)) return 0;",
-        "  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);":
-            "  const uint64_t attrs = (3ull << 53) | (1u << 10) | (3u << 6);",
+        "  if (!gDpuTables || slot >= kDpuSlots || count > kDpuSlotBytes / 4096) return 0;\n"
+        "  uint64_t *l3 = gDpuTables + 1024 + static_cast<size_t> (slot) * kDpuSlotTables * 512;\n"
+        "  const uint64_t attrs = (1ULL << 10) | (1ULL << 6);\n"
+        "  for (unsigned i = 0; i < kDpuSlotTables * 512; ++i) {\n"
+        "    if (i < count && (pages[i] & 0xfff)) return 0;\n"
+        "    l3[i] = i < count ? (pages[i] | attrs | 3) : 0;\n"
+        "  }\n"
+        "  dpuClean (l3, kDpuSlotTables * 4096);\n"
+        "  IOLockLock (gDpuLock);\n"
+        "  const bool synced = dpuTlbFlush (gDpuCb);\n"
+        "  IOLockUnlock (gDpuLock);":
+            "  if (!gDpuTables || !gDpuLock || !gDpuCb || (count && !pages) || slot >= kDpuSlots || slot == 12 || (slot == 13 && count > 1) || count > kDpuSlotBytes / 4096) return 0;\n"
+            "  for (unsigned i = 0; i < count; ++i) if (!pages[i] || (pages[i] & 4095) || pages[i] >= (1ull << 36)) return 0;\n"
+            "  uint64_t *l3 = gDpuTables + kDpuL3Base + static_cast<size_t> (slot) * kDpuSlotTables * 512;\n"
+            "  constexpr uint64_t attrs = (3ull << 53) | (1u << 10) | (3u << 6) | 3u;\n"
+            "  IOLockLock (gDpuLock);\n"
+            "  const unsigned prev = gDpuSlotPages[slot];\n"
+            "  const unsigned span = count > prev ? count : prev;\n"
+            "  for (unsigned i = 0; i < count; ++i) l3[i] = pages[i] | attrs;\n"
+            "  for (unsigned i = count; i < prev; ++i) l3[i] = 0;\n"
+            "  if (span) dpuClean (l3, (size_t (span) * 8U + 63U) & ~size_t (63U));\n"
+            "  const bool synced = dpuTlbFlushRange (gDpuCb, kDpuWindow + slot * kDpuSlotBytes, span);\n"
+            "  gDpuSlotPages[slot] = count;\n"
+            "  IOLockUnlock (gDpuLock);",
         '#include "SmmuTakeover.h"': '#include "SmmuTakeover.h"\n#include "PadUfsSmmu.h"\n'
             'extern "C" void native_ufs_pad_start_boot_trace(void);',
         "  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });":
@@ -210,7 +298,7 @@ if direct_ufs:
             raise SystemExit(f"Review the changed UFS block adapter at {old}")
         driver_source = driver_source.replace(old, new)
     additions = [device / "package" / name for name in
-                 ("DirectUfsData.inc", "PadA750ClockObserve.inc", "PadA750SmmuObserve.inc",
+                 ("PadDpuWbMap.inc", "DirectUfsData.inc", "PadA750ClockObserve.inc", "PadA750SmmuObserve.inc",
                   "PadA750GmuClocks.inc", "PadA750GmuDma.inc", "PadA750GmuFirmware.inc",
                   "PadA750GpuDma.inc", "PadA750Scm.inc", "PadA750Cp.inc", "PadA750Zap.inc", "PadA750Bo.inc",
                   "PadA750ClientVm.inc", "PadA750Graphics.inc",
@@ -262,6 +350,22 @@ if direct_ufs:
     if os.environ.get("UNIXNU_PAD_A750_BATCH_RETIRE") == "1":
         flags.append("-DXNU_PAD_A750_BATCH_RETIRE=1")
     source = source.replace(old, "    flags = " + repr(flags) + " + ['-DNATIVE_UFS_SOURCE_API=1',")
+    # NativeRamBlock places six 4 KiB zero-filled static const arrays into __TEXT,__const
+    # on Mach-O, consuming 24 KiB of the fixed __PRELINK_TEXT prelink hole. Drop const on
+    # those generated-view copies (leaving sources/ untouched) so they live in __DATA,__bss.
+    ramblock_view = tree / "build/opd2404-direct-ufs/RamBlock"
+    shutil.copytree(tree / "drivers/RamBlock", ramblock_view, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git"))
+    for rb_name in ("NativeRamBlock.cpp", "DirectDisk.h", "SeedDisk.h", "SparseDisk.h"):
+        rb_file = ramblock_view / rb_name
+        rb_text = rb_file.read_text()
+        rb_new = rb_text.replace("static const uint8_t zero[4096]", "static uint8_t zero[4096]")
+        if rb_new == rb_text:
+            raise SystemExit(f"Review the changed RamBlock zero buffer in {rb_name}")
+        rb_file.write_text(rb_new)
+    rb_old = "ROOT / 'drivers/RamBlock/NativeRamBlock.cpp'"
+    if source.count(rb_old) != 1:
+        raise SystemExit("Review the changed RamBlock entry in build-sheng-source-storage.py")
+    source = source.replace(rb_old, f"Path({str(ramblock_view / 'NativeRamBlock.cpp')!r})")
 remove = '''    boot_log_defaults = out / 'BootLogDefaults.c'
     boot_log_defaults.write_text(weak_defaults(device_source('BootLog.c')))
 '''

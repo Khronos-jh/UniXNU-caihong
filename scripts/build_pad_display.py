@@ -33,6 +33,16 @@ def main():
     oracle = Image(oracle_bytes)
     oracle_pointers = oracle.fixups()
     entry = Image(oracle_bytes, oracle.entries["com.apple.driver.AppleParavirtGPUIOGPUFamily"][1])
+    surface_image = Image(cache, root.entries["com.apple.iokit.IOSurface"][1])
+    surface_symbols = surface_image.symbols()
+    for key, method in {
+        "plane_offset": "14getPlaneOffsetEj", "plane_size": "12getPlaneSizeEj",
+        "plane_width": "13getPlaneWidthEj", "plane_height": "14getPlaneHeightEj",
+        "plane_element": "23getPlaneBytesPerElementEj", "copy_value": "9copyValueEPKcPj",
+    }.items():
+        address = int(abi["bindings"]["_pad_surface_" + key], 16)
+        if "__ZNK9IOSurface" + method not in surface_symbols.get(address, ()):
+            raise SystemExit(f"OS build mismatch for IOSurface {method}")
     original_family = Image(cache, root.entries["com.apple.iokit.IOMobileGraphicsFamily"][1])
     # The original user client tests byte 0x8c before dispatching setAPIPowerState.
     # The donor display enables it in start_hardware after accepting scanout.
@@ -100,13 +110,14 @@ def main():
         # EDID 1.4 feature bits: preferred timing and standard sRGB. The
         # existing primaries, gamma, timing and checksum code apply to both.
         ("edid[24]=0x02;", "edid[24]=0x06;"),
-        # NativeAdrenoMetalV2 writes linear BGRA8888 rows at plane 0 offset 0
-        # for both plain 'BGRA' (0x42475241) and Apple's '&BGA' (0x26424741,
-        # 1 plane) CAMetalLayer drawables (framebufferOnly=YES). Advertise
-        # compression support so WindowServer detaches '&BGA' CAMetalLayers
-        # directly to the SM8650 DPU using plane 0's linear stride.
+        # The surface format supplies the stride. The BO registry supplies
+        # the actual layout, including a separate WC allocation when needed.
+        ("// 32-bit BGRA, plain ('BGRA') or in Apple's lossless-compressed spelling ('&BGA', one plane): the GPU that renders the surface here writes plain rows\n"
+         "// either way (no compression is implemented), so the bytes are the same.",
+         "// The SM8650 display accepts BGRA and single-plane &BGA. Only a verified\n"
+         "// producer registration permits interpreting the backing as UBWC."),
         ('!putNumber(source,"IOMFBMaxCompressedSizeInBytes",0)',
-         '!putNumber(source,"IOMFBMaxCompressedSizeInBytes",32u*1024u*1024u) ||\n'
+         '!putNumber(source,"IOMFBMaxCompressedSizeInBytes",64u*1024u*1024u) ||\n'
          '               !putNumber(source,"IOMFBCompressionSupport",1) ||\n'
          '               !putNumber(source,"IOMFBAsyncRGBCompressionSupport",0)'),
         ('extern "C" uint64_t native_legacy_surface_stride(OSObject *),native_legacy_surface_allocation(OSObject *);',
@@ -118,6 +129,12 @@ def main():
          'static inline bool nativeBgra(uint32_t format,uint32_t planes) {\n'
          '    return (format==0x42475241 && !planes) || (format==0x26424741 && planes<=1);\n'
          '}\n'
+         'extern "C" volatile int opd2404_dpu_wide_scanout __attribute__((weak_import));\n'
+         'static inline bool nativeDirectRgb(uint32_t format,uint32_t planes) {\n'
+         '    if (nativeBgra(format,planes)) return true;\n'
+         '    return !planes && (format==0x6c313072u || format==0x52476841u) &&\n'
+         '           (!&opd2404_dpu_wide_scanout || __atomic_load_n(&opd2404_dpu_wide_scanout,__ATOMIC_RELAXED)!=0);\n'
+         '}\n'
          'static inline uint64_t padSurfaceStride(OSObject *surface) {\n'
          '    if (!surface) return 0;\n'
          '    if (native_legacy_surface_format(surface)==0x26424741u && native_legacy_surface_planes(surface)==1u) {\n'
@@ -128,6 +145,8 @@ def main():
          '}'),
         ('uint64_t sourceStride=native_legacy_surface_stride(surface);',
          'uint64_t sourceStride=padSurfaceStride(surface);'),
+        ('static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}',
+         'static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || (format==0x6c313072u && !planes);}'),
     ):
         if display_source.count(previous) != 1:
             raise SystemExit(f"Review the upstream GOP display declaration: {previous}")
@@ -149,6 +168,14 @@ def main():
         flip = (DEVICE / "package/PadDpuScanout.inc").read_text()
         surface_copy = """        if (directCandidate) {
             const int slot = directSlot(surface, memory);
+            if (slot == -2 || (slot >= 0 && padSlotUbwc[slot].active &&
+                !padQuerySlotUbwc(slot, uint32_t(sourceStride), padFullGeom).active)) {
+                OSSafeReleaseNULL(source);
+                padDpuCount(padDpuPerf.rejects);
+                native_legacy_transfer_observed(kIOReturnBadArgument, request, 0);
+                finishTransfer(request, true);
+                return;
+            }
             if (slot >= 0) {
                 const uint64_t began = nowUs();
                 const unsigned cleanLen = padDirectCleanBytes(directSlots[slot].physical, source->getLength(), static_cast<unsigned>(sourceStride * height));
@@ -157,7 +184,8 @@ def main():
                 OSSafeReleaseNULL(padNextView);
                 padNextView = source;
                 countFormat(5);
-                padSubmit(request, slot, uint32_t(sourceStride));
+                const uint32_t sFmt = native_legacy_surface_format(surface);
+                padSubmit(request, slot, uint32_t(sourceStride), sFmt, padReadTransfer(surface, sFmt));
                 return;
             }
             OSSafeReleaseNULL(source);
@@ -217,24 +245,28 @@ def main():
             ("static constexpr unsigned kDirectSlots=4;",
              "static constexpr unsigned kDirectSlots=8;"),
             ("        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}",
-             """        const bool ubwcEnabled = __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) != 0;
+             """        // A live compressed producer must keep its layout across a policy toggle.
+        // The sysctl controls creation of new UBWC surfaces in the Metal driver.
         for (unsigned k = 0; k < kDirectSlots; ++k) {
             if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
                 const bool match = !&opd2404_ubwc_companion_matches ||
-                    (!ubwcEnabled ? !padSlotUbwc[k].active
-                                  : opd2404_ubwc_companion_matches(padSlotIosPa0[k], padSlotCompMem[k], padSlotUbwc[k].active));
+                    opd2404_ubwc_companion_matches(padSlotIosPa0[k], padSlotCompMem[k], padSlotUbwc[k].active);
                 if (match) { directSlots[k].used = directClock; return int(k); }
                 directSlots[k].used = 0;
             }
         }"""),
             ("if(int(k)==shownSlot || int(k)==pendingSlot)continue;",
-             "if(int(k)==shownSlot || int(k)==pendingSlot || int(k)==padShownSlot1 || int(k)==padPendingSlot1 || int(k)==padAllocSlot0)continue;"),
+             "if(padSlotPinned(int(k)))continue;"),
             ("        ++directClock;\n        int pick=-1;",
              "        __atomic_fetch_add(&opd2404_dpu_detach_stats[48],1u,__ATOMIC_RELAXED);\n        ++directClock;\n        int pick=-1;"),
             ("if(pick<0)return -1;",
              "if(pick<0){opd2404_dpu_detach_stats[49]=1;return -1;}"),
+            ("directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));",
+             "directPages=static_cast<uint64_t *>(IOMallocData(16384*sizeof(uint64_t)));"),
+            ("IOFreeData(directPages,8192*sizeof(uint64_t));",
+             "IOFreeData(directPages,16384*sizeof(uint64_t));"),
             ("if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}",
-             """if (memory->getLength() > 8192ull * 4096 || memory->prepare() != kIOReturnSuccess) {
+             """if (memory->getLength() > 16384ull * 4096 || memory->prepare() != kIOReturnSuccess) {
             opd2404_dpu_detach_stats[49] = 3; opd2404_dpu_detach_stats[50] = uint32_t(memory->getLength());
             native_legacy_direct[2] = native_legacy_direct[2] + 1; return -1;
         }
@@ -242,19 +274,28 @@ def main():
         const uint64_t iosPa0 = memory->getPhysicalSegment(0, &iosSeg0Len, kIOMemoryMapperNone);
         IOMemoryDescriptor *compMem = nullptr;
         PadUbwcScanInfo slotUbwc{};
-        if (ubwcEnabled && iosPa0 && &opd2404_retain_ubwc_companion &&
+        if (iosPa0 && &opd2404_retain_ubwc_companion &&
             opd2404_retain_ubwc_companion(iosPa0, &compMem, &slotUbwc.totalBytes,
                 &slotUbwc.pixelOffset, &slotUbwc.pixelPitch, &slotUbwc.flagPitch)) {
             if (compMem) {
-                if (compMem->getLength() <= 8192ull * 4096 && compMem->getLength() >= uint64_t(slotUbwc.totalBytes)) {
+                if (compMem->getLength() <= 16384ull * 4096 && compMem->getLength() >= uint64_t(slotUbwc.totalBytes)) {
                     slotUbwc.active = true;
                 } else {
                     compMem->complete();
                     OSSafeReleaseNULL(compMem);
+                    memory->complete();
+                    return -2;
                 }
             } else if (memory->getLength() >= uint64_t(slotUbwc.totalBytes)) {
                 slotUbwc.active = true;
+            } else {
+                memory->complete();
+                return -2;
             }
+        } else if (iosPa0 && &opd2404_query_ubwc_surface &&
+                   opd2404_query_ubwc_surface(iosPa0, nullptr, nullptr, nullptr, nullptr)) {
+            memory->complete();
+            return -2;
         }
         IOMemoryDescriptor *scanMem = compMem ? compMem : memory;
         if (compMem) memory->complete();"""),
@@ -267,7 +308,7 @@ def main():
             offset += length;
         }"""),
             ("if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}",
-             "if(!iova){opd2404_dpu_detach_stats[49]=ok?6u:5u;opd2404_dpu_detach_stats[50]=(count<<8)|uint32_t(pick&0xff);if(compMem){compMem->complete();OSSafeReleaseNULL(compMem);}else memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}"),
+             "if(!iova){opd2404_dpu_detach_stats[49]=ok?6u:5u;opd2404_dpu_detach_stats[50]=(count<<8)|uint32_t(pick&0xff);if(compMem){compMem->complete();OSSafeReleaseNULL(compMem);}else memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return slotUbwc.active ? -2 : -1;}"),
             ("slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);",
              "if (!native_ufs_dpu_map(unsigned(pick),nullptr,0)) { opd2404_dpu_detach_stats[49]=2; return -1; }\n            "
              "padSlotUncached[pick] = false; padSlotUbwc[pick] = {}; padSlotIosPa0[pick] = 0;\n            "
@@ -280,6 +321,9 @@ def main():
              "padSlotCompMem[pick] = compMem;\n        "
              "padSlotUbwc[pick] = slotUbwc;\n        "
              "padSlotIosPa0[pick] = iosPa0;\n        "
+             "padSlotMid[pick] = directPages[count / 2]; padSlotLast[pick] = directPages[count - 1];\n        "
+             "padSlotPages[pick] = count;\n        "
+             "padSlotMapping[pick] = __atomic_add_fetch(&padMappingSerial,1ull,__ATOMIC_RELAXED);\n        "
              "if (&opd2404_set_dpu_scanout_slot) opd2404_set_dpu_scanout_slot(unsigned(pick), iosPa0);\n        "
              "padSlotUncached[pick] = &opd2404_pages_uncached && opd2404_pages_uncached(directPages, count);"),
             ("    void startDirect() {", flip + "\n    void startDirect() {"),
@@ -293,6 +337,7 @@ def main():
         // A timer retry owns the same validated queue head and captured fence.
         // Wait before fetching surface geometry or acquiring scanout again.
         const bool retryFence = padReady && fenceFor == request && fenceSince;
+        if (padWbArmed) { padWbDeferredKick = true; padUpdateLiveDiag(6u); return; }
         if (!retryFence && padPresentNotDue(request)) { padUpdateLiveDiag(6u); return; }
         if (retryFence && !gpuWrote(request)) { transferred = true; padUpdateLiveDiag(7u); return; }"""),
             ("        if(!gpuBypass) {\n            if(!native_legacy_prepare_scanout())",
@@ -306,6 +351,8 @@ def main():
              """    void fenceTick() {
         if (padPending) return;
         if (!fenceFor || !fenceSince || !isValidated(fenceFor) || pendingSwapRequest() != fenceFor) {
+            padDeferredFence = nullptr;
+            padReleaseReservations();
             padEndGpuWait();
             fenceFor = nullptr; fenceSince = 0; fenceCaptured = false; fenceSlow = false;
             if (!gpuRequest && !latchRequest) {
@@ -431,9 +478,14 @@ def main():
              "    void publishOneLayer() {\n"
              "        const bool detach = padDetachEnabled();\n"
              "        OSDictionary *layers=OSDictionary::withCapacity(1);\n"
-             "        OSNumber *count=OSNumber::withNumber(detach ? 2ULL : 1ULL,32);\n"
+             "        OSNumber *count=OSNumber::withNumber(detach ? kPadLayers : 1ULL,32);\n"
              "        if(layers && count && layers->setObject(\"MaxNumLayers\",count))setProperty(\"IOMFBNumLayers\",layers);\n"
-             "        if(detach) setProperty(\"IOMFBDisableFlip\",kOSBooleanTrue);\n"
+             "        if(detach) {\n"
+             "            setProperty(\"IOMFBDisableFlip\", kOSBooleanTrue);\n"
+             "            setProperty(\"IOMFBYUVSupportKey\", kOSBooleanTrue);\n"
+             "            setProperty(\"IOMFBYUV420UnSupported\", kOSBooleanFalse);\n"
+             "            setProperty(\"IOMFBYUVPackedUnSupported\", kOSBooleanTrue);\n"
+             "        }\n"
              "        setProperty(\"SupportRelbufInfoCb\", 1ULL, 32);\n"
              "        OSSafeReleaseNULL(count);OSSafeReleaseNULL(layers);\n"
              "    }"),
@@ -501,14 +553,14 @@ def main():
              "            if(padExtractSwap(request,width,height,padValActive,padValScaled,&plan,&reason)) {\n"
              "                if(plan.blank) {\n"
              "                    reason=5;accepted=true;padAcceptedPlan=plan;padHaveAcceptedPlan=true;\n"
-             "                    padValActive[0]=padValActive[1]=false;\n"
-             "                    padValScaled[0]=padValScaled[1]=false;\n"
+             "                    padRememberValidated(plan);\n"
              "                } else {\n"
              "                    reason=4;bool layersOk=true;\n"
-             "                    for(unsigned l=0;l<2 && layersOk;++l) {\n"
+             "                    for(unsigned l=0;l<kPadLayers && layersOk;++l) {\n"
              "                        if(!plan.layers[l].active || !plan.layers[l].updated) continue;\n"
              "                        OSObject *ls=plan.layers[l].surface;\n"
              "                        if(!surface) surface=ls;\n"
+             "                        if(plan.layers[l].video.enabled()) continue;\n"
              "                        IOMemoryDescriptor *memory=native_legacy_surface_descriptor(ls);\n"
              "                        const uint32_t format=native_legacy_surface_format(ls),planes=native_legacy_surface_planes(ls);\n"
              "                        const uint64_t surfW=native_legacy_surface_width(ls),surfH=native_legacy_surface_height(ls);\n"
@@ -516,8 +568,8 @@ def main():
              "                        const PadScanGeom &g=plan.layers[l].geom;\n"
              "                        const uint32_t reqW=plan.singleFull?width:(g.sx+g.sw);\n"
              "                        const uint32_t reqH=plan.singleFull?height:(g.sy+g.sh);\n"
-             "                        const bool fmtOk=plan.singleFull?nativeScanoutFormat(format,planes):\n"
-             "                            (nativeBgra(format,planes) && stride<=0xffff && !(stride&3) && stride*reqH<=UINT32_MAX && memory && memory->getLength()<=8192ull*4096);\n"
+             "                        const bool fmtOk=plan.singleFull?(nativeScanoutFormat(format,planes) && (format!=0x6c313072u || (stride<=0xffff && !(stride&3) && memory && memory->getLength()<=16384ull*4096))):\n"
+             "                            (nativeDirectRgb(format,planes) && stride<=0xffff && !(stride&3) && stride*reqH<=UINT32_MAX && memory && memory->getLength()<=16384ull*4096);\n"
              "                        if(surfW>=reqW && surfH>=reqH && fmtOk &&\n"
              "                           memory && memory->metaCast(\"IOMemoryDescriptor\") &&\n"
              "                           native_legacy_surface_bounds(reqW,reqH,stride,alloc,memory->getLength())) {\n"
@@ -530,10 +582,7 @@ def main():
              "                    }\n"
              "                    if(layersOk) {\n"
              "                        reason=0;accepted=true;padAcceptedPlan=plan;padHaveAcceptedPlan=true;\n"
-             "                        for(unsigned l=0;l<2;++l) {\n"
-             "                            padValActive[l]=plan.layers[l].active;\n"
-             "                            padValScaled[l]=plan.layers[l].active && plan.layers[l].scaled;\n"
-             "                        }\n"
+             "                        padRememberValidated(plan);\n"
              "                        if(plan.singleFull) __atomic_fetch_add(&opd2404_dpu_detach_stats[0],1u,__ATOMIC_RELAXED);\n"
              "                        else if(plan.activeMask==3u) __atomic_fetch_add(&opd2404_dpu_detach_stats[32],1u,__ATOMIC_RELAXED);\n"
              "                        else __atomic_fetch_add(&opd2404_dpu_detach_stats[1],1u,__ATOMIC_RELAXED);\n"
@@ -572,7 +621,7 @@ def main():
             ("IOMemoryMap *source=memory->map(kIOMapAnywhere|kIOMapReadOnly|kIOMapCopybackCache);",
              "const bool dpuReady = padInitialize();\n"
              "        const bool directCandidate = dpuReady && padUseSlots &&\n"
-             "            nativeBgra(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)) &&\n"
+             "            nativeDirectRgb(native_legacy_surface_format(surface), native_legacy_surface_planes(surface)) &&\n"
              "            !padBlanked && sourceStride <= 0xffff && !(sourceStride & 3) &&\n"
              "            sourceStride * height <= UINT32_MAX;\n"
              "        opd2404_dpu_detach_stats[51] = (dpuReady?1u:0u) | (padUseSlots?2u:0u) | (directCandidate?4u:0u) | ((&native_ufs_dpu_state ? native_ufs_dpu_state : 0u) & 0xffff0000u) | ((uint32_t)(&native_ufs_dpu_state ? (native_ufs_dpu_state & 0xffu) : 0u) << 8);\n"
@@ -586,7 +635,8 @@ def main():
              blank_copy + "\n            directToBoot();\n            if(!native_legacy_fill_pixels"),
             ("        if(half) {\n            if(!native_legacy_prepare_scanout())",
              surface_copy + "\n        if(half) {\n            if(!native_legacy_prepare_scanout())"),
-            ("void free() override {stopVsync();", "void free() override {padStop();stopVsync();"),
+            ("    bool startDisplay(IOService *provider) {", "    bool startDisplay(IOService *provider) {\n        if(!padPreparePlans()) return false;"),
+            ("void free() override {stopVsync();", "void free() override {padStop();stopVsync();padFreePlans();"),
             ("void stop(IOService *provider) override {\n", "void stop(IOService *provider) override {\n        padStop();\n"),
         ):
             if display_source.count(anchor) != 1:
@@ -628,13 +678,16 @@ def main():
             raise SystemExit("Review the upstream display refresh entry points")
         display_source = display_source.replace(refresh,
             'unsigned requested=0; if (PE_get_default("opd2404-panel-120hz",&requested,sizeof(requested)) && requested==1) '
-            'return __atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE);\n    ' + refresh)
+            'return __atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE)==120u ? '
+            'unsigned(__atomic_load_n(&opd2404_panel_active_hz,__ATOMIC_ACQUIRE)) : 60u;\n    ' + refresh)
+        display_source = 'extern "C" int opd2404_panel_active_hz;\n' + display_source
+        display_source = display_source.replace('if(hz<=60 || hz>240)return true;', 'if(!hz || hz>240)return true;')
         display_source = display_source.replace(timing_hz,
             'unsigned hz=native_legacy_refresh_hz();if(!hz || hz>240)hz=60;')
         fixed = 'if(fixed || locked==1){words[2]=interval;words[3]=machTime;}'
         if display_source.count(fixed) != 1:
             raise SystemExit("Review the upstream maximum refresh interval")
-        # Neither DSI link varies its vertical period after the switch.
+        # Each published mode has a single fixed period on both DSI links.
         display_source = display_source.replace(fixed,
             'if(fixed || locked==1 || __atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE)==120)'
             '{words[2]=interval;words[3]=machTime;}')
@@ -678,6 +731,39 @@ def main():
         'setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess && ')
     display_out = TREE / "build/native-legacy-display"
     display_out.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("UNIXNU_PAD_DIRECT_UFS") == "1":
+        subprocess.run([sys.executable, DEVICE / "scripts/prepare_pad_dpu.py",
+                        display_out / "PadDpuPanelData.h"], check=True)
+        # Publish one preferred mode and separate selectable hardware timings.
+        # Use the macOS IOAV wire geometry for EDID. DSI/DSC porch values are
+        # expressed in link clocks and are consumed only by the board driver.
+        for old, new in (
+            ("    // No gamma hardware: the scanout is the surface as given. The family's get_gamma_table keeps answering unsupported.\n"
+             "    IOReturn setGammaTable(void *) override {return kIOReturnSuccess;}", ""),
+            ("    // No color matrix hardware either; the compositor's matrix is accepted, as the virtual-machine display accepts it.\n"
+             "    IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t) override {return kIOReturnSuccess;}", ""),
+            ('!putNumber(scaling,"RGBLayer_MaxScale",4)',
+             '!putNumber(scaling,"RGBLayer_MaxScale",4) || !putNumber(scaling,"YUVLayer_MinScaleFraction",4) || '
+             '!putNumber(scaling,"YUVLayer_MaxScale",4)'),
+            ('native_legacy_ioav_timing_colors(timing,timingColors);',
+             'native_legacy_ioav_timing_colors(timing,timingColors);\n'
+             '            if (!padPublishPanelTimings(timings,timingColors,timingData,width,height,hz)) break;'),
+            ('setProperty("PreferredTimingElements",timings)', 'padPublishPreferred(timing)'),
+            ('if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;',
+             'if(!colors->setObject(color) || !timingColors->setObject(color) || !padPublishColorElements(colors,timingColors) || !timings->setObject(timing))break;'),
+            ('if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||\n'
+             '               !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;',
+             'auto pQ16=[](uint32_t v){return uint32_t((uint64_t(v)*65536ull+25000ull)/50000ull);};\n'
+             '            if(!putPoint(chromaticity,"Red",pQ16(padPanelPrimaries[2]),pQ16(padPanelPrimaries[3])) ||\n'
+             '               !putPoint(chromaticity,"Green",pQ16(padPanelPrimaries[4]),pQ16(padPanelPrimaries[5])) ||\n'
+             '               !putPoint(chromaticity,"Blue",pQ16(padPanelPrimaries[6]),pQ16(padPanelPrimaries[7])) || !putNumber(white,"Gamma",144179))break;'),
+            ('if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;',
+             'if (IOReturn crc=padSelectColorId(colorID)) return crc;\n'
+             '        if (IOReturn rc=padSelectTimingId(timingID)) return rc;'),
+        ):
+            if display_source.count(old) != 1:
+                raise SystemExit("Review the IOAV panel timing contract: " + old)
+            display_source = display_source.replace(old, new)
     display_view = display_out / "NativeLegacyDisplay.cpp"
     display_view.write_text('extern "C" unsigned opd2404_display_queue_events[3];\n'
                             'extern "C" void opd2404_note_gop_power_on(void *);\n'
@@ -704,7 +790,7 @@ def main():
     # The component's optional trace interface contains no GPU implementation.
     trace_headers = DEVICE / "sources/UniXNU/drivers/Adreno740"
     previous = os.environ.get("CPLUS_INCLUDE_PATH")
-    include_paths = [str(driver_dir), str(trace_headers)]
+    include_paths = [str(driver_dir), str(trace_headers), str(DEVICE / "package")]
     if previous:
         include_paths.append(previous)
     os.environ["CPLUS_INCLUDE_PATH"] = os.pathsep.join(include_paths)
@@ -730,6 +816,10 @@ def main():
             namespace["compile_cpp"](DEVICE / "package/PadBoardClock.cpp", clock_obj, (
                 "-I", str(shared_power), f"-DPAD_RTC_REFERENCE={counter}u", f"-DPAD_RTC_OFFSET={offset}u"))
             provider_objects.append(clock_obj)
+            rpmh_vote_obj = namespace["OUT"] / "PadRpmhVote.o"
+            namespace["compile_cpp"](DEVICE / "package/PadRpmhVote.cpp", rpmh_vote_obj,
+                                     ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            provider_objects.append(rpmh_vote_obj)
             cpufreq_obj = namespace["OUT"] / "PadCpuFreq.o"
             namespace["compile_cpp"](DEVICE / "package/PadCpuFreq.cpp", cpufreq_obj, ("-I", str(shared_power)))
             provider_objects.append(cpufreq_obj)
@@ -792,6 +882,10 @@ def main():
             namespace["compile_cpp"](DEVICE / "package/PadHaptics.cpp", haptics, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
             fastrpc = namespace["OUT"] / "PadFastRpc.o"
             namespace["compile_cpp"](DEVICE / "package/PadFastRpc.cpp", fastrpc, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            dpu_power = namespace["OUT"] / "PadDpuPower.o"
+            namespace["compile_cpp"](DEVICE / "package/PadDpuPower.cpp", dpu_power,
+                                     ("-I", str(display_out), "-I", str(DEVICE / "package"), "-I", str(shared_power)))
+            provider_objects.append(dpu_power)
             dp_drv = namespace["OUT"] / "PadDp.o"
             namespace["compile_cpp"](DEVICE / "package/PadDp.cpp", dp_drv, ("-I", str(DEVICE / "package"), "-I", str(shared_power)))
             ext_disp_obj = namespace["OUT"] / "PadExternalDisplay.o"
@@ -1064,6 +1158,8 @@ __attribute__((weak,visibility("hidden"))) void native_gpu_trace_record(uint32_t
                   source_sha256={str(path.relative_to(TREE)): hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in tracked_sources},
                   archive=str(archive.relative_to(TREE)),
+                  dpu_inputs_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
+                    [*sorted((DEVICE / "package").glob("PadDpu*")), DEVICE / "scripts/prepare_pad_dpu.py"]},
                   physical_dpi=305, gop_geometry_source="PE_current_console at actual handoff",
                   cpu_present_supported=True, vendor_dpu_path_enabled=bool(provider_objects),
                   board_queue_source_sha256=hashlib.sha256(board_queue.read_bytes()).hexdigest(),

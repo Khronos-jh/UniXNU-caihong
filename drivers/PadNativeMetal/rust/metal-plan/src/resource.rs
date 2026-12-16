@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use crate::FxHashMap;
+use crate::{bloom512_insert, bloom512_may_contain, AtomicBloom128K, FxHashMap};
 
 use native_metal_schema::{
     visibility_flags, CoherencyMode, ImageLayout, NmFenceToken, NmGpuAddress,
@@ -314,6 +315,18 @@ pub struct ResourceLeaseSet {
     /// vertex/constant/texture buffer bindings across draws (handles up to 16 active buffers in O(1)).
     /// Cleared on `clear()` and `rollback_tx()` so rolled-back entries can never hit.
     recent: [((u64, u32), u32); 16],
+    /// True once any lease with `ACCESS_WRITE` was inserted since the last `clear()`.
+    has_any_write: bool,
+    /// 512-bit Bloom summary of written `token.id`s in this lease set (cleared on `clear()`).
+    write_bloom: [u64; 8],
+    /// Optional monotonic device-wide Bloom filter recording every `token.id` ever given an
+    /// `ACCESS_WRITE` lease, allowing lock-free negative checks on never-written uniform buffers.
+    global_write_filter: Option<Arc<AtomicBloom128K>>,
+    /// True once any inserted lease hit `global_import_filter` since the last `clear()`.
+    may_contain_imported: bool,
+    /// Optional monotonic device-wide Bloom filter recording every imported root BO and view
+    /// `token.id`, allowing 0-lock fast return in `nm_v2_batch_import_roots` for non-imported batches.
+    global_import_filter: Option<Arc<AtomicBloom128K>>,
 }
 
 impl ResourceLeaseSet {
@@ -325,6 +338,76 @@ impl ResourceLeaseSet {
             tx_entry_start: 0,
             tx_undo: Vec::with_capacity(undo_cap),
             recent: [((0, 0), 0); 16],
+            has_any_write: false,
+            write_bloom: [0u64; 8],
+            global_write_filter: None,
+            may_contain_imported: false,
+            global_import_filter: None,
+        }
+    }
+
+    #[inline]
+    pub fn set_global_write_filter(&mut self, filter: Option<Arc<AtomicBloom128K>>) {
+        self.global_write_filter = filter;
+    }
+
+    #[inline]
+    pub fn take_global_write_filter(&mut self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_write_filter.take()
+    }
+
+    #[inline]
+    pub fn clone_global_write_filter(&self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_write_filter.clone()
+    }
+
+    #[inline]
+    pub fn set_global_import_filter(&mut self, filter: Option<Arc<AtomicBloom128K>>) {
+        self.global_import_filter = filter;
+    }
+
+    #[inline]
+    pub fn take_global_import_filter(&mut self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_import_filter.take()
+    }
+
+    #[inline]
+    pub fn clone_global_import_filter(&self) -> Option<Arc<AtomicBloom128K>> {
+        self.global_import_filter.clone()
+    }
+
+    #[inline(always)]
+    pub fn may_have_imported(&self) -> bool {
+        self.may_contain_imported || (self.global_import_filter.is_none() && !self.entries.is_empty())
+    }
+
+    #[inline(always)]
+    fn note_import_token(&mut self, token_id: u64) {
+        if !self.may_contain_imported {
+            if let Some(ref f) = self.global_import_filter {
+                if f.may_contain(token_id) {
+                    self.may_contain_imported = true;
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub fn has_any_write(&self) -> bool {
+        self.has_any_write
+    }
+
+    #[inline(always)]
+    pub fn write_bloom_may_contain(&self, token_id: u64) -> bool {
+        self.has_any_write && bloom512_may_contain(&self.write_bloom, token_id)
+    }
+
+    #[inline(always)]
+    fn note_write_token(&mut self, token_id: u64) {
+        self.has_any_write = true;
+        bloom512_insert(&mut self.write_bloom, token_id);
+        if let Some(ref f) = self.global_write_filter {
+            f.insert(token_id);
         }
     }
 
@@ -390,6 +473,12 @@ impl ResourceLeaseSet {
                 (access_mask, true)
             }
         };
+        if is_new {
+            self.note_import_token(token.id);
+        }
+        if (access_mask & crate::sync::ACCESS_WRITE) != 0 {
+            self.note_write_token(token.id);
+        }
         self.record_recent(key, final_mask);
         is_new
     }
@@ -402,12 +491,38 @@ impl ResourceLeaseSet {
         if other.entries.is_empty() {
             return;
         }
+        if other.has_any_write && other.global_write_filter.is_none() {
+            if let Some(ref gf) = self.global_write_filter {
+                for &(tok, acc) in &other.entries {
+                    if (acc & crate::sync::ACCESS_WRITE) != 0 {
+                        gf.insert(tok.id);
+                    }
+                }
+            }
+        }
+        let mut other_may_imp = other.may_contain_imported;
+        if !other_may_imp && other.global_import_filter.is_none() {
+            if let Some(ref gif) = self.global_import_filter {
+                other_may_imp = other.entries.iter().any(|&(tok, _)| gif.may_contain(tok.id));
+            }
+        }
         if self.entries.is_empty() {
-            core::mem::swap(self, other);
+            core::mem::swap(&mut self.entries, &mut other.entries);
+            core::mem::swap(&mut self.index, &mut other.index);
+            core::mem::swap(&mut self.recent, &mut other.recent);
+            self.has_any_write = other.has_any_write;
+            self.write_bloom = other.write_bloom;
+            self.may_contain_imported = other_may_imp;
+            other.has_any_write = false;
+            other.write_bloom = [0u64; 8];
+            other.may_contain_imported = false;
             return;
         }
         if self.entries.len() < other.entries.len() {
-            core::mem::swap(self, other);
+            core::mem::swap(&mut self.entries, &mut other.entries);
+            core::mem::swap(&mut self.index, &mut other.index);
+            core::mem::swap(&mut self.has_any_write, &mut other.has_any_write);
+            core::mem::swap(&mut self.write_bloom, &mut other.write_bloom);
         }
         let needed = self.entries.len() + other.entries.len();
         self.reserve(needed, 0);
@@ -423,6 +538,15 @@ impl ResourceLeaseSet {
                     vac.insert(idx);
                 }
             }
+        }
+        if other.has_any_write {
+            self.has_any_write = true;
+            for i in 0..8 {
+                self.write_bloom[i] |= other.write_bloom[i];
+            }
+        }
+        if other_may_imp {
+            self.may_contain_imported = true;
         }
         self.recent = [((0, 0), 0); 16];
         other.clear();
@@ -454,9 +578,19 @@ impl ResourceLeaseSet {
                 let idx = self.entries.len() as u32;
                 self.entries.push((token, access_mask));
                 vac.insert(idx);
+                if !self.may_contain_imported {
+                    if let Some(ref f) = self.global_import_filter {
+                        if f.may_contain(token.id) {
+                            self.may_contain_imported = true;
+                        }
+                    }
+                }
                 access_mask
             }
         };
+        if (access_mask & crate::sync::ACCESS_WRITE) != 0 {
+            self.note_write_token(token.id);
+        }
         self.record_recent(key, final_mask);
     }
 
@@ -467,7 +601,7 @@ impl ResourceLeaseSet {
         self.entries.clear();
         if self.index.capacity() > 4096 && prev_len < 512 {
             self.index = FxHashMap::with_capacity_and_hasher(512, Default::default());
-        } else {
+        } else if !self.index.is_empty() {
             self.index.clear();
         }
         if self.entries.capacity() > 8192 && prev_len < 1024 {
@@ -477,6 +611,9 @@ impl ResourceLeaseSet {
         self.tx_entry_start = 0;
         self.tx_undo.clear();
         self.recent = [((0, 0), 0); 16];
+        self.has_any_write = false;
+        self.write_bloom = [0u64; 8];
+        self.may_contain_imported = false;
     }
 
     pub fn begin_tx(&mut self) {
@@ -515,6 +652,16 @@ impl ResourceLeaseSet {
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[inline]
+    pub fn contains_token(&self, token_id: u64, generation: u32) -> bool {
+        self.index.contains_key(&(token_id, generation))
+    }
+
+    #[inline]
+    pub fn contains_id_any_gen(&self, token_id: u64) -> bool {
+        self.entries.iter().any(|&(t, _)| t.id == token_id)
     }
 
     #[inline]
@@ -1105,6 +1252,164 @@ impl ResourceRegistry {
     /// ancestor `parent_token` chains in place, and increments `active_leases` in ONE pass over
     /// `self.resources` (eliminating the separate `pin_prepared_leases` HashMap pass). On any
     /// error mid-way, rolls back every incremented `active_leases` cleanly before returning `Err`.
+    /// Fused Phase-1 resolve + pin: validates liveness, `ACCESS_WRITE` permission, and
+    /// `active_leases` overflow, pins `active_leases += 1`, populates `resources`,
+    /// `res_index_by_id`, `pending_cache_prep`, and seeds `hazards` alias-domain cache in ONE
+    /// pass over the 336-byte `self.resources` table (eliminating the separate Phase-3
+    /// `prepare_and_pin_leases_in_place_with_scratch` DRAM-miss pass). Then expands and pins any
+    /// missing ancestor `parent_token`s. Returns `Ok(false)` (after full rollback) on an illegal
+    /// GPU write to a read-only resource.
+    pub fn resolve_and_pin_leases_with_scratch(
+        &mut self,
+        leases: &mut ResourceLeaseSet,
+        resources: &mut Vec<NmResourceDescriptor>,
+        res_index_by_id: &mut FxHashMap<(u64, u32), u32>,
+        pending_cache_prep: &mut Vec<(NmResourceDescriptor, u32)>,
+        hazards: &mut crate::sync::HazardTracker,
+        ancestors: &mut Vec<(NmResourceToken, u32)>,
+        mut meta: Option<&mut ResolvedBatchMeta>,
+    ) -> Result<bool, ResourceError> {
+        ancestors.clear();
+        let as_gen = self.address_space_generation;
+        let reg_id = self.registry_id;
+        let epoch = self.domain_epoch;
+        let orig_len = leases.entries.len();
+        if let Some(m) = meta.as_deref_mut() {
+            m.prepare(as_gen, reg_id, epoch, orig_len);
+        } else {
+            res_index_by_id.reserve(orig_len);
+        }
+        let mut pinned_orig = 0usize;
+        let mut ro_write_err = false;
+        let mut res_err: Option<ResourceError> = None;
+
+        for i in 0..orig_len {
+            let (token, access) = leases.entries[i];
+            match self.resources.get_mut(&token.id) {
+                None => res_err = Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != token || res.state != ResourceLifecycleState::Live {
+                        res_err = Some(ResourceError::ResourceNotLive(token));
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        res_err = Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        });
+                    } else if (access & crate::sync::ACCESS_WRITE) != 0
+                        && (res.descriptor.visibility.gpu_access_mask & crate::sync::ACCESS_WRITE) == 0
+                    {
+                        ro_write_err = true;
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        let desc = res.descriptor;
+                        let idx = resources.len() as u32;
+                        resources.push(desc);
+                        let dom = res.alias_domain;
+                        hazards.seed_alias_domain(reg_id, epoch, token, dom);
+                        if let Some(m) = meta.as_deref_mut() {
+                            if matches!(dom, AliasDomain::HeapUnrangedChild { .. })
+                                || matches!(dom, AliasDomain::HeapRange(r) if r.size == 0)
+                            {
+                                m.can_unlock = false;
+                            }
+                            let fh = res.barrier_hints()
+                                | if res.can_alias_buf() { 0x80u8 } else { 0u8 };
+                            m.alias_domains.push(dom);
+                            m.flags_hints.push(fh);
+                            m.descriptors.push(desc);
+                            m.index_by_tok.insert((token.id, token.generation), idx);
+                            if let Some(ubwc) = res.explicit_ubwc {
+                                m.explicit_ubwc.insert(token.id, ubwc);
+                            }
+                            if res.parent_token.is_some()
+                                && (access & crate::sync::ACCESS_WRITE) != 0
+                                && res.root_token != token
+                            {
+                                m.written_view_roots.push((token.id, res.root_token));
+                            }
+                        } else {
+                            res_index_by_id.insert((token.id, token.generation), idx);
+                        }
+                        let needs_clean = (desc.visibility.capability_flags
+                            & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                            != 0
+                            || desc.visibility.coherency_mode
+                                == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+                        if needs_clean || (access & crate::sync::ACCESS_WRITE) != 0 {
+                            pending_cache_prep.push((desc, access));
+                        }
+                        if let Some(parent) = res.parent_token {
+                            if parent != token {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                    } else {
+                        res_err = Some(ResourceError::QuotaExceeded("active_leases overflow"));
+                    }
+                }
+            }
+            if ro_write_err || res_err.is_some() {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return if let Some(e) = res_err { Err(e) } else { Ok(false) };
+            }
+            pinned_orig = i + 1;
+        }
+
+        let mut pinned_new_end = orig_len;
+        let mut anc_idx = 0usize;
+        let max_anc_visits = orig_len.saturating_mul(16).saturating_add(64);
+        while anc_idx < ancestors.len() && anc_idx < max_anc_visits {
+            let (anc, access) = ancestors[anc_idx];
+            anc_idx += 1;
+            if !leases.insert_no_tx_is_new(anc, access) {
+                continue;
+            }
+            let err = match self.resources.get_mut(&anc.id) {
+                None => Some(ResourceError::InvalidToken),
+                Some(res) => {
+                    if res.descriptor.token != anc || res.state != ResourceLifecycleState::Live {
+                        Some(ResourceError::ResourceNotLive(anc))
+                    } else if res.descriptor.gpu_addr.address_space_generation != as_gen {
+                        Some(ResourceError::StaleGeneration {
+                            expected: as_gen,
+                            got: res.descriptor.gpu_addr.address_space_generation,
+                        })
+                    } else if let Some(next_leases) = res.active_leases.checked_add(1) {
+                        res.active_leases = next_leases;
+                        if let Some(parent) = res.parent_token {
+                            if parent != anc {
+                                ancestors.push((parent, access));
+                            }
+                        }
+                        None
+                    } else {
+                        Some(ResourceError::QuotaExceeded("active_leases overflow"))
+                    }
+                }
+            };
+            if let Some(e) = err {
+                for &(tok, _) in &leases.entries[..pinned_orig] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                for &(tok, _) in &leases.entries[orig_len..pinned_new_end] {
+                    if let Some(r) = self.resources.get_mut(&tok.id) {
+                        r.active_leases = r.active_leases.saturating_sub(1);
+                    }
+                }
+                return Err(e);
+            }
+            pinned_new_end = leases.entries.len();
+        }
+        ancestors.clear();
+        Ok(true)
+    }
+
     pub fn prepare_and_pin_leases_in_place_with_scratch(
         &mut self,
         leases: &mut ResourceLeaseSet,
@@ -1551,6 +1856,281 @@ impl ResourceRegistry {
             cpu_access_mask: 3,
             gpu_access_mask: 3,
             capability_flags: flags,
+        }
+    }
+}
+
+impl ManagedResource {
+    #[inline]
+    pub fn can_alias_buf(&self) -> bool {
+        self.root_is_heap
+            || self.aliasable
+            || self.root_token.kind == ResourceKind::Buffer as u16
+            || self.descriptor.token.kind == ResourceKind::Buffer as u16
+    }
+
+    #[inline]
+    pub fn barrier_hints(&self) -> u8 {
+        let tok = self.descriptor.token;
+        let is_buf = tok.kind == ResourceKind::Buffer as u16
+            && self.root_token.kind == ResourceKind::Buffer as u16
+            && !self.root_is_heap
+            && !self.aliasable;
+        if is_buf {
+            4u8
+        } else {
+            let is_pure_tex = matches!(
+                tok.kind,
+                k if k == ResourceKind::Texture2D as u16
+                    || k == ResourceKind::TextureView as u16
+                    || k == ResourceKind::ExternalIoSurface as u16
+            ) && matches!(
+                self.root_token.kind,
+                k if k == ResourceKind::Texture2D as u16
+                    || k == ResourceKind::ExternalIoSurface as u16
+            ) && !self.root_is_heap
+                && !self.aliasable;
+            let mut h = 1u8;
+            if is_pure_tex {
+                h |= 32u8;
+            }
+            if self.descriptor.layout == native_metal_schema::ImageLayout::Ubwc4 as u16 {
+                h |= 2u8;
+            }
+            h
+        }
+    }
+}
+
+/// Compact SoA L1-resident snapshot of pinned leases captured under `d.inner` so
+/// `prepare_batch_impl` can run unlocked without touching the large `ResourceRegistry`.
+/// Keeping `alias_domains` and `flags_hints` separate from 104-byte `descriptors` cuts the hot
+/// alias/barrier-hint working set by ~3.5x (~8.4 KiB instead of ~45 KiB).
+#[derive(Debug, Default)]
+pub struct ResolvedBatchMeta {
+    pub as_gen: u64,
+    pub registry_id: u64,
+    pub domain_epoch: u64,
+    pub can_unlock: bool,
+    pub alias_domains: Vec<AliasDomain>,
+    /// Bits 0..=5: `barrier_hints`; bit 7 (`0x80`): `can_alias_buf`.
+    pub flags_hints: Vec<u8>,
+    pub descriptors: Vec<NmResourceDescriptor>,
+    pub index_by_tok: FxHashMap<(u64, u32), u32>,
+    pub explicit_ubwc: FxHashMap<u64, ExplicitUbwcMeta>,
+    pub written_view_roots: Vec<(u64, NmResourceToken)>,
+}
+
+impl ResolvedBatchMeta {
+    #[inline]
+    pub fn clear(&mut self) {
+        self.can_unlock = false;
+        self.alias_domains.clear();
+        self.flags_hints.clear();
+        self.descriptors.clear();
+        if !self.index_by_tok.is_empty() {
+            self.index_by_tok.clear();
+        }
+        if !self.explicit_ubwc.is_empty() {
+            self.explicit_ubwc.clear();
+        }
+        self.written_view_roots.clear();
+        if self.alias_domains.capacity() > 8192 {
+            self.alias_domains.shrink_to(2048);
+            self.flags_hints.shrink_to(2048);
+            self.descriptors.shrink_to(2048);
+        }
+        if self.written_view_roots.capacity() > 2048 {
+            self.written_view_roots.shrink_to(256);
+        }
+    }
+
+    #[inline]
+    pub fn prepare(&mut self, as_gen: u64, registry_id: u64, domain_epoch: u64, est_res: usize) {
+        self.as_gen = as_gen;
+        self.registry_id = registry_id;
+        self.domain_epoch = domain_epoch;
+        self.can_unlock = true;
+        self.alias_domains.clear();
+        self.flags_hints.clear();
+        self.descriptors.clear();
+        if self.alias_domains.capacity() < est_res {
+            self.alias_domains.reserve(est_res);
+            self.flags_hints.reserve(est_res);
+            self.descriptors.reserve(est_res);
+        }
+        if !self.index_by_tok.is_empty() {
+            self.index_by_tok.clear();
+        }
+        if self.index_by_tok.capacity() < est_res {
+            self.index_by_tok.reserve(est_res);
+        }
+        if !self.explicit_ubwc.is_empty() {
+            self.explicit_ubwc.clear();
+        }
+        self.written_view_roots.clear();
+    }
+
+    #[inline(always)]
+    pub fn lookup_idx(&self, tok: NmResourceToken) -> Option<u32> {
+        self.index_by_tok.get(&(tok.id, tok.generation)).copied()
+    }
+}
+
+/// Read-only view over either the live `ResourceRegistry` (locked) or a pinned per-batch
+/// `ResolvedBatchMeta` snapshot (unlocked). `Snap` is only used when `meta.can_unlock == true`
+/// (no `HeapUnrangedChild` and no zero-size `HeapRange`), so ancestor walks are unreachable.
+#[derive(Clone, Copy)]
+pub enum RegistryView<'a> {
+    Live(&'a ResourceRegistry),
+    Snap(&'a ResolvedBatchMeta),
+}
+
+impl<'a> RegistryView<'a> {
+    #[inline]
+    pub fn address_space_generation(self) -> u64 {
+        match self {
+            Self::Live(r) => r.address_space_generation(),
+            Self::Snap(m) => m.as_gen,
+        }
+    }
+
+    #[inline]
+    pub fn registry_id(self) -> u64 {
+        match self {
+            Self::Live(r) => r.registry_id(),
+            Self::Snap(m) => m.registry_id,
+        }
+    }
+
+    #[inline]
+    pub fn domain_epoch(self) -> u64 {
+        match self {
+            Self::Live(r) => r.domain_epoch(),
+            Self::Snap(m) => m.domain_epoch,
+        }
+    }
+
+    #[inline]
+    pub fn get_descriptor(self, tok: NmResourceToken) -> Result<NmResourceDescriptor, ResourceError> {
+        match self {
+            Self::Live(r) => r.get_live(tok).map(|m| m.descriptor),
+            Self::Snap(m) => m
+                .lookup_idx(tok)
+                .map(|idx| m.descriptors[idx as usize])
+                .ok_or(ResourceError::InvalidToken),
+        }
+    }
+
+    #[inline]
+    pub fn explicit_ubwc(self, token_id: u64) -> Option<ExplicitUbwcMeta> {
+        match self {
+            Self::Live(r) => r.explicit_ubwc(token_id),
+            Self::Snap(m) => {
+                if m.explicit_ubwc.is_empty() {
+                    None
+                } else {
+                    m.explicit_ubwc.get(&token_id).copied()
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn va_and_alias(self, tok: NmResourceToken) -> (u64, u64, bool) {
+        match self {
+            Self::Live(r) => r.get_live(tok).map_or((0, 0, true), |m| {
+                let va = m.descriptor.gpu_addr.va;
+                let sz = m.descriptor.gpu_addr.size_bytes;
+                (va, va.saturating_add(sz), m.can_alias_buf())
+            }),
+            Self::Snap(m) => m.lookup_idx(tok).map_or((0, 0, true), |idx| {
+                let d = &m.descriptors[idx as usize];
+                let va = d.gpu_addr.va;
+                let sz = d.gpu_addr.size_bytes;
+                (va, va.saturating_add(sz), (m.flags_hints[idx as usize] & 0x80) != 0)
+            }),
+        }
+    }
+
+    #[inline(always)]
+    pub fn barrier_hints(self, tok: NmResourceToken) -> u64 {
+        match self {
+            Self::Live(r) => r.get_live(tok).map_or(1u64, |m| m.barrier_hints() as u64),
+            Self::Snap(m) => m
+                .lookup_idx(tok)
+                .map_or(1u64, |idx| (m.flags_hints[idx as usize] & 0x7F) as u64),
+        }
+    }
+
+    #[inline(always)]
+    pub fn alias_domain_if_registered(self, tok: NmResourceToken) -> Option<AliasDomain> {
+        match self {
+            Self::Live(r) => r.alias_domain_if_registered(tok),
+            Self::Snap(m) => m.lookup_idx(tok).map(|idx| m.alias_domains[idx as usize]),
+        }
+    }
+
+    #[inline]
+    pub fn alias_domain(self, tok: NmResourceToken) -> AliasDomain {
+        self.alias_domain_if_registered(tok)
+            .unwrap_or(AliasDomain::WholeRoot(tok))
+    }
+
+    #[inline]
+    pub fn alias_domains_overlap(
+        self,
+        a: NmResourceToken,
+        da: AliasDomain,
+        b: NmResourceToken,
+        db: AliasDomain,
+    ) -> bool {
+        match self {
+            Self::Live(r) => r.alias_domains_overlap(a, da, b, db),
+            Self::Snap(_) => {
+                if a == b {
+                    return true;
+                }
+                match (da, db) {
+                    (AliasDomain::WholeRoot(ra), AliasDomain::WholeRoot(rb)) => ra == rb,
+                    (AliasDomain::WholeHeap(ha), AliasDomain::WholeHeap(hb)) => ha == hb,
+                    (AliasDomain::WholeHeap(h), AliasDomain::HeapRange(r))
+                    | (AliasDomain::HeapRange(r), AliasDomain::WholeHeap(h)) => h == r.heap_token,
+                    (AliasDomain::WholeRoot(root), AliasDomain::HeapRange(r))
+                    | (AliasDomain::HeapRange(r), AliasDomain::WholeRoot(root)) => {
+                        root == r.heap_token
+                    }
+                    (AliasDomain::HeapRange(ra), AliasDomain::HeapRange(rb)) => ra.overlaps(&rb),
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub fn resources_alias(self, a: NmResourceToken, b: NmResourceToken) -> bool {
+        match self {
+            Self::Live(r) => r.resources_alias(a, b),
+            Self::Snap(_) => {
+                if a == b {
+                    return true;
+                }
+                self.alias_domains_overlap(a, self.alias_domain(a), b, self.alias_domain(b))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn has_ancestor_with_heap_range(
+        self,
+        token: NmResourceToken,
+        heap_token: NmResourceToken,
+        offset: u64,
+        size: u64,
+    ) -> bool {
+        match self {
+            Self::Live(r) => r.has_ancestor_with_heap_range(token, heap_token, offset, size),
+            Self::Snap(_) => false,
         }
     }
 }

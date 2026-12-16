@@ -2181,17 +2181,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .filter(|b| b.token == ios_tok && b.is_imported)
             .map(|b| b.handle)
             .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-        let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
-        text[0..4].copy_from_slice(b"DPUQ");
-        let meta_req = NativeAdrenoAbiMetadata {
-            handle: ios_handle,
-            bytes: 4,
-            reserved: 0,
-            text,
-        };
-        self.transport
-            .call_tunnel(method::SET_METADATA, as_bytes(&meta_req), &mut [])
-            .map(|_| ())
+        self.send_scanout_link(ios_handle, None, [0; 4])
     }
 
     /// v348: Pair a host-imported swapchain IOSurface BO (`ios_tok`) with a WC UBWC 4.0 companion
@@ -2212,22 +2202,74 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             .filter(|b| b.token == ios_tok && b.is_imported)
             .map(|b| b.handle)
             .ok_or(XnuAdrenoError::InvalidBoHandle)?;
-        let comp_handle = self
-            .bos
-            .get(&comp_tok.id)
-            .filter(|b| b.token == comp_tok && b.is_imported)
-            .map(|b| b.handle)
-            .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+        self.send_scanout_link(
+            ios_handle,
+            Some(comp_tok),
+            [pixel_offset, pixel_pitch, flag_pitch, total_bytes],
+        )
+    }
+
+    /// Identify an IOSurface before a Metal root exists. The display needs
+    /// only the physical key of its first page. Pin it for the metadata
+    /// call without mapping an overlapping subrange into the GPU VM.
+    pub fn link_scanout_address(
+        &mut self,
+        address: u64,
+        companion: Option<NmResourceToken>,
+        layout: [u32; 4],
+    ) -> Result<(), XnuAdrenoError> {
+        let bytes = u64::from(ADRENO740_PAGE_BYTES);
+        if address == 0 || address % bytes != 0 || address.checked_add(bytes).is_none() {
+            return Err(XnuAdrenoError::InvalidArgument("scanout anchor"));
+        }
+        if self.params.flags & params_flags::HOST_IMPORT == 0 {
+            return Err(XnuAdrenoError::UnsupportedMethod(method::BO_IMPORT));
+        }
+        let mut reply = NativeAdrenoAbiBoAllocReply::default();
+        self.transport.call_tunnel(
+            method::BO_IMPORT,
+            as_bytes(&NativeAdrenoAbiBoImport { address, bytes }),
+            as_bytes_mut(&mut reply),
+        )?;
+        let result = self.send_scanout_link(reply.handle, companion, layout);
+        // There is no GPU reference or client resource token for this BO.
+        // A failed free still needs normal kernel-handle retirement.
+        let previous = self.last_failed_rollback_token.take();
+        self.cleanup_or_quarantine_alloc_bo(
+            native_metal_schema::ResourceKind::ExternalIoSurface as u16,
+            reply.handle,
+            None,
+            None,
+            None,
+        );
+        self.last_failed_rollback_token = previous;
+        result
+    }
+
+    fn send_scanout_link(
+        &mut self,
+        ios_handle: u64,
+        companion: Option<NmResourceToken>,
+        layout: [u32; 4],
+    ) -> Result<(), XnuAdrenoError> {
         let mut text = [0u8; NATIVE_ADRENO_ABI_METADATA_BYTES];
-        text[0..4].copy_from_slice(b"UBWC");
-        text[4..12].copy_from_slice(&comp_handle.to_le_bytes());
-        text[12..16].copy_from_slice(&pixel_offset.to_le_bytes());
-        text[16..20].copy_from_slice(&pixel_pitch.to_le_bytes());
-        text[20..24].copy_from_slice(&flag_pitch.to_le_bytes());
-        text[24..28].copy_from_slice(&total_bytes.to_le_bytes());
+        let bytes = if let Some(token) = companion {
+            let bo = self.bos.get(&token.id)
+                .filter(|b| b.token == token && b.is_imported)
+                .ok_or(XnuAdrenoError::InvalidBoHandle)?;
+            text[..4].copy_from_slice(b"UBWC");
+            text[4..12].copy_from_slice(&bo.handle.to_le_bytes());
+            for (word, value) in text[12..28].chunks_exact_mut(4).zip(layout) {
+                word.copy_from_slice(&value.to_le_bytes());
+            }
+            28
+        } else {
+            text[..4].copy_from_slice(b"DPUQ");
+            4
+        };
         let meta_req = NativeAdrenoAbiMetadata {
             handle: ios_handle,
-            bytes: 28,
+            bytes,
             reserved: 0,
             text,
         };
@@ -5142,6 +5184,28 @@ mod tests {
     use super::*;
     use crate::transport::MockXnuTransport;
     use native_metal_schema::{ImageLayout, PixelFormat, ResourceKind, ADRENO740_CHIP_ID};
+
+    #[test]
+    fn dpu_anchor_never_maps_and_releases_failed_queries() {
+        let mut b = XnuAdrenoBackend::new(MockXnuTransport::default(), 1).unwrap();
+        let free = b.free_iova_bytes();
+        let bos = b.transport().live_bo_count();
+        b.transport_mut().fail_method = Some(method::BO_MAP);
+        b.link_scanout_address(0x4000, None, [0; 4]).unwrap();
+        assert_eq!(b.transport().live_bo_count(), bos);
+        assert!(b.link_scanout_address(0x4001, None, [0; 4]).is_err());
+        b.transport_mut().fail_method = Some(method::SET_METADATA);
+        assert!(b.link_scanout_address(0x4000, None, [0; 4]).is_err());
+        assert_eq!(b.transport().live_bo_count(), bos);
+        b.transport_mut().fail_method = Some(method::BO_FREE);
+        b.link_scanout_address(0x4000, None, [0; 4]).unwrap();
+        assert_eq!(b.transport().live_bo_count(), bos+1);
+        assert!(b.take_last_failed_rollback_token().is_none());
+        b.transport_mut().fail_method = None;
+        b.retry_quarantined_raw_bos();
+        assert_eq!(b.transport().live_bo_count(), bos);
+        assert_eq!(b.free_iova_bytes(), free);
+    }
 
     #[test]
     fn xnu_backend_owned_coherent_vs_iosurface_host_import_cache_contract() {

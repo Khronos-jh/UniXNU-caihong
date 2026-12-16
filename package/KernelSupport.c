@@ -14,6 +14,7 @@
 #include <pexpert/pexpert.h>
 #if defined(XNU_PAD_DIRECT_UFS) && XNU_PAD_DIRECT_UFS
 #include <IOKit/IOPlatformExpert.h>
+#include <kern/kalloc.h>
 #include <sys/proc_internal.h>
 #include <sys/proc_private.h>
 #include <sys/sysctl.h>
@@ -823,14 +824,48 @@ pad_panel_hz SYSCTL_HANDLER_ARGS
     if (!opd2404_panel_set_hz) {
         return ENODEV;
     }
-    if (value != 0 && value != 60 && value != 120) {
+    if (value != 0 && value != 30 && value != 48 && value != 50 && value != 60 &&
+        value != 90 && value != 120 && value != 144) {
         return EINVAL;
     }
     int rc = opd2404_panel_set_hz(value);
     return rc == 0 ? 0 : EIO;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, pad_panel_hz, "I", "OPD2404 CSOT panel live VFP refresh rate (0=auto, 60, or 120 Hz)");
+    NULL, 0, pad_panel_hz, "I", "OPD2404 CSOT refresh (0=auto, 30/48/50/60/90/120/144 Hz)");
+
+extern int opd2404_panel_set_cabc(unsigned) __attribute__((weak_import));
+extern int opd2404_dpu_capture(unsigned, uint16_t *, unsigned, unsigned) __attribute__((weak_import));
+static int
+pad_panel_cabc SYSCTL_HANDLER_ARGS
+{
+    static int last;
+    int value = __atomic_load_n(&last, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc())) return EPERM;
+    if (value < 0 || value > 3) return EINVAL;
+    if (!opd2404_panel_set_cabc) return ENODEV;
+    if (opd2404_panel_set_cabc((unsigned)value)) return EIO;
+    __atomic_store_n(&last, value, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_panel_cabc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_panel_cabc, "I", "CSOT CABC (0 off, 1 UI, 2 still, 3 video)");
+
+static int
+pad_dpu_writeback SYSCTL_HANDLER_ARGS
+{
+    int value = 0;
+    int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc())) return EPERM;
+    if (value < 1 || value > 6) return EINVAL;
+    if (!opd2404_dpu_capture) return ENODEV;
+    return opd2404_dpu_capture((unsigned)value-1, NULL, 0, 0) ? EIO : 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_writeback, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_writeback, "I", "Verify one concurrent writeback (1 mixer, 2 DSPP, add 2 for trace or 4 for full-frame hashes)");
 
 static int
 pad_psci_status SYSCTL_HANDLER_ARGS
@@ -983,27 +1018,266 @@ SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_detach, CTLTYPE_STRING | CTLFLAG_RD | CTL
     NULL, 0, pad_dpu_detach_status, "A", "OPD2404 DPU direct-scanout detached layer and QSEED4 telemetry");
 
 extern int opd2404_dpu_regs_report(char *, size_t) __attribute__((weak_import));
+extern unsigned opd2404_dpu_power_report(char *, size_t) __attribute__((weak_import));
+extern unsigned opd2404_dpu_dump_report(char *, size_t) __attribute__((weak_import));
+extern volatile int opd2404_dpu_qos_enable __attribute__((weak_import));
+extern volatile int opd2404_dpu_dvfs_enable __attribute__((weak_import));
+extern volatile int opd2404_dpu_deep_sleep_enable __attribute__((weak_import));
+extern volatile int opd2404_dpu_mdp_override_khz __attribute__((weak_import));
+extern uint32_t opd2404_dpu_read_mdp_khz(void) __attribute__((weak_import));
+extern bool opd2404_dpu_set_mdp_khz(uint32_t) __attribute__((weak_import));
+extern int opd2404_dpu_cold_reset_run(void) __attribute__((weak_import));
+extern int opd2404_dpu_set_hsic_run(uint32_t) __attribute__((weak_import));
+extern int opd2404_dpu_set_dither_run(unsigned) __attribute__((weak_import));
+extern int opd2404_dpu_set_igc_run(unsigned) __attribute__((weak_import));
+extern int opd2404_dpu_set_gamut_run(unsigned) __attribute__((weak_import));
+extern int opd2404_dpu_set_dim_run(uint32_t) __attribute__((weak_import));
+static uint32_t pad_dpu_cur_dim = 0;
+volatile int opd2404_dpu_gc_override = 0;
+volatile int opd2404_dpu_wide_scanout = 1;
+static int pad_dpu_cur_hsic = 0;
+static int pad_dpu_cur_dither = 0;
+static int pad_dpu_cur_igc = 0;
+static int pad_dpu_cur_gamut = 0;
 
 static int
 pad_dpu_regs_status SYSCTL_HANDLER_ARGS
 {
-    char text[4096];
-    if (!opd2404_dpu_regs_report || !opd2404_dpu_regs_report(text, sizeof(text))) {
-        strlcpy(text, "unavailable\n", sizeof(text));
+    enum { capacity = 16384 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
+    if (!opd2404_dpu_regs_report || !opd2404_dpu_regs_report(text, capacity)) {
+        strlcpy(text, "unavailable\n", capacity);
     }
-    return SYSCTL_OUT(req, text, strlen(text) + 1);
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
 }
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_dpu_regs_status, "A", "OPD2404 DPU boot vs live hardware register dump");
 
 static int
+pad_dpu_power_status SYSCTL_HANDLER_ARGS
+{
+    enum { capacity = 4096 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
+    if (!opd2404_dpu_power_report || !opd2404_dpu_power_report(text, capacity)) {
+        strlcpy(text, "unavailable\n", capacity);
+    }
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_power, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_power_status, "A", "OPD2404 DPU power, clock, VBIF and QoS status");
+
+static int
+pad_dpu_dump_status SYSCTL_HANDLER_ARGS
+{
+    enum { capacity = 65536 };
+    char *text = kalloc_data(capacity, Z_WAITOK | Z_ZERO);
+    if (!text) return ENOMEM;
+    if (!opd2404_dpu_dump_report || !opd2404_dpu_dump_report(text, capacity)) {
+        strlcpy(text, "unavailable\n", capacity);
+    }
+    int error = SYSCTL_OUT(req, text, strlen(text) + 1);
+    kfree_data(text, capacity);
+    return error;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_dump, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_dump_status, "A", "OPD2404 guarded DPU/DISPCC/DSI/PHY/VBIF/cmd-db register dump");
+
+static int
+pad_dpu_qos_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_dpu_qos_enable) return ENODEV;
+    int val = __atomic_load_n(&opd2404_dpu_qos_enable, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    __atomic_store_n(&opd2404_dpu_qos_enable, val ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_qos, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_qos_sysctl, "I", "OPD2404 DPU stock-FDT VBIF/SSPP/WB QoS programming enable (0/1)");
+
+static int
+pad_dpu_dvfs_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_dpu_dvfs_enable) return ENODEV;
+    int val = __atomic_load_n(&opd2404_dpu_dvfs_enable, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    __atomic_store_n(&opd2404_dpu_dvfs_enable, val ? 1 : 0, __ATOMIC_RELEASE);
+    if (!val && opd2404_dpu_set_mdp_khz) (void)opd2404_dpu_set_mdp_khz(514000u);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_dvfs, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_dvfs_sysctl, "I", "OPD2404 DPU automatic MDP DVFS enable (0/1)");
+
+static int
+pad_dpu_mdp_khz_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_dpu_mdp_override_khz) return ENODEV;
+    int val = opd2404_dpu_read_mdp_khz ? (int)opd2404_dpu_read_mdp_khz() : 0;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val < 0 || val > 600000) return EINVAL;
+    __atomic_store_n(&opd2404_dpu_mdp_override_khz, val, __ATOMIC_RELEASE);
+    if (val > 0 && opd2404_dpu_set_mdp_khz) {
+        if (!opd2404_dpu_set_mdp_khz((uint32_t)val)) return EIO;
+    }
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_mdp_khz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_mdp_khz_sysctl, "I", "OPD2404 DPU MDP core clock in kHz (read=live, write=override, 0=auto)");
+
+static int
+pad_dpu_deep_sleep_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (!&opd2404_dpu_deep_sleep_enable) return ENODEV;
+    int val = __atomic_load_n(&opd2404_dpu_deep_sleep_enable, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    __atomic_store_n(&opd2404_dpu_deep_sleep_enable, val ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_deep_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_deep_sleep_sysctl, "I", "OPD2404 DPU MDSS_CORE_GDSC + DSI PHY deep sleep collapse enable (0/1)");
+
+static int
+pad_dpu_cold_reset_sysctl SYSCTL_HANDLER_ARGS
+{
+    int val = 0;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val != 1) return EINVAL;
+    if (!opd2404_dpu_cold_reset_run) return ENODEV;
+    return opd2404_dpu_cold_reset_run() ? EIO : 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_cold_reset, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_cold_reset_sysctl, "I", "OPD2404 DPU trigger full GDSC+PHY+panel cold reset cycle (write 1)");
+
+static int
+pad_dpu_gc_override_sysctl SYSCTL_HANDLER_ARGS
+{
+    int val = __atomic_load_n(&opd2404_dpu_gc_override, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    __atomic_store_n(&opd2404_dpu_gc_override, val ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_gc_override, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_gc_override_sysctl, "I", "OPD2404 DPU allow overriding active firmware DSPP GC LUT (0/1)");
+
+static int
+pad_dpu_wide_scanout_sysctl SYSCTL_HANDLER_ARGS
+{
+    int val = __atomic_load_n(&opd2404_dpu_wide_scanout, __ATOMIC_ACQUIRE);
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    __atomic_store_n(&opd2404_dpu_wide_scanout, val ? 1 : 0, __ATOMIC_RELEASE);
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_wide_scanout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_wide_scanout_sysctl, "I", "OPD2404 DPU zero-copy 10-bit (l10r) and FP16 (RGhA) direct scanout (0/1)");
+
+static int
+pad_dpu_hsic_sysctl SYSCTL_HANDLER_ARGS
+{
+    int val = pad_dpu_cur_hsic;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (!opd2404_dpu_set_hsic_run) return ENODEV;
+    if (opd2404_dpu_set_hsic_run((uint32_t)val)) return EIO;
+    pad_dpu_cur_hsic = val;
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_hsic, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_hsic_sysctl, "I", "OPD2404 DSPP PA HSIC packed signed bytes (hue|sat<<8|val<<16|cont<<24)");
+
+static int
+pad_dpu_dither_sysctl SYSCTL_HANDLER_ARGS
+{
+    int val = pad_dpu_cur_dither;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val < 0 || val > 3) return EINVAL;
+    if (!opd2404_dpu_set_dither_run) return ENODEV;
+    if (opd2404_dpu_set_dither_run((unsigned)val)) return EIO;
+    pad_dpu_cur_dither = val;
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_dither, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_dither_sysctl, "I", "OPD2404 DSPP+PP dither mode (0=off, 1=spatial, 2=temporal, 3=luma)");
+
+static int
+pad_dpu_igc_sysctl SYSCTL_HANDLER_ARGS
+{
+    int val = pad_dpu_cur_igc;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val < 0 || val > 2) return EINVAL;
+    if (!opd2404_dpu_set_igc_run) return ENODEV;
+    if (opd2404_dpu_set_igc_run((unsigned)val)) return EIO;
+    pad_dpu_cur_igc = val;
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_igc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_igc_sysctl, "I", "OPD2404 DSPP IGC v4.0 LUTDMA mode (0=off, 1=identity, 2=gamma2)");
+
+static int
+pad_dpu_gamut_sysctl SYSCTL_HANDLER_ARGS
+{
+    int val = pad_dpu_cur_gamut;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (val < 0 || val > 2) return EINVAL;
+    if (!opd2404_dpu_set_gamut_run) return ENODEV;
+    if (opd2404_dpu_set_gamut_run((unsigned)val)) return EIO;
+    pad_dpu_cur_gamut = val;
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_gamut, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_gamut_sysctl, "I", "OPD2404 DSPP 3D Gamut v4.3 LUTDMA mode (0=off, 1=identity 17^3, 2=warm 75% B 17^3)");
+
+static int
+pad_dpu_dim_sysctl SYSCTL_HANDLER_ARGS
+{
+    uint32_t val = pad_dpu_cur_dim;
+    int error = sysctl_handle_int(oidp, &val, 0, req);
+    if (error || !req->newptr) return error;
+    if (proc_suser(current_proc()) != 0) return EPERM;
+    if (!opd2404_dpu_set_dim_run) return ENODEV;
+    if (opd2404_dpu_set_dim_run(val)) return EIO;
+    pad_dpu_cur_dim = val;
+    return 0;
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_dim, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_dim_sysctl, "IU", "DPU LM dim overlay ARGB");
+
+extern bool opd2404_dpu_ubwc_ready(void) __attribute__((weak_import));
+static int
 pad_dpu_ubwc_scanout_sysctl SYSCTL_HANDLER_ARGS
 {
     int requested = 0, changed = 0;
-    int active = __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED);
+    const bool ready = opd2404_dpu_ubwc_ready && opd2404_dpu_ubwc_ready();
+    int active = ready ? __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) : 0;
     const int error = sysctl_io_number(req, active, sizeof(active), &requested, &changed);
     if (error || !changed) return error;
     if (requested < 0 || requested > 2) return EINVAL;
+    if (requested && !ready) return ENOTSUP;
     __atomic_store_n(&opd2404_dpu_ubwc_scanout, requested, __ATOMIC_RELAXED);
     return 0;
 }
@@ -1060,6 +1334,24 @@ pad_set_boolean(int *mode, struct sysctl_req *req)
 int opd2404_dpu_overlap_mode = 1;
 int opd2404_dpu_shared_clean = 0;
 int opd2404_dpu_skip_gpu_clean = 1;
+int opd2404_dpu_reuse_layout = 1;
+int opd2404_dpu_concurrent_wb = 1;
+
+static int
+pad_dpu_concurrent_wb SYSCTL_HANDLER_ARGS
+{
+    return pad_set_boolean(&opd2404_dpu_concurrent_wb,req);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_concurrent_wb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_concurrent_wb, "I", "Allow scanout to advance during DCWB hardware waits");
+
+static int
+pad_dpu_reuse_layout SYSCTL_HANDLER_ARGS
+{
+    return pad_set_boolean(&opd2404_dpu_reuse_layout,req);
+}
+SYSCTL_PROC(_hw, OID_AUTO, opd2404_dpu_reuse_layout, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, pad_dpu_reuse_layout, "I", "Reuse a latched DPU layout on address-only flips");
 
 static int
 pad_dpu_skip_gpu_clean SYSCTL_HANDLER_ARGS

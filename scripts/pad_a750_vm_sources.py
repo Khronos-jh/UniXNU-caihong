@@ -116,5 +116,21 @@ static unsigned kindOf(const NativeAdrenoMemory *memory,unsigned permissions)"""
     scoped_old = "        ++visited;\n        if(m.memory->publishForDevice(0,m.memory->bytes(),true,distrust_write_combined_,NativeAdrenoPhaseSubmit))return fail(ArmSmmu4KIoError);"
     if scoped_old in vm_text:
         vm_edits[scoped_old] = "        ++visited;\n        " + submit
+    # The common stall decoder has no DRAM callback on this board. Limit
+    # diagnostic reads to an existing wired, owned system BO in this VM.
+    # Never use a physical alias of an imported client IOSurface.
+    if "static bool dramWord(" in vm_text:
+        vm_edits["    if(!native_adreno_dram_read32)return false;"] = """    if (!native_adreno_dram_read32) {
+        if (!memory.system() || memory.imported() || !value || (offset & 3) ||
+            offset>=memory.bytes() || memory.bytes()-offset<4) return false;
+        uint64_t pa=0;
+        size_t run=0;
+        if (!physicalAt(memory,offset,&pa,&run) || run<4 || !kernelDram(pa)) return false;
+        const uintptr_t alias=phystokv(pa);
+        if (!alias || (alias&3)) return false;
+        *value=*reinterpret_cast<const volatile uint32_t *>(alias);
+        return true;
+    }"""
+        page_header += 'extern "C" uintptr_t phystokv(uint64_t);\n'
     vm = compile_view(vm_src, vm_edits, page_header)
     return [smmu_memory, context, adreno / "NativeAdrenoSmmuContext.cpp", vm]

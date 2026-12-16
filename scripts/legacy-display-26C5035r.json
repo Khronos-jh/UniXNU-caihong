@@ -1969,7 +1969,10 @@
   "setDigitalOutMode": 291,
   "getDigitalModeBlock": 333,
   "setAPIPowerState": 345,
+  "getGammaTable": 306,
   "setGammaTable": 307,
+  "getDisplayMatrix": 308,
+  "setDisplayMatrix": 309,
   "setColorRemapMode": 312,
   "getColorRemapMode": 313,
   "swapSetColorMatrix": 343
@@ -2001,7 +2004,10 @@
   "setDigitalOutMode": "IOReturn setDigitalOutMode(uint32_t,uint32_t)",
   "getDigitalModeBlock": "IOReturn getDigitalModeBlock(task_t,uint32_t,uint32_t,const uint64_t *,uint32_t,uint8_t *,size_t) const",
   "setAPIPowerState": "IOReturn setAPIPowerState(unsigned long,IOService *)",
+  "getGammaTable": "IOReturn getGammaTable(void *)",
   "setGammaTable": "IOReturn setGammaTable(void *)",
+  "getDisplayMatrix": "IOReturn getDisplayMatrix(uint32_t,void *) const",
+  "setDisplayMatrix": "IOReturn setDisplayMatrix(uint32_t,const void *)",
   "setColorRemapMode": "IOReturn setColorRemapMode(uint32_t)",
   "getColorRemapMode": "IOReturn getColorRemapMode(uint32_t *)",
   "swapSetColorMatrix": "IOReturn swapSetColorMatrix(void *,uint32_t,uint32_t)"
@@ -2016,6 +2022,12 @@
   "_native_legacy_surface_width": "0xfffffe000aee275c",
   "_native_legacy_surface_height": "0xfffffe000aee2768",
   "_native_legacy_surface_stride": "0xfffffe000aee2780",
+  "_pad_surface_plane_offset": "0xfffffe000aee28dc",
+  "_pad_surface_plane_size": "0xfffffe000aee29a8",
+  "_pad_surface_plane_width": "0xfffffe000aee2a74",
+  "_pad_surface_plane_height": "0xfffffe000aee2b40",
+  "_pad_surface_plane_element": "0xfffffe000aee2e70",
+  "_pad_surface_copy_value": "0xfffffe000aee8898",
   "_native_legacy_surface_plane_stride": "0xfffffe000aee2da4",
   "_native_legacy_surface_format": "0xfffffe000aee2744",
   "_native_legacy_surface_planes": "0xfffffe000aee27b0",
@@ -2215,17 +2227,17 @@
    "opaque305_100043",
    "Ev"
   ],
-  "opaque306": [
-   "opaque306_116180",
-   "Ev"
+  "getGammaTable": [
+   "opaque306_185042",
+   "EPv"
   ],
-  "opaque308": [
-   "opaque308_170013",
-   "Ev"
+  "getDisplayMatrix": [
+   "opaque308_163872",
+   "EjPv"
   ],
-  "opaque309": [
-   "opaque309_261311",
-   "Ev"
+  "setDisplayMatrix": [
+   "opaque309_255734",
+   "EjPKv"
   ],
   "opaque310": [
    "opaque310_109357",

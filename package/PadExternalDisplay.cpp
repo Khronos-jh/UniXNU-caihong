@@ -11,6 +11,7 @@
 #include "OriginalLegacyFramebufferABI.h"
 #include "NativeHalfCodes.h"
 #include "PadDp.h"
+#include "PadDpuSurface.h"
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOInterruptEventSource.h>
@@ -67,8 +68,13 @@ OSObject *native_legacy_ioav_color(uint32_t standardType, uint32_t depth, uint32
 // Board DPU SMMU, GPU fences, page attributes, and INTF_0 VSync IRQ
 uint32_t native_ufs_dpu_map(unsigned slot, const uint64_t *pages, unsigned count) __attribute__((weak_import));
 extern volatile uint32_t native_ufs_dpu_state __attribute__((weak_import));
+bool opd2404_surface_fences(const PadDpuSurface *, unsigned, uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));
 bool native_adreno_fences(uint32_t *submitted, uint32_t *retired) __attribute__((weak_import));
 bool opd2404_pages_uncached(const uint64_t *pages, unsigned count) __attribute__((weak_import));
+bool opd2404_query_ubwc_surface(uint64_t physical, uint32_t *outTotalBytes,
+    uint32_t *outPixelOffset, uint32_t *outPixelPitch, uint32_t *outFlagPitch) __attribute__((weak_import));
+extern volatile int opd2404_dpu_wide_scanout __attribute__((weak_import));
+extern int opd2404_dpu_ubwc_scanout __attribute__((weak_import));
 
 typedef void (*PadExtVblankCb)(uint64_t absTime, uint64_t contTime, void *ctx);
 void opd2404_ext_vblank_register(PadExtVblankCb cb, void *ctx) __attribute__((weak_import));
@@ -98,7 +104,7 @@ constexpr unsigned kExtSmmuSlotBase   = 8;
 constexpr unsigned kExtDirectSlots    = 3;  // slots 8, 9, 10 for zero-copy compositor IOSurfaces
 constexpr unsigned kExtScratchSlot    = 11; // slot 11 for solid-black / RGhA conversion scratch
 constexpr unsigned kExtMaxModes       = 16;
-constexpr unsigned kExtMaxPages       = 8192; // 32 MiB in 4 KiB pages
+constexpr unsigned kExtMaxPages       = 16384; // 64 MiB in 4 KiB pages
 
 volatile uint32_t gExtStats[12]; // [0]=conn [1]=w [2]=h [3]=hz [4]=timingId [5]=valOk [6]=valRej [7]=rejReason [8]=flips [9]=retires [10]=vsync [11]=hotplugs
 
@@ -106,8 +112,17 @@ inline bool extIsBgra(uint32_t format, uint32_t planes) {
     return (format == 0x42475241u && planes == 0u) || (format == 0x26424741u && planes <= 1u);
 }
 
+inline bool extIsTen(uint32_t format, uint32_t planes) {
+    return (format == 0x6c313072u && planes == 0u);
+}
+
 inline bool extIsHalf(uint32_t format, uint32_t planes) {
     return (format == 0x52476841u && planes == 0u);
+}
+
+inline bool extWideDirectEnabled() {
+    return !&opd2404_dpu_wide_scanout ||
+           __atomic_load_n(&opd2404_dpu_wide_scanout, __ATOMIC_RELAXED) != 0;
 }
 
 inline uint64_t extSurfaceStride(OSObject *surface) {
@@ -181,6 +196,7 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         uint32_t iova;
         uint64_t used;
         bool uncached;
+        PadDpuSurface target;
     };
     struct SwapInfo {
         uint32_t swapID;
@@ -454,6 +470,7 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         slot.memory   = memory;
         slot.iova     = iova;
         slot.used     = directClock;
+        slot.target = {pageList[0],pageList[count/2],pageList[count-1],iova,uint32_t(count)};
         slot.uncached = (&opd2404_pages_uncached != nullptr) && opd2404_pages_uncached(pageList, count);
         return pick;
     }
@@ -741,7 +758,19 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
             return true;
         }
         uint32_t submitted = 0, retired = 0;
-        const bool known = native_adreno_fences(&submitted, &retired);
+        bool known = false;
+        if (!fenceCaptured && &opd2404_surface_fences) {
+            OSObject *surface = nullptr;
+            memcpy(&surface, reinterpret_cast<const uint8_t *>(request) + kRequestSurfaces, sizeof(surface));
+            for (const auto &slot : directSlots) {
+                if (!surface || slot.surface != surface || !slot.memory ||
+                    slot.memory != native_legacy_surface_descriptor(surface)) continue;
+                uint32_t status = 0;
+                known = opd2404_surface_fences(&slot.target, 1, &submitted, &retired, &status);
+                break;
+            }
+        }
+        if (!known) known = native_adreno_fences(&submitted, &retired);
         if (known && !fenceCaptured) {
             fenceTarget = submitted;
             fenceCaptured = true;
@@ -753,12 +782,10 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         if (!fenceSince) fenceSince = mach_absolute_time();
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - fenceSince, &ns);
-        if (ns >= 250000000ull) {
-            // Do not stall indefinitely on a non-advancing fence
-            fenceFor = nullptr;
-            return true;
-        }
-        if (fenceTimer) fenceTimer->setTimeoutUS(200);
+        // Back off on a slow producer. An expired timer is not evidence
+        // of completion. Keep the last known-good slot pinned until the
+        // producer retires or the IOMFB family cancels this request.
+        if (fenceTimer) fenceTimer->setTimeoutUS(ns >= 250000000ull ? 8000 : 200);
         return false;
     }
 
@@ -778,8 +805,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         absolutetime_to_nanoseconds(mach_absolute_time() - latchStart, &ns);
         const bool pending = opd2404_dp_dpu_flush_pending();
         const uint32_t curFc = opd2404_dp_dpu_frame_count();
-        if (pending && curFc == latchFrameCount && ns < 50000000ull) {
-            if (latchTimer) latchTimer->setTimeoutUS(1000);
+        if (connected && (pending || curFc == latchFrameCount)) {
+            if (latchTimer) latchTimer->setTimeoutUS(ns >= 50000000ull ? 8000 : 1000);
             return;
         }
         if (latchTimer) latchTimer->cancelTimeout();
@@ -837,16 +864,27 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
         const uint64_t srcStride = extSurfaceStride(surface);
         const uint64_t allocBytes = native_legacy_surface_allocation(surface);
         const bool isHalf = extIsHalf(fmt, planes);
+        const bool isTen = extIsTen(fmt, planes);
+        const bool allowDirect = extIsBgra(fmt, planes) || ((isTen || isHalf) && extWideDirectEnabled());
 
-        if (!isHalf) {
+        if (allowDirect) {
             const int slotIdx = mapDirectSlot(surface, memory);
             if (slotIdx >= 0) {
                 DirectSlot &s = directSlots[slotIdx];
+                bool useUbwc = false;
+                uint32_t uTotal = 0u, uOff = 0u, uPitch = 0u, uFlag = 0u;
+                if (extIsBgra(fmt, planes) && s.target.first &&
+                    &opd2404_dpu_ubwc_scanout && __atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) != 0 &&
+                    &opd2404_query_ubwc_surface &&
+                    opd2404_query_ubwc_surface(s.target.first, &uTotal, &uOff, &uPitch, &uFlag) &&
+                    uTotal > 0u && uTotal <= s.target.pages * 4096u && uPitch == srcStride) {
+                    useUbwc = true;
+                }
                 // Clean D-cache for cached CPU-written surfaces so DPU DMA4 reads coherent pixels
                 if (!s.uncached) {
                     IOMemoryMap *view = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
                     if (view && view->getVirtualAddress()) {
-                        const uint64_t cleanBytes = srcStride * activeHeight;
+                        const uint64_t cleanBytes = useUbwc ? uTotal : (srcStride * activeHeight);
                         const unsigned n = static_cast<unsigned>(cleanBytes <= view->getLength() ? cleanBytes : view->getLength());
                         clean_dcache64(static_cast<addr64_t>(view->getVirtualAddress()), n, 0);
                     }
@@ -857,7 +895,8 @@ class PadExternalDisplay : public IOMobileFramebufferLegacy {
                 latchRequest = request;
                 latchStart = mach_absolute_time();
                 latchFrameCount = opd2404_dp_dpu_frame_count();
-                opd2404_dp_dpu_flip(s.iova, static_cast<uint32_t>(srcStride), activeWidth, activeHeight, false);
+                opd2404_dp_dpu_flip_ex(s.iova, static_cast<uint32_t>(srcStride), activeWidth, activeHeight,
+                                       false, fmt, 0u, useUbwc, uOff, uFlag);
                 __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
                 if (latchTimer) latchTimer->setTimeoutUS(2000);
                 return;
@@ -1316,7 +1355,7 @@ public:
                     const uint64_t stride = extSurfaceStride(surface);
                     if (native_legacy_surface_width(surface) >= width &&
                         native_legacy_surface_height(surface) >= height &&
-                        (extIsBgra(fmt, planes) || extIsHalf(fmt, planes)) &&
+                        (extIsBgra(fmt, planes) || extIsTen(fmt, planes) || extIsHalf(fmt, planes)) &&
                         memory && memory->metaCast("IOMemoryDescriptor") &&
                         native_legacy_surface_bounds(width, height, stride,
                                                      native_legacy_surface_allocation(surface),
@@ -1477,14 +1516,21 @@ public:
     IOReturn setFrameInfoNotificationState(void *, bool) override { return kIOReturnSuccess; }
     IOReturn notifyCrcReady(uint32_t) override { return kIOReturnSuccess; }
     IOReturn setDisplayDevice(uint32_t) override { return kIOReturnSuccess; }
-    IOReturn setGammaTable(void *) override { return kIOReturnSuccess; }
+    // DSPP0..3 belong to CTL0. Never report a successful external
+    // transform by writing the internal panel's color controls.
+    IOReturn getGammaTable(void *) override { return kIOReturnUnsupported; }
+    IOReturn setGammaTable(void *) override { return kIOReturnUnsupported; }
+    IOReturn getDisplayMatrix(uint32_t, void *) const override { return kIOReturnUnsupported; }
+    IOReturn setDisplayMatrix(uint32_t, const void *) override { return kIOReturnUnsupported; }
     IOReturn setColorRemapMode(uint32_t mode) override { colorRemapMode = mode; return kIOReturnSuccess; }
     IOReturn getColorRemapMode(uint32_t *mode) override {
         if (!mode) return kIOReturnBadArgument;
         *mode = colorRemapMode;
         return kIOReturnSuccess;
     }
-    IOReturn swapSetColorMatrix(void *, uint32_t, uint32_t) override { return kIOReturnSuccess; }
+    IOReturn swapSetColorMatrix(void *m, uint32_t, uint32_t) override {
+        return m ? kIOReturnUnsupported : kIOReturnSuccess;
+    }
 
 #define LEAF(n) __attribute__((noreturn, noinline)) void opaque##n() override { padExtBackendGuard(n, this, __builtin_return_address(0)); }
     NATIVE_LEGACY_LEAVES(LEAF)

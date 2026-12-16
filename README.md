@@ -8,7 +8,7 @@
 
 - **零 Vulkan 原生 Adreno 750 Metal V2 栈（NativeMetal Route 3）**：基于上游 `UniXNU/NativeMetal` 构建纯 `AIR → NIR → IR3` 与 `PM4` 渲染管线（零 Vulkan / Turnip / `metal2vulkan` 依赖，通过 arm64e PAC 审计），原生支持 Adreno 750（`0x43051401`）硬件 VSC Tile Binning、GMEM/SYSMEM 与 UBWC 4.0、PM4 FastSync 精简屏障、双提交环 / BO 池 / Slab 分配、`PassCache`、`SubmitManifestFlex`、`LargeStackWorker`、RW 主机一致导入校验及跨进程 `IOSurfaceSharedEvent`。
 - **完整 Apple Metal 性能叠层（`MTL_HUD_ENABLED=1`）全链路打通**：用户态 `NativeAdrenoMetalV2` 向 `FramePacing.framework` 上报命令缓冲区完整生命周期（仅在非 `WindowServer` 且开启指标时生效，空闲零开销）；内核侧修复 `IOMobileFramebuffer` `FrameInfo` 通道协商（`supportedFrameInfo` `*mask = 0` + 覆写 `finfoSupportIOSharedQueue() -> false`），使 `FrameInfo` 与 `RelbufInfo` 按 1:1 投递，`SkyLight` / `QuartzCore` 正常回调 `didPresentAtTime:`，原生 Metal HUD 实时显示准确 `FPS`、`GPU ms` 与 `Frame Interval` 双曲线波形。
-- **120 Hz 双层硬件合成、DPU 同步与低延迟触控**：双 DSI `3000×2120@120 Hz` DPU 硬件扫描输出支持动态 VFP 刷新率切换（`hw.opd2404_panel_hz`：60 / 120 Hz）、8 槽 DPU SMMU 窗口、双层硬件合成、`TimedPresent` / `relbuf` 释放通知与硬件 VBlank 节拍对齐，消除触控黑屏/卡顿与画面撕裂波纹。
+- **内屏扫描与硬件合成**。双 DSI 面板分辨率为 `3000×2120`，默认 120 Hz。支持 30、48、50、60、90、120、144 Hz 七档原机时序，八个扫描映射槽，BGRA、NV12 和 P010 缩放，以及按表面等待 GPU 写入和显示释放。四个分片各有 VIG 和 DMA 两条取数通路，可按覆盖范围分配最多四个图层。见[内屏与 NativeMetal 的实机记录](docs/caihong-dpu.md)。
 - **CPU / DDR / LLCC 调频与内核调度优化**：SM8650 4 域 CPU EPSS + L3 DVFS（`PadCpuFreq.cpp`，P/Prime 核稳定 2.96–3.30 GHz、L3 2.04 GHz）配合 **DDR/LLCC 动态带宽投票**（`lvl=9/9`, `16.5 GB/s`）、真实 CCIDX 缓存上报（L1I/L1D 64 KB、L2 12 MB）、Adreno 750 GPU DCVS（稳态 903 MHz）、`sched_clutch` / `conn_tg` 调度增强，以及默认关闭后台 `tailspind` ktrace 采样（`opd2404-ktrace-bg=1` 可按需开启）。
 - **零拷贝流水线 UFS 4.0 DMA**：直连 UFS 4.0 启用零拷贝流水线一致 DMA 并加固并发写入、超时与诊断保护，完整支持双系统共存与在线 APFS 数据持久化。
 - **原生 6 扬声器音频、44 路温控与充电旁路**：ADSP `adsp_apps` GPR + AudioReach Secondary TDM 直驱 6 颗 AW88261 功放接入 CoreAudio；全量 44 路 SM8650 TSENS v2 传感器接入 `AppleSMCSensorDispatcher`；`PadPmicGlink` 支持满电及高负载高温（SoC ≥ 72 °C 且电量 ≥ 90%）充电旁路（保持壁插直供 VSYS、将电池 FCC 降至 0 μA 降低机身发热）。
@@ -36,7 +36,7 @@
 | --- | --- | --- |
 | 启动、CPU 与内存 | 主线实机直启 macOS 桌面并可正常重启回 Android。原生 16 KiB 页（`hw.pagesize=16384`），8 核（2×A520 + 2×A720-low + 1×X4 + 3×A720-high）4 域 EPSS + L3 DVFS（2.96–3.30 GHz）+ DDR/LLCC 动态投票（`16.5 GB/s`），真实 CCIDX 缓存上报，可用物理内存 14.33 GiB。 | 系统深度休眠与唤醒（`sleep-disabled = 1`）。 |
 | UFS 4.0 与 APFS | 300 GiB 直连 UFS LUN 0（1 GiB Boot FAT + 17 GiB Verified System + 282 GiB 可写 APFS Data，无 RAM disk），零拷贝流水线一致 UFS DMA 已启用，原生系统卷挂载、APFS 数据持久化与双系统共存已实机验证。 | 极端意外断电长期持久性。 |
-| 屏幕与 Adreno 750 | 双 DSI `3000×2120@120 Hz` DPU 双层硬件合成、动态 VFP 刷新率切换、硬件 VBlank、`FrameInfo`/`RelbufInfo` 1:1 投递与双 KTZ8866 11-bit 背光均已验证；零 Vulkan `NativeMetal V2`（`v206`）已通过赛博朋克 2077、原神（含完整 Metal HUD）、Geekbench Metal 8/8 与 `llama.cpp` 全套验收。 | 更多第三方专业 Metal 软件与复杂着色器边缘特性。 |
+| 屏幕与 Adreno 750 | 双 DSI `3000×2120@120 Hz` DPU 分片合成、七档时序切换、DSC 恢复、DSPP 颜色变换、双路并发回写、硬件 VBlank、`FrameInfo`/`RelbufInfo` 1:1 投递与双 KTZ8866 11-bit 背光已在内屏专项场景验证。零 Vulkan `NativeMetal V2`（`v206`）已通过赛博朋克 2077、原神（含完整 Metal HUD）、Geekbench Metal 8/8 与 `llama.cpp` 全套验收。 | 更多第三方专业 Metal 软件与复杂着色器边缘特性。 |
 | 触摸、手写笔、键盘与按键 | Novatek 面板触控与手写笔（已消除触控黑屏与卡顿延迟）、SPMI 电源键及音量加/减键、官方磁吸 Pogo 键盘（含亮度键与原生 Apple MT2 触控板手势）均已实机验证。 | 极端多指与更多第三方应用手势细节。 |
 | WCN7850 Wi-Fi | PCIe0 + 128 MiB DMA + MHI mission mode 及异常重训练/看门狗加固就绪，`en0` 支持 WPA2-PSK/CCMP 联网、DHCP、SSH 与双向传输。 | 系统设置图形界面切网、热点与休眠后重连。 |
 | 蓝牙与键盘双模 | 原装 `bluetoothd` + `BlueTool` 驱动 WCN7850 UART 蓝牙，Classic BR/EDR 与 BLE SMP 绑定可跨重启保持；`unixnu-coverd` 实现官方键盘有线 Pogo <-> 无线 BLE 自动双模切换。 | 蓝牙音频（A2DP/HFP）与更多 BLE 外设。 |
@@ -51,7 +51,7 @@
 - [board.toml](board.toml)、[porting.toml](porting.toml)、[feeds.toml](feeds.toml)：板级配置（Format 2）、结构化移植记录与上游组件源定义；本地机器路径通过被忽略的 `local.toml` 覆盖（模板见 [local.toml.example](local.toml.example)）。
 - [configs/](configs/)、[dts/](dts/)：macOS 27.3 原生 16 KiB 内核配置（`opd2404_macos_defconfig`）与板级设备树（`opd2404.dts`）。
 - [firmware/](firmware/)：Project Mu / UEFI `caihongPkg` 引导平台源码与 DarwinBoot / 内存窗口补丁。
-- [package/](package/)：纯内核侧板级驱动源码，涵盖 Adreno 750 KMD 与 DCVS（`PadA750*.inc`）、CPU 4 域 EPSS + L3 + DDR/LLCC 调频（`PadCpuFreq.cpp`）、DPU 120 Hz 双层扫描输出与 VBlank（`PadDpu*.inc`）、PMIC GLINK 充电与旁路（`PadPmicGlink.cpp`）、直连 UFS 4.0 存储、WCN7850 Wi-Fi/蓝牙、6 扬声器 AudioReach/AW88261、44 路 TSENS 温控、KTZ8866 背光、触控/手写笔与 Pogo 键盘触控板。
+- [package/](package/)：纯内核侧板级驱动源码，涵盖 Adreno 750 KMD 与 DCVS（`PadA750*.inc`）、CPU 4 域 EPSS + L3 + DDR/LLCC 调频（`PadCpuFreq.cpp`）、DPU 多层扫描输出、VBlank、DSC、颜色和回写（`PadDpu*`）、PMIC GLINK 充电与旁路（`PadPmicGlink.cpp`）、直连 UFS 4.0 存储、WCN7850 Wi-Fi/蓝牙、6 扬声器 AudioReach/AW88261、44 路 TSENS 温控、KTZ8866 背光、触控/手写笔与 Pogo 键盘触控板。
 - [patches/](patches/)：面向 XNU 内核与共享组件的增量补丁序列（`patches/xnu/series` 与 `patches/xnu/edge-series`）。
 - [drivers/PadNativeMetal/](drivers/PadNativeMetal/)：零 Vulkan 原生 Adreno 750 Metal V2 前端插件（`air-to-nir`、`pm4-a740`、`metal-plan`、`backend-xnu-adreno`、`native-metal-v2-ffi` 与 `NativeAdrenoMetalV2.mm`），以独立只读 GPU addon 挂载加载。
 - [scripts/](scripts/)、[toolchain/](toolchain/)、[tools/](tools/)：Linux 跨平台 arm64e 内核/驱动构建脚本、双模启动打包与远端部署脚本（`build_pad_storage_kernel.py`、`build_pad_native_metal_r3.py`、`stage_pad_dualmode.py`、`pad_remote_boot.py` 等）。

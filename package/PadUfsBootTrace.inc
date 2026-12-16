@@ -6,6 +6,7 @@
 #include <sys/msgbuf.h>
 #include "PadGunyahWatchdog.h"
 #include "PadQualcommScm.h"
+#include "PadA750Progress.h"
 
 extern "C" struct msgbuf *msgbufp;
 extern "C" volatile uint32_t native_legacy_stage __attribute__((weak_import));
@@ -62,6 +63,8 @@ static uint32_t padWatchdogGpuStallTicks = 0;
 static uint32_t padWatchdogGpuLockTicks = 0;
 static uint32_t padWatchdogGpuLastDone = 0;
 static uint32_t padWatchdogGpuLastSub = 0;
+extern "C" PadA750Progress opd2404_gpu_progress __attribute__((weak_import));
+static uint32_t padWatchdogGpuProgress, padWatchdogGpuBusySamples;
 static uint32_t padWatchdogBarkAttached = 0;
 static uint32_t padWatchdogBarkCore = 0;
 static uint64_t padWatchdogBarkRouter = 0;
@@ -562,6 +565,7 @@ static constexpr uint32_t kPadPanicSector = kPadTraceBlocks - 1;
 static constexpr uint32_t kPadGpuHangSector = kPadPanicSector - 1;
 static constexpr uint32_t kPadFrameFirst = 231;
 static constexpr uint32_t kPadDesktopFrameFirst = kPadFrameFirst - (kPadGpuHangSector - kPadFrameFirst);
+static constexpr uint32_t kPadDpuSector = kPadDesktopFrameFirst - 1;
 static constexpr size_t kPadFrameBlockBytes = 4096 - 48;
 static constexpr size_t kPadFrameBufferBytes = (kPadGpuHangSector - kPadFrameFirst) * 4096;
 static constexpr size_t kPadFrameCapacity = (kPadGpuHangSector - kPadFrameFirst) * kPadFrameBlockBytes;
@@ -920,6 +924,14 @@ static size_t padAppendGpuAndWdtDiag(char *dst, size_t cap)
             opd2404_flip_stats[3], opd2404_flip_stats[4]);
     }
 #if defined(XNU_PAD_A750_GRAPHICS)
+    uint32_t sequence=0,issued=0,retired=0;
+    if (&opd2404_gpu_progress && opd2404_gpu_progress.read(sequence,issued,retired)) {
+        padAppendFmt(dst,cap,used,
+            "OPD2404 GPU scheduler: checks=%u sampled=%u fences=%u:%u lock_ticks=%u busy_samples=%u\n",
+            sequence,__atomic_load_n(&padWatchdogGpuProgress,__ATOMIC_RELAXED),issued,retired,
+            __atomic_load_n(&padWatchdogGpuLockTicks,__ATOMIC_RELAXED),
+            __atomic_load_n(&padWatchdogGpuBusySamples,__ATOMIC_RELAXED));
+    }
     padAppendFmt(dst, cap, used,
         "OPD2404 A750: temp=%d peak_mhz=%u busy=%u ifpc=%u paused=%u pwrclk=%#x hfi=%u smmu_gf=%u reset_in_prog=%u\n",
         __atomic_load_n(&padDcvsTemperature, __ATOMIC_RELAXED),
@@ -958,6 +970,12 @@ static size_t padAppendGpuAndWdtDiag(char *dst, size_t cap)
 }
 
 #if defined(XNU_PAD_A750_GRAPHICS)
+extern "C" uint64_t opd2404_stall_job[12] __attribute__((weak_import));
+extern "C" volatile uint32_t native_adreno_stall[] __attribute__((weak_import));
+extern "C" volatile uint32_t native_adreno_stall_ring[10] __attribute__((weak_import));
+extern "C" volatile uint32_t native_adreno_stall_mem[59] __attribute__((weak_import));
+extern "C" volatile uint32_t native_adreno_stall_find[14] __attribute__((weak_import));
+extern "C" volatile uint32_t native_adreno_stall_capture_status __attribute__((weak_import));
 static void padWriteGpuHangTrace(uint32_t completed)
 {
     const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
@@ -978,6 +996,51 @@ static void padWriteGpuHangTrace(uint32_t completed)
         seq, static_cast<unsigned long long>(uptimeMs), completed);
     if (used < sizeof(sample.text)) {
         used += padAppendGpuAndWdtDiag(sample.text + used, sizeof(sample.text) - used);
+    }
+    if (&opd2404_stall_job && opd2404_stall_job[0]) {
+        static constexpr const char *fields[]={"fence","stranded","pid","ws","age_us","ring","queue",
+            "ib_bytes","buffers","writes","replays","context"};
+        padAppendFmt(sample.text,sizeof(sample.text),used,"GPU job:");
+        for (unsigned i=0;i<12;++i)
+            padAppendFmt(sample.text,sizeof(sample.text),used," %s=%llu",fields[i],
+                static_cast<unsigned long long>(opd2404_stall_job[i]));
+        padAppendFmt(sample.text,sizeof(sample.text),used,"\n");
+    }
+    // Use the scheduler's pre-reset snapshot only. No new GPU accesses
+    // while the hardware is wedged. The reserved record is token-bound.
+    if (&native_adreno_stall_capture_status && !native_adreno_stall_capture_status) {
+        padAppendFmt(sample.text,sizeof(sample.text),used,
+            "GPU source: fence=%u ifpc=%u gx=%u busy=%#x shadow=%u scratch2=%u\n",
+            padStallSource.fence,padStallSource.ifpc,padStallSource.valid,
+            padStallSource.busy,padStallSource.shadow,padStallSource.scratch);
+        auto words=[&](const char *label,const volatile uint32_t *p,unsigned count) {
+            if (!p) return;
+            padAppendFmt(sample.text,sizeof(sample.text),used,"GPU %s:",label);
+            for (unsigned i=0;i<count;++i)
+                padAppendFmt(sample.text,sizeof(sample.text),used," %08x",p[i]);
+            padAppendFmt(sample.text,sizeof(sample.text),used,"\n");
+        };
+        words("CP",native_adreno_stall,2+NativeAdrenoRingStallWords);
+        words("ring",native_adreno_stall_ring,10);
+        words("IB",native_adreno_stall_mem,59);
+        words("branch",native_adreno_stall_find,14);
+        // Snap the executing ring, not just the last submitted IB. BV can
+        // already be inside the epilogue while BR's RPTR is block-aligned.
+        if (&native_adreno_stall && padA750GpuBuffers[1].cpu && padA750GpuBuffers[2].cpu) {
+            const auto *rb=static_cast<const volatile uint32_t *>(padA750GpuBuffers[1].cpu);
+            const unsigned mask=unsigned(padA750GpuExtents[1].bytes/4)-1;
+            const unsigned start=(native_adreno_stall[10]-32)&mask;
+            uint64_t begin=0,end=0;
+            const uint32_t state=padA750CpRing.timeline(completed,&begin,&end);
+            const auto *f=static_cast<const volatile uint32_t *>(padA750GpuBuffers[2].cpu);
+            padAppendFmt(sample.text,sizeof(sample.text),used,
+                "GPU timeline: br=%u bv=%u state=%u begin=%llu end=%llu start=%u\n",
+                f[1],f[3],state,static_cast<unsigned long long>(begin),static_cast<unsigned long long>(end),start);
+            padAppendFmt(sample.text,sizeof(sample.text),used,"GPU RB:");
+            for (unsigned i=0;i<96;++i)
+                padAppendFmt(sample.text,sizeof(sample.text),used," %08x",rb[(start+i)&mask]);
+            padAppendFmt(sample.text,sizeof(sample.text),used,"\n");
+        }
     }
     sample.textBytes = static_cast<uint32_t>(strnlen(sample.text, sizeof(sample.text)));
     (void)hostWrite4k(0, padTraceFirst + kPadGpuHangSector, 1, &sample, true);
@@ -1559,6 +1622,28 @@ static void padCopyBootMessages(PadBootTraceSample *sample, uint64_t elapsedMs)
     }
 }
 
+// Last completed display transaction step. This sector is separate from
+// the panic and GPU hang records. Only explicitly traced operations call
+// this routine, serialized on the display workloop.
+extern "C" void native_ufs_dpu_step(unsigned step, unsigned hz, unsigned frame, unsigned line,
+                                    unsigned pending, unsigned irq, unsigned fsr)
+{
+    const uint64_t token = __atomic_load_n(&padTraceToken, __ATOMIC_ACQUIRE);
+    if (!token || !padTraceFirst || !gHost.ready || gHostPanic || gSlotCount<2) return;
+    static PadBootTraceSample sample;
+    memset(&sample,0,sizeof(sample));
+    memcpy(sample.magic,"PADBTDPU",8);
+    sample.token=token;
+    sample.sequence=kPadDpuSector;
+    sample.displayStage=step;
+    sample.ufsStep=native_ufs_root_step;
+    snprintf(sample.text,sizeof(sample.text),
+             "step=%u hz=%u frame=%u line=%u pending=%#x irq=%#x fsr=%#x\n",
+             step,hz,frame,line,pending,irq,fsr);
+    sample.textBytes=uint32_t(strlen(sample.text));
+    (void)hostWrite4k(0,padTraceFirst+kPadDpuSector,1,&sample,true);
+}
+
 static bool padSampleBootTrace(PadBootTraceSample *sample, uint32_t sequence, uint64_t elapsedMs = 0)
 {
     sample->sequence = sequence;
@@ -1794,16 +1879,20 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
     const uint64_t cpu0Cnt = (&armcpu_wdt_cpu0_cnt) ? __atomic_load_n(&armcpu_wdt_cpu0_cnt, __ATOMIC_ACQUIRE) : 0ULL;
     const uint64_t cpu0AgeMs = (freq && cpu0Cnt && now >= cpu0Cnt) ? ((now - cpu0Cnt) * 1000ULL / freq) : 0ULL;
     uint32_t gpuSub = 0, gpuDone = 0;
+    const char *source="unavailable";
 #if defined(XNU_PAD_A750_GRAPHICS)
     if (__atomic_load_n(&padA750GraphicsReady, __ATOMIC_ACQUIRE)) {
-        (void)native_adreno_fences(&gpuSub, &gpuDone);
+        uint32_t sequence=0;
+        if (native_adreno_fences(&gpuSub,&gpuDone)) source="hardware";
+        else if (&opd2404_gpu_progress && opd2404_gpu_progress.read(sequence,gpuSub,gpuDone))
+            source="scheduler";
     }
 #endif
     return static_cast<unsigned>(snprintf(out, cap,
         "enabled=%u pmic_wdt=%d(apid=%d,own=%d,ts=%02x:%02x,init=%u/%u/%02x/%02x/%02x/%02x:%02x,cur=%u/%u/%02x/%02x,ie=%02x,rt=%02x,lat=%02x,psh=%02x:%02x,pets=%u,err=%u) "
         "sdi=%d(fn=%llx,res=%llx) bark_irq=%u bark_core=%u bark_router=%llx timer_wdt=%u cpu0_chk=%u cpu0_age_ms=%llu "
         "dload_scm=%d imem=%x->%x tcsr=%x->%x(rc=%d) refreshes=%u wdtd_ext=%u wdtd_dis=%u wdtd_age_ms=%llu "
-        "gpu_fence=%u:%u gpu_stall_ticks=%u gpu_lock_ticks=%u arm_left_ms=%llu force=%d boot_stage=%d\n",
+        "gpu_fence=%u:%u gpu_source=%s gpu_stall_ticks=%u gpu_lock_ticks=%u gpu_busy_samples=%u gpu_checks=%u arm_left_ms=%llu force=%d boot_stage=%d\n",
         PadGunyahWatchdog::enabled() ? 1u : 0u,
         __atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE),
         gPmicWdtApid, gPmicWdtOwner, gPmicWdtType, gPmicWdtSubtype,
@@ -1830,9 +1919,11 @@ extern "C" unsigned opd2404_watchdog_report(char *out, size_t cap)
         __atomic_load_n(&opd2404_watchdog_extend_count, __ATOMIC_RELAXED),
         __atomic_load_n(&opd2404_watchdog_disable_count, __ATOMIC_RELAXED),
         static_cast<unsigned long long>(extAgeMs),
-        gpuSub, gpuDone,
+        gpuSub, gpuDone, source,
         __atomic_load_n(&padWatchdogGpuStallTicks, __ATOMIC_RELAXED),
         __atomic_load_n(&padWatchdogGpuLockTicks, __ATOMIC_RELAXED),
+        __atomic_load_n(&padWatchdogGpuBusySamples, __ATOMIC_RELAXED),
+        __atomic_load_n(&padWatchdogGpuProgress, __ATOMIC_RELAXED),
         static_cast<unsigned long long>(armLeftMs),
         __atomic_load_n(&opd2404_watchdog_force_freeze, __ATOMIC_RELAXED),
         __atomic_load_n(&opd2404_watchdog_boot_stage, __ATOMIC_RELAXED)));
@@ -2044,16 +2135,25 @@ static void padRefreshBootWatchdog(void *, wait_result_t)
                     padWatchdogDumpAndReset("gpu-irq-storm", sub, done, 0);
                     break;
                 }
-                if (!fenceValid && detail[2] == 1u) {
-                    // g.lock held across consecutive 4s ticks (e.g. hangcheck/restart wedged)
-                    const uint32_t lockTicks = __atomic_add_fetch(&padWatchdogGpuLockTicks, 1u, __ATOMIC_RELAXED);
-                    if (lockTicks >= 4u) { // 4 * 4s = 16s wedged GPU lock
-                        padWatchdogDumpAndReset("gpu-lock-wedged-16s", padWatchdogGpuLastSub, padWatchdogGpuLastDone, 0);
-                        break;
-                    }
-                } else {
-                    __atomic_store_n(&padWatchdogGpuLockTicks, 0u, __ATOMIC_RELAXED);
-                    if (fenceValid && sub != done) {
+                const bool busy=!fenceValid && detail[2]==1u;
+                uint32_t seen=__atomic_load_n(&padWatchdogGpuProgress,__ATOMIC_RELAXED);
+                uint32_t issued=0,retired=0;
+                const bool fresh=&opd2404_gpu_progress && opd2404_gpu_progress.read(seen,issued,retired);
+                if (fresh) __atomic_store_n(&padWatchdogGpuProgress,seen,__ATOMIC_RELAXED);
+                const uint32_t lockTicks=PadA750Progress::lockSamples(
+                    __atomic_load_n(&padWatchdogGpuLockTicks,__ATOMIC_RELAXED),busy,fresh);
+                __atomic_store_n(&padWatchdogGpuLockTicks,lockTicks,__ATOMIC_RELAXED);
+                if (lockTicks>=4u) {
+                    padWatchdogDumpAndReset("gpu-lock-wedged-16s",padWatchdogGpuLastSub,padWatchdogGpuLastDone,0);
+                    break;
+                }
+                if (busy && fresh) {
+                    __atomic_add_fetch(&padWatchdogGpuBusySamples,1u,__ATOMIC_RELAXED);
+                    sub=issued;
+                    done=retired;
+                }
+                if (!busy || fresh) {
+                    if ((fenceValid || busy) && sub != done) {
                         if (done == padWatchdogGpuLastDone) {
                             const uint32_t ticks = __atomic_add_fetch(&padWatchdogGpuStallTicks, 1u, __ATOMIC_RELAXED);
                             if (ticks >= 5u) { // 5 * 4s = 20s continuous GPU fence hang
@@ -2156,7 +2256,7 @@ static void padWriteBootTrace(void *context, wait_result_t result)
         PE_parse_boot_argn("opd2404-scanout-capture", &capture, sizeof(capture)) && capture == 1;
     auto *chunk = captureEnabled ? static_cast<PadBootFrameChunk *>(IOMalloc(kPadFrameBufferBytes)) : nullptr;
     auto *pixels = chunk ? static_cast<uint16_t *>(IOMalloc(kPadFrameCapacity)) : nullptr;
-    const uint32_t lastSector = window ? (pixels ? kPadDesktopFrameFirst - 1 : kPadGpuHangSector - 1) : 160;
+    const uint32_t lastSector = window ? kPadDpuSector - 1 : 160;
     const uint32_t last = stayInMacos ? lastSector - 1 : lastSector;
     // Preserve early startup detail and keep recording after the refresh
     // deadline without expanding the fixed UFS trace window.

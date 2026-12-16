@@ -192,6 +192,40 @@ static int padReadA750Cp(void *cookie, uint32_t reg, uint32_t *value)
 }
 
 #if defined(XNU_PAD_A750_GRAPHICS)
+// In normal operation CP_RB_RPTR comes from its memory shadow and
+// RBBM_STATUS from the always-on busy alias. A stopped job needs exact
+// GX positions to locate the packet. Never force a collapsed GX on here.
+static struct {
+    uint32_t fence, ifpc, valid, busy, shadow, scratch;
+} padStallSource;
+extern "C" void opd2404_cp_stall_cursor(uint32_t fence, uint32_t *words, unsigned count)
+{
+    if (!words || count<17) return;
+    const bool ifpc=__atomic_load_n(&padA750IfpcActive,__ATOMIC_ACQUIRE)!=0;
+    padStallSource={fence,ifpc,0,words[0],words[8],0};
+    if (ifpc) padA750KeepaliveSet(true);
+    auto &io=padA750GmuDevice.io;
+    uint32_t status=0,br=0,bv=0,wp=0,scratch=0;
+    auto read=[&](uint32_t reg,uint32_t &v) {
+        return !io.read32(io.cookie,ShengGmuGpu,reg*4,&v);
+    };
+    if (padA750GxAwake() && read(PAD_CP_RBBM_STATUS,status) &&
+        read(PAD_CP_CP_RB_RPTR,br) && read(0x0a66u,bv) && read(PAD_CP_CP_RB_WPTR,wp) &&
+        read(0x0885u,scratch) && padA750GxAwake() &&
+        (br|bv|wp)<padA750GpuExtents[1].bytes/4 &&
+        status!=0xdeadbeefu && status!=UINT32_MAX) {
+        words[0]=status;
+        words[8]=br;
+        words[9]=wp;
+        words[16]=bv;
+        padStallSource.valid=1;
+        padStallSource.scratch=scratch;
+    }
+    if (ifpc) padA750KeepaliveSet(false);
+}
+#endif
+
+#if defined(XNU_PAD_A750_GRAPHICS)
 static void padNotifyGpuSubmit();
 #endif
 

@@ -428,7 +428,82 @@ void fenceCall(""",
             "*options=kIOMapAnywhere|kIOMapWriteCombineCache;":
                 "*options=kIOMapAnywhere|(poolCoherent?0:kIOMapWriteCombineCache);",
         })
+        # The board consumer and the scheduler use the same lock and Job ABI.
+        # Older, non-manifest backends retain their conservative global query.
+        alias_stats = {}
+        if "surfaceFenceProgress(" in publish.read_text():
+            # Keep the exact upstream page index and its synchronization.
+            # The three translation units include the same board headers.
+            compile_source_view(adreno / "NativeAdrenoGlobalImportIndex.h", {
+                "    bool degraded() const { return degraded_; }":
+                    '    bool degraded() const { return degraded_; }\n#include "PadDpuImportCheck.inc"',
+                "    void release() {": "    void release() {\n        padDpuProofs.invalidate();",
+                "        if (!memory || !memory->imported()) return;":
+                    ("        if (!memory || !memory->imported()) return;\n        padDpuProofs.invalidate();", 2),
+            }, '#include "PadDpuSurface.h"\nextern pad_dpu::ProofCache padDpuProofs;\n')
+            compile_source_view(adreno / "NativeAdrenoSubmit.h", {
+                "    bool hasPartialImportedAlias() const {return global_imports_.hasPartialAlias();}":
+                    """    bool hasPartialImportedAlias() const {return global_imports_.hasPartialAlias();}
+    pad_dpu::PageProof padCheckScanout(const PadDpuSurface &key, const uint64_t *ptes) const {
+        return global_imports_.padCheckScanout(key, ptes);
+    }"""
+            })
+            compile_source_view(adreno / "NativeAdrenoUserClient.h", {
+                "    IOReturn submitInner(const NativeAdrenoAbiSubmit *":
+                    "    uint64_t padBlockedSurface_ = 0;\n"
+                    "    IOReturn submitInner(const NativeAdrenoAbiSubmit *",
+                "    IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *":
+                    "    uint64_t padBlockedSurface() const { return padBlockedSurface_; }\n"
+                    "    IOReturn cpuMap(const NativeAdrenoAbiBoCpuMap *",
+            })
+            compile_source_view(publish, {
+                "        IOLockUnlock(g.lock);\n        /* msm's hangcheck_handler":
+                    """        if (!checked && !hung && g.submit) {
+            uint32_t submitted=0,retired=0,rings[2]={};
+            if (g.submit->softwareFenceStatus(&submitted,&retired,rings))
+                opd2404_gpu_progress.publish(submitted,retired);
+        }
+        IOLockUnlock(g.lock);
+        /* msm's hangcheck_handler""",
+                "static IOReturn runCore(AGXDeviceUserClient *connection,":
+                    '#include "PadDpuProducer.inc"\nstatic IOReturn runCore(AGXDeviceUserClient *connection,',
+                "        status=connection->live_?connection->core_->dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;":
+                    "        status=padDispatchProducer(connection->live_,connection->core_,method,input,input_size,output,output_size,lockWait);",
+            }, '#include "PadA750Progress.h"\nextern "C" { PadA750Progress opd2404_gpu_progress{}; }\n')
+            alias_stats = {
+                '#include "NativeAdrenoUserClient.h"':
+                    '#include "NativeAdrenoUserClient.h"\n'
+                    'extern "C" uint64_t opd2404_scanout_writer(const NativeAdrenoMemory &,uint64_t,uint64_t);',
+                "    NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;":
+                    ("    padBlockedSurface_=0;\n    NativeAdrenoSubmitManifest &snap=submit_manifest_snapshot_;", 2),
+                "    snap.entries[snap.count++]={e->mapped,offset_pages,pages,acc,cpu_tag};":
+                    """    if ((acc&2u) && !padBlockedSurface_ && e->memory.imported())
+        padBlockedSurface_=opd2404_scanout_writer(e->memory,off_bytes,len_bytes);
+    snap.entries[snap.count++]={e->mapped,offset_pages,pages,acc,cpu_tag};""",
+                "    if(request->wait_fence) {":
+                    "    if (manifest && padBlockedSurface_) return kIOReturnBusy;\n    if(request->wait_fence) {",
+                "    tally_result=status;":
+                    """    if (status==kIOReturnBusy && padBlockedSurface_ &&
+        (method==NativeAdrenoMethodSubmitManifest || method==NativeAdrenoMethodSubmitManifestFlex))
+        tally.method=UINT32_MAX; // retried within this call before queue submission
+    tally_result=status;""",
+                "    if(entry->memory.imported())submit_->trackImportedSurfaceMap(&entry->memory);":
+                    """    if (entry->memory.imported()) {
+        const auto before=submit_->partialImportedAliasPages();
+        submit_->trackImportedSurfaceMap(&entry->memory);
+        if (submit_->partialImportedAliasPages()>before) {
+            auto *counters=opd2404_manifest_diag;
+            __atomic_fetch_add(counters+8,1u,__ATOMIC_RELAXED);
+            if (!stats_slot_) __atomic_fetch_add(counters+9,1u,__ATOMIC_RELAXED);
+            if (entry->memory.bytes()<=4096) __atomic_fetch_add(counters+10,1u,__ATOMIC_RELAXED);
+            __atomic_store_n(counters+11,uint32_t(entry->memory.bytes()),__ATOMIC_RELAXED);
+            __atomic_store_n(counters+12,uint32_t(permissions),__ATOMIC_RELAXED);
+        }
+    }"""
+            }
+            publish.write_text(publish.read_text() + "\n" + (device / "package/PadDpuFence.inc").read_text())
         user_client = compile_source_view(adreno / "NativeAdrenoUserClient.cpp", {
+            **alias_stats,
             "const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());":
                 "const bool wantPrivateNonCoh = !entry->memory.imported() && ownedCoherent() &&\n"
                 "        entry->memory.system() && !entry->memory.writeCombined() &&\n"
@@ -468,10 +543,11 @@ void fenceCall(""",
             "    if(request->bytes)memcpy(entry->metadata,request->text,request->bytes);\n"
             "    entry->metadata_bytes=request->bytes;\n"
             "    return kIOReturnSuccess;":
-                """    if (entry->imported && entry->metadata_bytes == 20u &&
-        memcmp(entry->metadata, "UBW4", 4) == 0 && entry->memory.spanCount()) {
-        opd2404_clear_ubwc_surface(entry->memory.spans()[0].physical);
-    }
+                """    if (entry->imported &&
+        ((request->bytes==28u && memcmp(request->text,"UBWC",4)==0) ||
+         (request->bytes==20u && memcmp(request->text,"UBW4",4)==0) ||
+         (request->bytes==4u && memcmp(request->text,"DPUQ",4)==0)) &&
+        (!opd2404_dpu_ubwc_ready || !opd2404_dpu_ubwc_ready())) return kIOReturnUnsupported;
     if (entry->imported && entry->memory.spanCount() &&
         request->bytes == 4u && memcmp(request->text, "DPUQ", 4) == 0) {
         return opd2404_is_dpu_scanout_surface(entry->memory.spans()[0].physical)
@@ -484,33 +560,41 @@ void fenceCall(""",
         memcpy(&compHandle, request->text + 4, sizeof(compHandle));
         memcpy(meta, request->text + 12, sizeof(meta));
         Entry *comp = find(compHandle);
-        if (!comp || comp->unreleasable || !comp->imported || comp->memory.readOnly() ||
+        if (!comp || comp==entry || comp->unreleasable || !comp->imported || comp->memory.readOnly() ||
             !comp->memory.importedDescriptor() || comp->memory.bytes() < meta[3] ||
-            !comp->memory.spanCount()) {
+            !comp->memory.spanCount() ||
+            comp->memory.spans()[0].physical==entry->memory.spans()[0].physical) {
             return kIOReturnBadArgument;
         }
+        // Publish the pairing first. A failed registration must preserve
+        // the companion's original format and the anchor's metadata.
+        if (!opd2404_note_ubwc_companion(entry->memory.spans()[0].physical,
+                                         comp->memory.importedDescriptor(),
+                                         meta[3], meta[0], meta[1], meta[2]))
+            return kIOReturnNoResources;
         if (comp->metadata_bytes == 20u && memcmp(comp->metadata, "UBW4", 4) == 0 &&
             comp->memory.spanCount()) {
             opd2404_clear_ubwc_surface(comp->memory.spans()[0].physical);
         }
-        opd2404_note_ubwc_companion(entry->memory.spans()[0].physical,
-                                    comp->memory.importedDescriptor(),
-                                    meta[3], meta[0], meta[1], meta[2]);
         memcpy(comp->metadata, "UBWC", 4);
         comp->metadata_bytes = 4u;
         return kIOReturnSuccess;
     }
-    if (request->bytes) memcpy(entry->metadata, request->text, request->bytes);
-    entry->metadata_bytes = request->bytes;
-    if (entry->imported && !entry->memory.readOnly() && entry->memory.spanCount() &&
-        request->bytes == 20u && memcmp(request->text, "UBW4", 4) == 0) {
+    if (entry->imported && ((entry->metadata_bytes==20u && !memcmp(entry->metadata,"UBW4",4)) ||
+                            (entry->metadata_bytes==4u && !memcmp(entry->metadata,"UBWC",4)))) {
+        return entry->metadata_bytes==request->bytes && !memcmp(entry->metadata,request->text,request->bytes)
+            ? kIOReturnSuccess : kIOReturnBusy;
+    }
+    if (request->bytes == 20u && memcmp(request->text, "UBW4", 4) == 0) {
         uint32_t meta[4] = {};
         memcpy(meta, request->text + 4, sizeof(meta));
-        if (meta[3] <= entry->memory.bytes()) {
-            opd2404_note_ubwc_surface(entry->memory.spans()[0].physical,
-                                      meta[3], meta[0], meta[1], meta[2]);
-        }
+        if (!entry->imported || entry->memory.readOnly() || !entry->memory.spanCount() ||
+            meta[3]>entry->memory.bytes()) return kIOReturnBadArgument;
+        if (!opd2404_note_ubwc_surface(entry->memory.spans()[0].physical,
+                                     meta[3],meta[0],meta[1],meta[2])) return kIOReturnNoResources;
     }
+    if (request->bytes) memcpy(entry->metadata, request->text, request->bytes);
+    entry->metadata_bytes = request->bytes;
     return kIOReturnSuccess;""",
             "    const size_t bytes=entry->memory.bytes();\n"
             "    const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();":
@@ -523,8 +607,55 @@ void fenceCall(""",
     }
     const size_t bytes=entry->memory.bytes();
     const IOReturn release=freed_pages_?entry->memory.releaseSystemInto(freed_pages_):entry->memory.release();""",
-        }, '#include "PadA750NativePage.h"\n#include "NativeAdrenoMemory.h"\n')
+        }, '#include "PadA750NativePage.h"\n#include "NativeAdrenoMemory.h"\n'
+           'extern "C" bool opd2404_dpu_ubwc_ready(void) __attribute__((weak_import));\n'
+           'extern "C" uint32_t opd2404_manifest_diag[14];\n')
+        manifest_stats = {}
+        if "surfaceFenceProgress(" in publish.read_text():
+            manifest_stats = {
+                "    native_adreno_stall_capture_status=uint32_t(captured);":
+                    """    native_adreno_stall_capture_status=uint32_t(captured);
+    if (!captured && !pending && opd2404_cp_stall_cursor)
+        opd2404_cp_stall_cursor(next,words,NativeAdrenoRingStallWords);""",
+                "    out->fence=hung;":
+                    """    out->fence=hung;
+    // Save identifiers, timing and queue state before the recovery hook
+    // retires the failed job. Read no extra MMIO on the restart path.
+    {
+        auto *r=opd2404_stall_job;
+        const auto now=clock && clock->now_us ? clock->now_us(clock->cookie) : 0;
+        r[0]=hung; r[1]=stranded; r[2]=guilty ? uint32_t(guilty->owner) : 0;
+        r[3]=guilty ? guilty->is_ws : 0;
+        r[4]=guilty && guilty->submit_us && now>guilty->submit_us ? now-guilty->submit_us : 0;
+        r[5]=guilty ? guilty->ring : 0; r[6]=guilty ? guilty->queue : 0;
+        r[7]=guilty ? guilty->ib_bytes : 0; r[8]=guilty ? guilty->count : 0;
+        r[9]=guilty ? guilty->write_count : 0; r[10]=guilty ? guilty->replays : 0;
+        r[11]=guilty ? guilty->context : 0;
+    }""",
+                "    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);":
+                    """    auto *d = opd2404_manifest_diag;
+    __atomic_fetch_add(d,1u,__ATOMIC_RELAXED);
+    if (!pending_manifest_.has_manifest) __atomic_fetch_add(d+1,1u,__ATOMIC_RELAXED);
+    else if (!pending_manifest_.complete) {
+        __atomic_fetch_add(d+2,1u,__ATOMIC_RELAXED);
+        __atomic_fetch_or(d+3,pending_manifest_.reasons,__ATOMIC_RELAXED);
+    } else if (!job->writes_complete) __atomic_fetch_add(d+4,1u,__ATOMIC_RELAXED);
+    else {
+        __atomic_fetch_add(d+5,1u,__ATOMIC_RELAXED);
+        if (job->write_count > __atomic_load_n(d+6,__ATOMIC_RELAXED))
+            __atomic_store_n(d+6,job->write_count,__ATOMIC_RELAXED);
+    }
+    if (hasPartialImportedAlias()) __atomic_fetch_add(d+7,1u,__ATOMIC_RELAXED);
+    __atomic_store_n(d+13,uint32_t(partialImportedAliasPages()),__ATOMIC_RELAXED);
+    if (opd2404_dpu_note_write) {
+        if (!job->writes_complete) opd2404_dpu_note_write(0);
+        for (uint8_t i=0; i<job->write_count; ++i)
+            opd2404_dpu_note_write(job->writes[i].first_pa);
+    }
+    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);"""
+            }
         submit = compile_source_view(adreno / "NativeAdrenoSubmit.cpp", {
+            **manifest_stats,
             "    const uint32_t number=(value=base)+1;":
                 "    const uint32_t number=(value=base)+1;\n"
                 "    const uint64_t padIssuedAt = opd2404_job_start_tick();",
@@ -533,7 +664,11 @@ void fenceCall(""",
             "        noteJobTime(job,stamped,start,end);":
                 "        opd2404_job_retired(job.fence, stamped, start, end, job.replays);\n"
                 "        noteJobTime(job,stamped,start,end);",
-        }, '#include <stdint.h>\nextern "C" uint64_t opd2404_job_start_tick();\n'
+        }, '#include <stdint.h>\nextern "C" { uint32_t opd2404_manifest_diag[14]; }\n'
+           'extern "C" { uint64_t opd2404_stall_job[12]; }\n'
+           'extern "C" void opd2404_cp_stall_cursor(uint32_t,uint32_t *,unsigned) __attribute__((weak_import));\n'
+           'extern "C" void opd2404_dpu_note_write(uint64_t) __attribute__((weak_import));\n'
+           'extern "C" uint64_t opd2404_job_start_tick();\n'
            'extern "C" void opd2404_job_issued(uint32_t, uint64_t);\n'
            'extern "C" void opd2404_job_retired(uint32_t, uint32_t, uint64_t, uint64_t, uint32_t);\n')
         sources += [publish, user_client, submit, adreno / "NativeAdrenoTimer.cpp"]

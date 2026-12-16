@@ -232,6 +232,7 @@ enum class AirArgKind : uint8_t {
     RenderTargetInput,
     ArgumentBuffer,
     VisibleFunctionTable,
+    Imageblock,
 };
 
 enum class AirInterpMode : uint8_t {

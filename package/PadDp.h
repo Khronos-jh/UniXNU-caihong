@@ -49,6 +49,9 @@ void opd2404_dp_set_hotplug_cb(PadDpHotplugCb cb, void *ctx);
 // DPU INTF_0 second scanout pipeline (CTL_1 + DMA4/5 + LM_4/5 + PP_4/5 + MERGE_3D_2 + INTF_0):
 bool opd2404_dp_dpu_start(const PadDpTiming *mode, uint32_t iova, uint32_t stride);
 bool opd2404_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solidBlack);
+bool opd2404_dp_dpu_flip_ex(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
+                            bool solidBlack, uint32_t fourcc, uint8_t transfer,
+                            bool ubwc, uint32_t pixelOffset, uint32_t flagPitch);
 void opd2404_dp_dpu_stop(void);
 uint32_t opd2404_dp_dpu_frame_count(void);
 bool opd2404_dp_dpu_flush_pending(void);

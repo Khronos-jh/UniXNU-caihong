@@ -100,7 +100,7 @@ manufacturer = "OnePlus"
 product-name = "OnePlus Pad Pro"
 product-description = "OnePlus Pad Pro OPD2404"
 unique-model = "OP5D77L1"
-# GopFramebuffer presents one 8-bit SDR mode with sRGB primaries.
+# The seven internal panel timings share the same 8-bit SDR sRGB profile.
 artwork-display-gamut = "sRGB"
 
 [adt.defaults.u32]

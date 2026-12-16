@@ -33,6 +33,7 @@ static uint32_t padWarmLimitSamples, padCoolingSamples;
 static uint32_t padSensorRetriesRecovered, padInvalidSensors, padInvalidBusySamples, padHotSamples;
 
 extern "C" volatile uint32_t native_adreno_job_time[8];
+extern volatile int32_t opd2404_thermal_now[8] __attribute__((weak_import));
 extern "C" uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
 extern "C" uint32_t opd2404_direct_latches __attribute__((weak_import));
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
@@ -429,6 +430,9 @@ static void padGovernA750()
     uint64_t thermalCoolNs = 0;
     uint64_t thermalTrendNs = 0;
     int thermalRefTemp = 0;
+    unsigned cpuYieldCap = padTopLevel;
+    uint64_t cpuYieldHotNs = 0;
+    uint64_t cpuYieldCoolNs = 0;
     unsigned level = 1;
     unsigned ceiling = 4, extended = 0, average = 0;
     PE_get_default("opd2404-gpu-stock-dvfs", &extended, sizeof(extended));
@@ -496,6 +500,9 @@ static void padGovernA750()
             thermalCoolNs = 0;
             thermalTrendNs = 0;
             thermalRefTemp = temperature;
+            cpuYieldCap = ceiling;
+            cpuYieldHotNs = 0;
+            cpuYieldCoolNs = 0;
         } else {
             if (cooling && temperature <= resumeTemperature) {
                 cooling = false;
@@ -915,10 +922,54 @@ static void padGovernA750()
         }
         // Match bound stock OPD2404 FDT thermal_zone41..48 (tj_cfg = 95.0 C, no pre-trip):
         // - Strictly honor step_wise thermalCap governed at stock 95.0 C (`padGpuTrip`).
+        unsigned activeCap = ceiling;
         if (cooling) {
+            cpuYieldCap = ceiling;
+            cpuYieldHotNs = 0;
+            cpuYieldCoolNs = 0;
+            activeCap = 1u;
             __atomic_fetch_add(&padCoolingSamples, 1u, __ATOMIC_RELAXED);
         } else if (extended && observed) {
-            const unsigned effCap = thermalCap < ceiling ? thermalCap : ceiling;
+            // CPU-thermal-aware GPU yielding (within stock 903 MHz / 95 C limits):
+            // Only engage once BOTH the GPU die is warm (>= 70 C) AND CPU is thermally constrained
+            // (>= 92 C on d0..d3/cpuss) AND the GPU is actively running but not saturated
+            // (25% <= avgPct < 75%), stepping 903 -> 834 -> 770 MHz (lvl 12..10) at 400 ms/step.
+            // Immediately resets to `ceiling` on cold loads, idle/loading transitions (< 20%), or
+            // >= 88%-saturated GPU workloads (3DMark/Geekbench/llama-bench).
+            const unsigned cpuYieldFloor = ceiling >= 10u ? 10u : ceiling;
+            if (cpuYieldCap > ceiling) cpuYieldCap = ceiling;
+            int32_t maxCpuMc = 0;
+            if (&opd2404_thermal_now) {
+                for (unsigned ti = 0; ti < 5u; ++ti) {
+                    const int32_t tmc = __atomic_load_n(&opd2404_thermal_now[ti], __ATOMIC_RELAXED);
+                    if (tmc > maxCpuMc && tmc < 150000) maxCpuMc = tmc;
+                }
+            }
+            if (temperature >= 780 && maxCpuMc >= 93500 && avgPct >= 25u && avgPct < 72u) {
+                cpuYieldHotNs += ns;
+                cpuYieldCoolNs = 0;
+                if (cpuYieldHotNs >= 400000000ull) {
+                    if (cpuYieldCap > cpuYieldFloor) --cpuYieldCap;
+                    cpuYieldHotNs = 0;
+                }
+            } else if (maxCpuMc <= 89000 || avgPct >= 88u || avgPct < 20u || temperature <= 720) {
+                cpuYieldCap = ceiling;
+                cpuYieldHotNs = 0;
+                cpuYieldCoolNs = 0;
+            } else if (maxCpuMc <= 91000 || avgPct >= 82u || temperature <= 750) {
+                cpuYieldCoolNs += ns;
+                cpuYieldHotNs = 0;
+                if (cpuYieldCoolNs >= 250000000ull) {
+                    if (cpuYieldCap < ceiling) ++cpuYieldCap;
+                    cpuYieldCoolNs = 0;
+                }
+            } else {
+                cpuYieldHotNs = 0;
+                cpuYieldCoolNs = 0;
+            }
+            unsigned effCap = thermalCap < ceiling ? thermalCap : ceiling;
+            if (cpuYieldCap < effCap) effCap = cpuYieldCap;
+            activeCap = effCap;
             if (target > effCap) {
                 target = effCap;
                 __atomic_fetch_add(&padWarmLimitSamples, 1u, __ATOMIC_RELAXED);
@@ -927,6 +978,7 @@ static void padGovernA750()
         if (!cooling && observed) {
             const int minLvl = __atomic_load_n(&opd2404_gpu_min_level, __ATOMIC_RELAXED);
             const int maxLvl = __atomic_load_n(&opd2404_gpu_max_level, __ATOMIC_RELAXED);
+            if (maxLvl >= 1 && unsigned(maxLvl) < activeCap) activeCap = unsigned(maxLvl);
             if (minLvl >= 1 && unsigned(minLvl) <= ceiling && target < unsigned(minLvl)) target = unsigned(minLvl);
             if (maxLvl >= 1 && unsigned(maxLvl) <= ceiling && target > unsigned(maxLvl)) target = unsigned(maxLvl);
         }
@@ -989,13 +1041,12 @@ static void padGovernA750()
         // OR whenever a recent VSync fence miss or >8 ms job occurred below ceiling so 120 Hz
         // animations wake immediately without causing an early-wake storm during steady 60 FPS gaming.
         eligible = extended && observed && !cooling && temperature < resumeTemperature &&
-                   ceiling == padTopLevel &&
+                   ceiling == padTopLevel && level < activeCap &&
                    (level <= 6u ||
-                    ((fenceMissDelta >= 1u || sumFenceMiss >= 1u || over8Delta >= 1u ||
-                      highRateAnim || uiAnimBoostActive ||
-                      ((beforeMissDelta >= 1u || sumBeforeMiss >= 1u) &&
-                       (avgPct >= 10u || percent >= 18u))) &&
-                     level < ceiling));
+                    fenceMissDelta >= 1u || sumFenceMiss >= 1u || over8Delta >= 1u ||
+                    highRateAnim || uiAnimBoostActive ||
+                    ((beforeMissDelta >= 1u || sumBeforeMiss >= 1u) &&
+                     (avgPct >= 10u || percent >= 18u)));
     }
     __atomic_store_n(&padA750IfpcPaused, 0u, __ATOMIC_RELEASE);
     if (ifpcPaused) padA750KeepaliveSet(false);

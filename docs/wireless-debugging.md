@@ -11,7 +11,7 @@
 | 项目 | 绑定值 | 说明 |
 | --- | --- | --- |
 | 机型 / 序列号 | `OPD2404` / `e04f9d16` | 连接后必须校验 `ro.serialno` 与 `ro.product.model` |
-| Android 无线调试 IP | `192.168.2.5` | 勿误用其他设备或历史测试 IP（如 `192.168.2.7` / `.9` / `.12`） |
+| Android 无线调试 IP | `192.168.2.73` | 勿误用其他设备或历史测试 IP（如 `192.168.2.7` / `.9` / `.12`） |
 | Android mDNS 服务名 | `adb-e04f9d16-hvxyF5._adb-tls-connect._tcp.local.` | 端口每次重启随机变化，必须通过单播 mDNS SRV 查询 |
 | macOS SSH 入口 | `ssh -F /root/unixnuPad/private/opd2404-ssh.conf caihong` | 主机 IP `192.168.2.10` |
 | 远程刷机/引导脚本 | `scripts/pad_remote_boot.py` + `scripts/pad_remote_boot.sh` | 配合 `out/remote-boot/launcher-v2.img` 使用 |
@@ -28,16 +28,16 @@
 ssh -F /root/unixnuPad/private/opd2404-ssh.conf caihong "/private/var/ngpu/bin/unixnu-coverd --reboot"
 ```
 
-预期输出 `OK rebooting`，约 30–50 秒后 Android 在 `192.168.2.5` 上线并恢复已配对无线调试。
+预期输出 `OK rebooting`，约 30–50 秒后 Android 在 `192.168.2.73` 上线并恢复已配对无线调试。
 
 ### 2.2 发现 Android 无线调试端口并等待完全启动
 
 ```bash
 for i in $(seq 1 90); do
-  OUT=$(dig @192.168.2.5 -p 5353 adb-e04f9d16-hvxyF5._adb-tls-connect._tcp.local. SRV +short +noedns +norecurse +tries=1 +time=2 2>/dev/null || true)
+  OUT=$(dig @192.168.2.73 -p 5353 adb-e04f9d16-hvxyF5._adb-tls-connect._tcp.local. SRV +short +noedns +norecurse +tries=1 +time=2 2>/dev/null || true)
   if echo "$OUT" | grep -qE '^[0-9]+ [0-9]+ [0-9]+ '; then
     PORT=$(echo "$OUT" | awk '{print $3; exit}')
-    echo "Android wireless ADB ready: 192.168.2.5:$PORT"
+    echo "Android wireless ADB ready: 192.168.2.73:$PORT"
     break
   fi
   sleep 2
@@ -48,8 +48,8 @@ sleep 5
 如需手动执行 `adb`，先连接并校验序列号与启动完成状态：
 
 ```bash
-adb connect "192.168.2.5:$PORT"
-adb -s "192.168.2.5:$PORT" shell 'getprop ro.serialno; getprop ro.product.model; getprop sys.boot_completed'
+adb connect "192.168.2.73:$PORT"
+adb -s "192.168.2.73:$PORT" shell 'getprop ro.serialno; getprop ro.product.model; getprop sys.boot_completed'
 # 预期输出三行：e04f9d16 / OPD2404 / 1
 ```
 
@@ -57,7 +57,7 @@ adb -s "192.168.2.5:$PORT" shell 'getprop ro.serialno; getprop ro.product.model;
 
 ```bash
 python3 /root/unixnuPad/scripts/pad_remote_boot.py \
-  --host 192.168.2.5 \
+  --host 192.168.2.73 \
   --boot-build /root/unixnuPad/out/power-caihong/<build-dir>
 ```
 
@@ -82,7 +82,7 @@ done
 ### 问题 1：组播 mDNS（`@224.0.0.251`）或 `adb mdns services` 发现为空 / `network unreachable`
 - **现象**：执行 `dig @224.0.0.251 -p 5353 ...` 报错 `Connection to 224.0.0.251#5353 failed: network unreachable` 或 `timed out`；`adb mdns services` 输出空列表。
 - **根因**：当前宿主机网络环境中组播 mDNS 流量不可达或未跨网段转发。
-- **处理方案**：**不要依赖组播 mDNS 或 `adb mdns services`**，一律改为向平板 Android IP **`192.168.2.5`** 的 `5353` 端口发单播 `SRV` 查询（`pad_remote_boot.py` 内置的 `connect()` 也是单播查询 `@192.168.2.5`）。
+- **处理方案**：**不要依赖组播 mDNS 或 `adb mdns services`**，一律改为向平板 Android IP **`192.168.2.73`** 的 `5353` 端口发单播 `SRV` 查询（`pad_remote_boot.py` 内置的 `connect()` 也是单播查询 `@192.168.2.73`）。
 
 ### 问题 2：`dig +short` 超时报错文本被误判为有效端口（`exit status 9` / `--port error`）
 - **现象**：
@@ -90,7 +90,7 @@ done
   - 或用 `awk '{print $3}'` 提取到字符串 `error`，传给 `--port` 时报 `invalid int value: 'error'`。
 - **根因**：Android 尚未启动完成时，`dig +short` 仍会将错误信息打印到 stdout：
   ```text
-  ;; communications error to 192.168.2.5#5353: timed out
+  ;; communications error to 192.168.2.73#5353: timed out
   ```
   其中既包含 IP 中的数字（命中 `grep '[0-9]'`），第 3 个字段又正好是 `error`。
 - **处理方案**：
@@ -104,15 +104,15 @@ done
 
 ### 问题 4：混淆 Android IP 与 macOS IP / 误查旧 IP
 - **现象**：对 `192.168.2.7`、`192.168.2.10` 等地址查 `5353` 端口超时，误以为无线调试坏掉。
-- **根因**：平板在 **macOS** 下的 SSH IP 是 `192.168.2.10`，在 **Android** 下的无线调试 IP 是 `192.168.2.5`；且两者互斥，启动任一系统时另一个 IP 必然不可达。
-- **处理方案**：先同时确认 `192.168.2.10:22`（macOS）与 `192.168.2.5:5353`（Android），据此判断平板当前所处系统，绝不混用 IP。
+- **根因**：平板在 **macOS** 下的 SSH IP 是 `192.168.2.10`，在 **Android** 下的无线调试 IP 是 `192.168.2.73`；且两者互斥，启动任一系统时另一个 IP 必然不可达。
+- **处理方案**：先同时确认 `192.168.2.10:22`（macOS）与 `192.168.2.73:5353`（Android），据此判断平板当前所处系统，绝不混用 IP。
 
 ### 问题 5：上一次无线启动中断导致残留 `armed` 状态
 - **现象**：`pad_remote_boot.sh` 报错 `caihong: a launch is already armed; restore it first`。
 - **根因**：`/data/adb/caihong-remote-boot/armed` 标记尚存，为防止覆盖原厂 `recovery_a` 备份，脚本拒绝再次 arm。
 - **处理方案**：先执行还原并校验原厂 `recovery_a`（`329fe065...`）和 `misc` 分区：
   ```bash
-  python3 /root/unixnuPad/scripts/pad_remote_boot.py --host 192.168.2.5 --restore
+  python3 /root/unixnuPad/scripts/pad_remote_boot.py --host 192.168.2.73 --restore
   ```
   还原成功后再重新执行 `--boot-build`。
 
@@ -124,10 +124,10 @@ done
 ### 问题 7：启动 macOS 后短时间内 `No route to host` / SSH 超时
 - **现象**：`pad_remote_boot.py` 刚完成重启后 10–30 秒内连 `192.168.2.10` 返回 `No route to host` 或 `Connection timed out`。
 - **根因**：macOS 冷启动、WCN7850 固件加载、Wi-Fi 关联与 DHCP 获取地址完整耗时通常为 40–60 秒。
-- **处理方案**：至少轮询等待 90–120 秒；若仍无法连接 `192.168.2.10`，再检查 `192.168.2.5:5353` 判断是否已因 watchdog/panic 回退到 Android。
+- **处理方案**：至少轮询等待 90–120 秒；若仍无法连接 `192.168.2.10`，再检查 `192.168.2.73:5353` 判断是否已因 watchdog/panic 回退到 Android。
 
 ### 问题 8：平板无线调试关闭或双系统均失联
-- **现象**：`192.168.2.10` 与 `192.168.2.5` 均不可达。
+- **现象**：`192.168.2.10` 与 `192.168.2.73` 均不可达。
 - **可能原因**：
   1. 平板处于休眠断网、Wi-Fi 断开，或 Android 重启后无线调试开关未保持开启；
   2. 电量低于 10%（`pad_remote_boot.sh` 会以 `charge the tablet before flashing` 拒绝刷机）；
@@ -154,7 +154,7 @@ ssh -F /root/unixnuPad/private/opd2404-ssh.conf -o ConnectTimeout=5 caihong \
 
 # 2. 单播 mDNS 严格匹配 SRV 记录，等待 Android 无线调试就绪
 for i in $(seq 1 90); do
-  OUT=$(dig @192.168.2.5 -p 5353 adb-e04f9d16-hvxyF5._adb-tls-connect._tcp.local. SRV +short +noedns +norecurse +tries=1 +time=2 2>/dev/null || true)
+  OUT=$(dig @192.168.2.73 -p 5353 adb-e04f9d16-hvxyF5._adb-tls-connect._tcp.local. SRV +short +noedns +norecurse +tries=1 +time=2 2>/dev/null || true)
   if echo "$OUT" | grep -qE '^[0-9]+ [0-9]+ [0-9]+ '; then
     echo "Android wireless ADB ready: $OUT"
     break
@@ -164,7 +164,7 @@ done
 sleep 5
 
 # 3. 刷入并一次性启动 macOS（自动校验序列号、GPT、boot.fat 与 recovery_a SHA-256）
-python3 /root/unixnuPad/scripts/pad_remote_boot.py --host 192.168.2.5 --boot-build "$BUILD"
+python3 /root/unixnuPad/scripts/pad_remote_boot.py --host 192.168.2.73 --boot-build "$BUILD"
 
 # 4. 等待 macOS SSH 上线
 for i in $(seq 1 120); do

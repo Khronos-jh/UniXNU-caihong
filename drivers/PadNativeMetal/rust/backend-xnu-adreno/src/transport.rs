@@ -900,6 +900,24 @@ impl XnuAdrenoTransport for MockXnuTransport {
                 output[..b.len()].copy_from_slice(b);
                 Ok(b.len())
             }
+            #[cfg(test)]
+            method::SET_METADATA => {
+                use crate::abi::{NativeAdrenoAbiMetadata, NATIVE_ADRENO_ABI_METADATA_BYTES};
+                if input.len() != size_of::<NativeAdrenoAbiMetadata>() {
+                    return Err(XnuAdrenoError::AbiMismatch("bad metadata size"));
+                }
+                let mut req = NativeAdrenoAbiMetadata {
+                    handle: 0, bytes: 0, reserved: 0, text: [0; NATIVE_ADRENO_ABI_METADATA_BYTES],
+                };
+                crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);
+                if req.bytes != 4 || &req.text[..4] != b"DPUQ" {
+                    return Err(XnuAdrenoError::UnsupportedMethod(abi_method));
+                }
+                if !self.bos.get(&req.handle).is_some_and(|b| b.imported_ptr.is_some()) {
+                    return Err(XnuAdrenoError::InvalidBoHandle);
+                }
+                Ok(0)
+            }
             method::BO_MAP => {
                 let mut req = NativeAdrenoAbiBoMap::default();
                 crate::abi::as_bytes_mut(&mut req).copy_from_slice(input);

@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <vector>
 
 #include "native_metal/command_batch.h"
@@ -34,6 +36,7 @@ struct IbLimits {
     uint64_t oq_scratch_va = 0ULL;
     uint32_t oq_scratch_bytes = 0u;
     NmResourceToken oq_scratch_token{};
+    bool prefer_gmem_1x = false;
 };
 
 // Optional 64-byte POD compute shader reflection payload passed via
@@ -195,7 +198,7 @@ struct SegmentedBatch {
 class IbWriter {
 public:
     explicit IbWriter(IbLimits limits = IbLimits{});
-    IbWriter(IbLimits limits, SegmentedBatch &&recycled);
+    IbWriter(IbLimits limits, SegmentedBatch &&recycled, bool present_only = false);
     void reserve_words(size_t n) {
         if (n > batch_.words.capacity()) batch_.words.reserve(n);
     }
@@ -213,9 +216,27 @@ public:
     // Pre-emission budget check. At a legal split point (not in a pass), closes the
     // current IB segment, opens a new one, emits pre-barrier and restores persistent state.
     // Inside a pass that exceeds limits, returns NM_EMIT_ERR_UNSPLITTABLE_PASS (never degrades).
-    NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
-                               uint32_t new_relocs, uint32_t segment_kind_flag,
-                               uint32_t extra_ib2_dwords = 0u);
+    inline NmEmitStatus ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
+                                      uint32_t new_relocs, uint32_t segment_kind_flag,
+                                      uint32_t extra_ib2_dwords = 0u) {
+        if (__builtin_expect(segment_open_ && !batch_.segments.empty(), 1)) {
+            auto &seg = batch_.segments.back();
+            const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
+            const uint32_t post_ovh = post_barrier_reserve_dwords();
+            const uint64_t next_bo_dw = segment_bo_dwords(
+                static_cast<uint64_t>(seg.word_count) + worst_case_dwords + post_ovh,
+                static_cast<uint64_t>(current_segment_ib2_dwords_) + ib2_padded_dwords(extra_ib2_dwords));
+            if (__builtin_expect(
+                    next_bo_dw + preamble_ovh <= limits_.max_dwords_per_ib &&
+                    static_cast<uint64_t>(seg.bo_ref_count) + new_bo_refs <= limits_.max_bo_refs_per_ib &&
+                    static_cast<uint64_t>(seg.reloc_count) + new_relocs <= limits_.max_relocs_per_ib, 1)) {
+                seg.flags |= segment_kind_flag;
+                return NM_EMIT_OK;
+            }
+        }
+        return ensure_budget_slow(worst_case_dwords, new_bo_refs, new_relocs,
+                                  segment_kind_flag, extra_ib2_dwords);
+    }
 
     // Legal pass-boundary pre-split: if the current open segment already holds earlier work
     // and cannot fit an upcoming render pass, flush to a fresh segment BEFORE begin_pass().
@@ -280,13 +301,163 @@ public:
     }
 
     // Safe packet emission helpers (all bounds-checked against current segment budget).
-    NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count);
-    NmEmitStatus emit_reg32(struct fd_reg_pair reg);
-    NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value);
-    NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count);
+    static inline bool exact_dirty_domains_disabled() {
+        static const bool sDisabled = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_EXACT_DIRTY_DOMAINS");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        return sDisabled;
+    }
+    inline NmEmitStatus emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
+        // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
+        if (__builtin_expect(reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values, 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        break_sds_coalesce();
+        const NmEmitStatus st = claim_ib1_words(1u + count);
+        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
+        append_claimed_words(values, count);
+        return NM_EMIT_OK;
+    }
+    inline NmEmitStatus emit_reg32(struct fd_reg_pair reg) {
+        if (__builtin_expect(reg.reg == 0 || reg.reg > 0xFFFFu, 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        break_sds_coalesce();
+        const NmEmitStatus st = claim_ib1_words(2u);
+        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
+        batch_.words.push_back(static_cast<uint32_t>(reg.value & 0xFFFFFFFFu));
+        return NM_EMIT_OK;
+    }
+    inline NmEmitStatus emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
+        if (__builtin_expect(reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu, 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        break_sds_coalesce();
+        const uint64_t combined = value | reg_lo.value;
+        const NmEmitStatus st = claim_ib1_words(3u);
+        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u));
+        batch_.words.push_back(static_cast<uint32_t>(combined & 0xFFFFFFFFu));
+        batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
+        return NM_EMIT_OK;
+    }
+    inline NmEmitStatus emit_pkt7(enum adreno_pm4_type3_packets opcode, const uint32_t *payload, uint32_t count) {
+        if (__builtin_expect(count > 0x3FFFu || (count > 0u && !payload), 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        break_sds_coalesce();
+        if (!in_barrier_emit_) {
+            switch (opcode) {
+                case CP_NOP:
+                case CP_SET_MODE:
+                case CP_THREAD_CONTROL:
+                case CP_SET_MARKER:
+                case CP_SKIP_IB2_ENABLE_GLOBAL:
+                case CP_SKIP_IB2_ENABLE_LOCAL:
+                case CP_SET_VISIBILITY_OVERRIDE:
+                case CP_SET_DRAW_STATE:
+                case CP_CONTEXT_REG_BUNCH:
+                case CP_WAIT_FOR_IDLE:
+                case CP_WAIT_MEM_WRITES:
+                case CP_WAIT_FOR_ME:
+                case CP_CCHE_INVALIDATE:
+                case CP_LOAD_STATE6:
+                case CP_LOAD_STATE6_GEOM:
+                case CP_LOAD_STATE6_FRAG:
+                case CP_SET_BIN_DATA5_OFFSET:
+                case CP_SET_PSEUDO_REG:
+                case CP_WAIT_REG_MEM:
+                case CP_REG_TO_MEM:
+                case CP_COND_WRITE5:
+                case CP_MEM_TO_SCRATCH_MEM:
+                case CP_BV_BR_COUNT_OPS:
+                case CP_MODIFY_TIMESTAMP:
+                case CP_WAIT_TIMESTAMP:
+                case CP_COND_REG_EXEC:
+                    break;
+                case CP_EXEC_CS:
+                case CP_EXEC_CS_INDIRECT:
+                    reset_barrier_state();
+                    dirty_domains_ |= NM_DIRTY_UCHE_WRITE;
+                    break;
+                case CP_MEMCPY:
+                case CP_MEM_TO_MEM:
+                case CP_MEM_WRITE:
+                    reset_barrier_state();
+                    dirty_domains_ |= exact_dirty_domains_disabled()
+                        ? (NM_DIRTY_UCHE_WRITE | NM_DIRTY_CP_MEM_WRITE)
+                        : NM_DIRTY_CP_MEM_WRITE;
+                    break;
+                case CP_BLIT:
+                    reset_barrier_state();
+                    dirty_domains_ |= exact_dirty_domains_disabled()
+                        ? (NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE)
+                        : (NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
+                    break;
+                case CP_DRAW_INDX_OFFSET:
+                case CP_DRAW_INDIRECT_MULTI:
+                case CP_INDIRECT_BUFFER:
+                    reset_barrier_state();
+                    if (!exact_dirty_domains_disabled() && active_pass_id_ != 0u) {
+                        if (pass_has_color_) dirty_domains_ |= NM_DIRTY_CCU_COLOR;
+                        if (pass_has_ds_) dirty_domains_ |= NM_DIRTY_CCU_DEPTH;
+                        if (pass_has_uav_writes_) dirty_domains_ |= (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
+                    } else {
+                        dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
+                                          NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE;
+                    }
+                    break;
+                case CP_EVENT_WRITE7: {
+                    const uint32_t ev = (count > 0u && payload) ? (payload[0] & 0x3Fu) : 0x3Fu;
+                    if (ev == CCU_RESOLVE) {
+                        reset_barrier_state();
+                        dirty_domains_ |= exact_dirty_domains_disabled()
+                            ? (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
+                               NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE)
+                            : (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
+                               NM_DIRTY_BLIT_CACHE);
+                    }
+                    break;
+                }
+                default:
+                    reset_barrier_state();
+                    dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
+                                      NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE;
+                    break;
+            }
+        }
+        const NmEmitStatus st = claim_ib1_words(1u + count);
+        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
+        if (count > 0u) append_claimed_words(payload, count);
+        return NM_EMIT_OK;
+    }
     NmEmitStatus emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count);
     NmEmitStatus emit_context_reg_bunch(const std::vector<std::pair<uint32_t, uint32_t>> &reg_vals);
-    NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count);
+    inline NmEmitStatus emit_raw_words(const uint32_t *words, uint32_t count) {
+        if (__builtin_expect(count == 0u, 0)) {
+            return NM_EMIT_OK;
+        }
+        if (__builtin_expect(!words, 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        break_sds_coalesce();
+        reset_barrier_state();
+        if (!exact_dirty_domains_disabled() && active_pass_id_ != 0u) {
+            if (pass_has_color_) dirty_domains_ |= NM_DIRTY_CCU_COLOR;
+            if (pass_has_ds_) dirty_domains_ |= NM_DIRTY_CCU_DEPTH;
+            if (pass_has_uav_writes_) dirty_domains_ |= (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
+        } else {
+            dirty_domains_ = NM_DIRTY_ALL;
+        }
+        const NmEmitStatus st = claim_ib1_words(count);
+        if (__builtin_expect(st != NM_EMIT_OK, 0)) return st;
+        append_claimed_words(words, count);
+        return NM_EMIT_OK;
+    }
 
     // Per-domain dirty cache tracking (Mesa Turnip tu_cache_state model) for fast-sync barrier slimming.
     enum NmDirtyDomain : uint32_t {
@@ -380,8 +551,6 @@ private:
     static constexpr uint32_t kIb2AlignDwords = 16; // 64-byte alignment between IB1 & IB2 blocks
     static constexpr uint32_t kIb1PreambleDwordsA740 = 346;
     static constexpr uint32_t kIb1PreambleDwordsA750 = 420;
-    static constexpr uint32_t kStateRestoreReserveDwordsA740 = 442;
-    static constexpr uint32_t kStateRestoreReserveDwordsA750 = 516;
     [[nodiscard]] static uint64_t ib2_padded_dwords(uint64_t count) {
         return count == 0ULL ? 0ULL : ((count + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL));
     }
@@ -390,16 +559,34 @@ private:
         return ((ib1_dw + (kIb2AlignDwords - 1ULL)) & ~uint64_t(kIb2AlignDwords - 1ULL)) + ib2_padded_dw;
     }
     [[nodiscard]] uint32_t ib1_preamble_dwords() const {
+        if (present_only_) return 15;
         return is_a750() ? kIb1PreambleDwordsA750 : kIb1PreambleDwordsA740;
     }
-    [[nodiscard]] uint32_t state_restore_reserve_dwords() const {
-        return is_a750() ? kStateRestoreReserveDwordsA750 : kStateRestoreReserveDwordsA740;
-    }
-
+    NmEmitStatus ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
+                                    uint32_t new_relocs, uint32_t segment_kind_flag,
+                                    uint32_t extra_ib2_dwords);
     NmEmitStatus open_segment(bool is_continuation);
     NmEmitStatus close_current_segment(bool emit_post_barrier);
-    NmEmitStatus claim_ib1_words(uint32_t count);
-    void append_claimed_words(const uint32_t *words, uint32_t count);
+    inline NmEmitStatus claim_ib1_words(uint32_t count) {
+        if (__builtin_expect(!segment_open_ || batch_.segments.empty(), 0)) {
+            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        }
+        auto &seg = batch_.segments.back();
+        const uint64_t next_bo = segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + count,
+                                                   current_segment_ib2_dwords_);
+        if (__builtin_expect(next_bo > limits_.max_dwords_per_ib, 0)) {
+            return NM_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+        seg.word_count += count;
+        return NM_EMIT_OK;
+    }
+    inline void append_claimed_words(const uint32_t *words, uint32_t count) {
+        if (count <= 8u) {
+            for (uint32_t i = 0; i < count; ++i) batch_.words.push_back(words[i]);
+        } else {
+            batch_.words.insert(batch_.words.end(), words, words + count);
+        }
+    }
     NmEmitStatus emit_sds_entry(uint32_t group_id, const uint32_t entry[3]);
     void reset_barrier_state() {
         barrier_uche_flushed_ = false;
@@ -421,6 +608,7 @@ private:
 
     IbLimits limits_;
     SegmentedBatch batch_;
+    bool present_only_ = false;
     bool segment_open_ = false;
     bool hw_3d_init_emitted_ = false;
     bool ccu_cntl_emitted_ = false;

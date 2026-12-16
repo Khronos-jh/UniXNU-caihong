@@ -19,6 +19,9 @@ extern "C" {
 /* Opt-in flag to skip copying legacy output bo_refs/relocs/fences arrays in NmPm4SegmentedResult
  * while preserving all internal emitter validation, BO tracking, and hazard/fusion checks. */
 #define NM_PM4_EMIT_FLAG_NO_RELOC_TABLES (1u << 1)
+/* Per-batch version of NATIVE_METAL_PREFER_GMEM_1X. Keep the caller's
+ * single-sample GMEM preference, subject to normal eligibility and costs. */
+#define NM_PM4_EMIT_FLAG_PREFER_GMEM_1X (1u << 2)
 
 #define NM_PM4_LRZ_MAX_SLOTS 8u
 #define NM_PM4_LRZ_TRACKER_FLAG_DISABLE_CROSS_PASS (1u << 0)

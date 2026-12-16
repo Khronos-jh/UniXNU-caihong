@@ -7,6 +7,7 @@
 #include "PadQualcommScm.h"
 #include "QcomScm.h"
 #include "QcomRpmh.h"
+#include "PadRpmhVote.h"
 #include "PadIrisClock.h"
 #include "PadPlatformLock.h"
 
@@ -89,8 +90,11 @@ int vote(PadIrisBootStatus &s)
         s.tcsControl || rd(own, l.cmd_enable) || rd(own, l.wait_for_cmpl))
         return EBUSY;
     const uint32_t addresses[] = {rail[0].address, rail[1].address, rail[2].address};
+    uint32_t merged[3] = {};
+    for (unsigned i = 0; i < 3; ++i)
+        merged[i] = opd2404_rpmh_merge_write(OPD2404_RPMH_CLIENT_IRIS, addresses[i], values[i]);
     QcomRpmhWrite ops[24];
-    unsigned n = qcom_rpmh_active_request(&l, slot, addresses, values, 3, ops, 24);
+    unsigned n = qcom_rpmh_active_request(&l, slot, addresses, merged, 3, ops, 24);
     if (!n) return EINVAL;
     wr(tcs, 0, s.irqEnable | bit);
     for (unsigned i = 0; i < n; ++i) wr(tcs, ops[i].offset, ops[i].value);

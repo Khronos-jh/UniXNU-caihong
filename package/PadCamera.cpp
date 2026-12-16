@@ -16,6 +16,7 @@
 #include <sys/errno.h>
 #include <string.h>
 #include "QcomRpmh.h"
+#include "PadRpmhVote.h"
 #include "PadPlatformLock.h"
 #include "PadCamera.h"
 #include "PadCameraTables.h"
@@ -419,8 +420,11 @@ static bool rpmhSend(uint32_t count, const uint32_t *addrs, const uint32_t *vals
         rd(gCam.rsc, own + layout.status) != 1)
         return false;
 
+    uint32_t merged[4] = {};
+    for (uint32_t i = 0; i < count; ++i)
+        merged[i] = opd2404_rpmh_merge_write(OPD2404_RPMH_CLIENT_CAMERA, addrs[i], vals[i]);
     QcomRpmhWrite ops[32];
-    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addrs, vals, count, ops, 32);
+    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addrs, merged, count, ops, 32);
     if (!n) return false;
     wr(gCam.rsc, tcs, irqEn | bit);
     for (unsigned i = 0; i < n; ++i) wr(gCam.rsc, tcs + ops[i].offset, ops[i].value);

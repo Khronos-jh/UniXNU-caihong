@@ -21,14 +21,51 @@ uint64_t padStart = 0;
 uint64_t padLastLatchUs = 0;
 bool padTried = false, padQualified = false, padReady = false, padTailShown = false, padLate = false;
 bool padCanceled = false;
+unsigned padRecoveryStage = 0;
 bool padBlanked = false;
 bool padUseSlots = false, padNextTail = false;
 bool padSlotUncached[8] = {};
 IOMemoryDescriptor *padSlotCompMem[8] = {};
 uint64_t padSlotIosPa0[8] = {};
+uint64_t padSlotMid[8] = {}, padSlotLast[8] = {};
+uint32_t padSlotPages[8] = {};
+uint64_t padSlotMapping[8] = {};
 IOMemoryMap *padShownView = nullptr, *padNextView = nullptr;
 IOMemoryMap *padShownView1 = nullptr, *padNextView1 = nullptr;
-int padShownSlot1 = -1, padPendingSlot1 = -1, padAllocSlot0 = -1;
+int padShownSlot1 = -1, padPendingSlot1 = -1;
+uint32_t padAllocating = 0;
+uint32_t padReservedSlots = 0;
+uint32_t padScanningSlots = 0, padArmedSlots = 0;
+const OriginalLegacySwapRequest *padReservedFor = nullptr;
+const OriginalLegacySwapRequest *padDeferredFence = nullptr;
+int padExtraShown[2] = {-1,-1}, padExtraPending[2] = {-1,-1};
+IOMemoryMap *padExtraView[2] = {}, *padExtraNext[2] = {};
+unsigned padExtraStride[2] = {};
+bool padSlotPinned(int k) const {
+    if (k == shownSlot || k == pendingSlot || k == padShownSlot1 || k == padPendingSlot1) return true;
+    for (unsigned j=0; j<2; ++j)
+        if (k == padExtraShown[j] || k == padExtraPending[j]) return true;
+    return ((padAllocating | padReservedSlots | padScanningSlots | padArmedSlots) & (1u << k)) != 0;
+}
+void padPublishScanoutKeys() {
+    const uint32_t current=padScanningSlots|padArmedSlots|padReservedSlots;
+    uint32_t added=current & ~__atomic_load_n(&padScanMask,__ATOMIC_RELAXED);
+    while (added) {
+        const unsigned i=__builtin_ctz(added);
+        added&=added-1;
+        auto &s=padScanKeys[i];
+        if (__atomic_load_n(&s.mapping,__ATOMIC_RELAXED)==padSlotMapping[i]) continue;
+        __atomic_store_n(&s.mapping,0,__ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&s.first,directSlots[i].physical,__ATOMIC_RELAXED);
+        __atomic_store_n(&s.middle,padSlotMid[i],__ATOMIC_RELAXED);
+        __atomic_store_n(&s.last,padSlotLast[i],__ATOMIC_RELAXED);
+        __atomic_store_n(&s.iova,directSlots[i].iova,__ATOMIC_RELAXED);
+        __atomic_store_n(&s.pages,padSlotPages[i],__ATOMIC_RELAXED);
+        __atomic_store_n(&s.mapping,padSlotMapping[i],__ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&padScanMask,current,__ATOMIC_RELEASE);
+}
 unsigned padNextStride = 0, padNextStride1 = 0;
 unsigned padLastCounter[2]{};
 bool padHaveDirectCounter = false;
@@ -50,6 +87,7 @@ PadPackJob padJob{};
 thread_call_t padPackWorker = nullptr;
 IOTimerEventSource *padVblankSource = nullptr;
 IOInterruptEventSource *padVblankIrqSource = nullptr;
+IOInterruptEventSource *padWbIrqSource = nullptr;
 IOTimerEventSource *padTimedTimer = nullptr;
 const OriginalLegacySwapRequest *padTimedRequest = nullptr;
 IOInterruptEventSource *padFenceSource = nullptr;
@@ -67,26 +105,24 @@ uint64_t padLastNotify = 0, padLastHwNotify = 0;
 uint64_t padLastLatchAbs = 0, padLastHwVblankAbs = 0;
 pad_timed_present::PeriodEstimator padPeriodEst{};
 uint32_t padVblankMisses = 0;
-struct PadScanGeom {
-    uint32_t sx, sy, sw, sh;
-    uint32_t dx, dy, dw, dh;
-    bool operator==(const PadScanGeom &o) const {
-        return sx == o.sx && sy == o.sy && sw == o.sw && sh == o.sh &&
-               dx == o.dx && dy == o.dy && dw == o.dw && dh == o.dh;
-    }
-};
+using PadScanGeom = pad_dpu::Geometry;
+static constexpr unsigned kPadLayers = pad_dpu::maxLayers;
+#include "PadDpuVideo.inc"
 static constexpr PadScanGeom padFullGeom{0, 0, padWidth, padHeight, 0, 0, padWidth, padHeight};
 static constexpr unsigned padDmaPipeMask = (1u << 11) | (1u << 12) | (1u << 24) | (1u << 25);
 struct PadSwapLayer {
     bool active;
     bool updated;
     bool scaled;
+    uint8_t flip; // BIT(0)=FLIP_LR, BIT(1)=FLIP_UD
     OSObject *surface;
     PadScanGeom geom;
+    pad_dpu::Video video;
 };
 struct PadSwapPlan {
-    PadSwapLayer layers[2];
+    PadSwapLayer layers[kPadLayers];
     uint32_t activeMask;
+    uint32_t background;
     bool singleFull;
     bool blank;
 };
@@ -104,28 +140,110 @@ bool padVigWasUbwc = false;
 bool padDmaWasUbwc = false;
 bool padCurUbwc = false;
 bool padNextUbwc = false;
-struct PadUbwcScanInfo {
-    bool active;
-    uint32_t pixelOffset;
-    uint32_t pixelPitch;
-    uint32_t flagPitch;
-    uint32_t totalBytes;
-};
-PadUbwcScanInfo padCurUbwcInfo[2] = {};
-PadUbwcScanInfo padNextUbwcInfo[2] = {};
+using PadUbwcScanInfo = pad_dpu::Ubwc;
+bool padLayoutLatched=false, padLayoutQueued=false;
+uint32_t padRegWrites=0;
+PadUbwcScanInfo padCurUbwcInfo[kPadLayers] = {};
+PadUbwcScanInfo padNextUbwcInfo[kPadLayers] = {};
 PadUbwcScanInfo padSlotUbwc[8] = {};
-bool padCurActive[2] = {};
-bool padNextActive[2] = {};
-PadScanGeom padCurGeom[2] = {padFullGeom, padFullGeom};
-PadScanGeom padNextGeom[2] = {padFullGeom, padFullGeom};
-unsigned padCurStride[2] = {};
-bool padValActive[2] = {};
-bool padValScaled[2] = {};
+bool padCurActive[kPadLayers] = {};
+bool padNextActive[kPadLayers] = {};
+PadScanGeom padCurGeom[kPadLayers] = {padFullGeom, padFullGeom};
+PadScanGeom padNextGeom[kPadLayers] = {padFullGeom, padFullGeom};
+unsigned padCurStride[kPadLayers] = {};
+bool padValActive[kPadLayers] = {};
+bool padValScaled[kPadLayers] = {};
+PadScanGeom padValGeom[kPadLayers] = {};
+    bool padVigWasExtFmt = false;
+    uint32_t padPipeCpMask = 0u; // bits 0..3 = VIG0..3, 4..9 = DMA0..5 with non-zero UCSC/FP16
+    uint32_t padCurFormat[kPadLayers] = {}, padNextFormat[kPadLayers] = {};
+    uint8_t padCurTransfer[kPadLayers] = {}, padNextTransfer[kPadLayers] = {};
+    uint8_t padCurFlip[kPadLayers] = {}, padNextFlip[kPadLayers] = {}, padValFlip[kPadLayers] = {};
+    uint32_t padCurBg = 0u, padNextBg = 0u, padAppliedBg = 0u, padDimArgb = 0u;
+    bool padDma45Inited = false;
+    uint32_t padUsedPipeMask = 0xfu, padUsedMrMask = 0u;
+    pad_dpu::rm::Plan padCurPlan{};
+    pad_dpu::Video padCurVideo[kPadLayers] = {}, padNextVideo[kPadLayers] = {}, padValVideo[kPadLayers] = {};
+uint32_t padCscMask = 0;
+void padDropExtraLayers() {
+    padLayoutQueued=padLayoutLatched=false;
+    for (unsigned l=2; l<kPadLayers; ++l) {
+        unsigned j=l-2;
+        OSSafeReleaseNULL(padExtraView[j]);
+        OSSafeReleaseNULL(padExtraNext[j]);
+        padExtraShown[j] = padExtraPending[j] = -1;
+        padCurActive[l] = padNextActive[l] = padValActive[l] = false;
+        padCurVideo[l] = padNextVideo[l] = padValVideo[l] = {};
+        padCurFormat[l] = padNextFormat[l] = 0u;
+        padCurTransfer[l] = padNextTransfer[l] = 0u;
+        padCurFlip[l] = padNextFlip[l] = padValFlip[l] = 0u;
+    }
+    padAllocating = 0;
+}
+static void padBuildRmCaps(const bool *active, const PadScanGeom *geom, const pad_dpu::Video *video,
+                           const PadUbwcScanInfo *ubwc, const uint32_t *fmt, const uint8_t *tr,
+                           const uint8_t *flip, pad_dpu::rm::LayerCaps (&caps)[kPadLayers]) {
+    for (unsigned l = 0; l < kPadLayers; ++l) {
+        if (!active[l] || geom[l].scaled() || video[l].enabled()) { caps[l] = {false}; continue; }
+        const bool isUbwc = ubwc && ubwc[l].active;
+        const bool isFp16 = fmt && fmt[l] == 0x52476841u;
+        const bool hasTr = tr && tr[l] != 0u;
+        const bool hasFlip = flip && (flip[l] & 3u) != 0u;
+        caps[l] = {!isUbwc && !isFp16 && !hasTr && !hasFlip};
+    }
+}
+bool padPlanRoute(PadSwapPlan &plan) const {
+    bool active[kPadLayers]{};
+    PadScanGeom geoms[kPadLayers]{};
+    pad_dpu::Video video[kPadLayers]{};
+    uint8_t flips[kPadLayers]{};
+    for (unsigned l=0; l<kPadLayers; ++l) {
+        active[l] = plan.layers[l].active;
+        geoms[l] = plan.layers[l].geom;
+        video[l] = plan.layers[l].video;
+        flips[l] = plan.layers[l].flip;
+    }
+    pad_dpu::rm::LayerCaps caps[kPadLayers]{};
+    padBuildRmCaps(active, geoms, video, nullptr, nullptr, nullptr, flips, caps);
+    pad_dpu::rm::Plan rp{};
+    if (!pad_dpu::rm::allocate(active, geoms, video, caps, !opd2404_dpu_rm_dp_active(),
+                               padVig1OutXy == 750u, rp)) {
+        padDpuCount(padDpuPerf.noRoute);
+        return false;
+    }
+    plan.activeMask = rp.activeMask;
+    plan.blank = !plan.activeMask;
+    plan.singleFull = rp.activeMask == 1 && plan.layers[0].updated &&
+                      !video[0].enabled() && geoms[0] == padFullGeom && flips[0] == 0u;
+    return true;
+}
+void padRememberValidated(const PadSwapPlan &plan) {
+    for (unsigned l=0; l<kPadLayers; ++l) {
+        padValActive[l] = plan.layers[l].active;
+        padValScaled[l] = padValActive[l] && plan.layers[l].scaled;
+        padValGeom[l] = plan.layers[l].geom;
+        padValVideo[l] = plan.layers[l].video;
+        padValFlip[l] = plan.layers[l].flip;
+    }
+}
 uint32_t padLastFlushMask = padPipeMask;
 uint32_t padShadowFlushMask = 0;
 static constexpr unsigned kPadValidatedSlots = 32;
-PadSwapPlan padValidatedPlans[kPadValidatedSlots];
-bool padValidatedPlanValid[kPadValidatedSlots];
+// Keep the IOKit object below KALLOC_SAFE_ALLOC_SIZE. The array
+// outlives all swap cancellations and is released only by free().
+PadSwapPlan *padValidatedPlans = nullptr;
+bool padPreparePlans() {
+    if (!padValidatedPlans)
+        padValidatedPlans = static_cast<PadSwapPlan *>(IOMallocZero(sizeof(PadSwapPlan)*kPadValidatedSlots));
+    return padValidatedPlans && padEnsureValLock() && padPrepareColor();
+}
+void padFreePlans() {
+    if (padColor) IOFree(padColor, sizeof(PadColor));
+    padColor = nullptr;
+    if (padValidatedPlans) IOFree(padValidatedPlans, sizeof(PadSwapPlan)*kPadValidatedSlots);
+    padValidatedPlans = nullptr;
+}
+bool padValidatedPlanValid[kPadValidatedSlots] = {};
 
 static IOSimpleLock *padEnsureValLock() {
     static IOSimpleLock *lockPtr = nullptr;
@@ -168,6 +286,7 @@ bool padIsQueuedSwap(const OriginalLegacySwapRequest *r) const {
     return false;
 }
 void padStoreValidatedPlan(const OriginalLegacySwapRequest *request, const PadSwapPlan &plan) {
+    if (!padValidatedPlans) return;
     const IOInterruptState st = padValLock();
     for (unsigned i = 0; i < kPadValidatedSlots; ++i) {
         if (validated[i] == request) {
@@ -198,6 +317,8 @@ void padForgetValidatedPlan(const OriginalLegacySwapRequest *request) {
     }
 }
 void padClearValidatedPlans() {
+    padDeferredFence=nullptr;
+    padReleaseReservations();
     const IOInterruptState st = padValLock();
     for (unsigned i = 0; i < kPadValidatedSlots; ++i) padValidatedPlanValid[i] = false;
     padValUnlock(st);
@@ -237,15 +358,21 @@ unsigned padPickValidatedEvictSlotLocked() const {
 }
 PadSwapPlan padResolvePlanForKick(const PadSwapPlan &stored) const {
     PadSwapPlan plan = stored;
-    for (unsigned l = 0; l < 2; ++l) {
+    for (unsigned l = 0; l < kPadLayers; ++l) {
         if (!plan.layers[l].updated) {
             plan.layers[l].active = padCurActive[l];
+            plan.layers[l].geom = padCurGeom[l];
+            plan.layers[l].video = padCurVideo[l];
+            plan.layers[l].flip = padCurFlip[l];
             plan.layers[l].scaled = padCurActive[l] && padGeomScaled(padCurGeom[l]);
         }
     }
-    plan.activeMask = (plan.layers[0].active ? 1u : 0u) | (plan.layers[1].active ? 2u : 0u);
-    plan.blank = (plan.activeMask == 0u);
-    plan.singleFull = (plan.activeMask == 1u && plan.layers[0].updated && plan.layers[0].geom == padFullGeom);
+    if (!padPlanRoute(plan)) {
+        // The speculative predecessor may have been cancelled. Recheck
+        // under the gate and refuse rather than using stale pipe choices.
+        plan.singleFull = false;
+        plan.blank = false;
+    }
     return plan;
 }
 
@@ -254,8 +381,10 @@ static bool padGeomScaled(const PadScanGeom &g) {
 }
 
 void padSyncValidatedState() {
-    for (unsigned l = 0; l < 2; ++l) {
+    for (unsigned l = 0; l < kPadLayers; ++l) {
         padValActive[l] = padCurActive[l];
+        padValGeom[l] = padCurGeom[l];
+        padValVideo[l] = padCurVideo[l];
         padValScaled[l] = padCurActive[l] && padGeomScaled(padCurGeom[l]);
     }
 }
@@ -266,8 +395,8 @@ static bool padDetachEnabled() {
     return enabled != 0;
 }
 
-static bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t dispW, uint32_t dispH,
-                           const bool prevActive[2], const bool prevScaled[2],
+bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t dispW, uint32_t dispH,
+                           const bool prevActive[kPadLayers], const bool prevScaled[kPadLayers],
                            PadSwapPlan *outPlan, unsigned *outReason) {
     PadSwapPlan plan{};
     auto bytes = reinterpret_cast<const unsigned char *>(request);
@@ -285,14 +414,11 @@ static bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t di
         if (outReason) *outReason = 2;
         return false;
     }
-    if (surfaces[2] || surfaces[3]) {
+    if (!padDetachEnabled() && (surfaces[2] || surfaces[3])) {
         if (outReason) *outReason = 2;
         return false;
     }
-    if (background != 0 && background != 0xff000000U) {
-        if (outReason) *outReason = 2;
-        return false;
-    }
+    plan.background = background;
     bool optionsOk = true;
     for (unsigned offset = kRequestOptions; offset <= kRequestOptions + 8; offset += 4)
         optionsOk = optionsOk && word(offset) == 0;
@@ -301,12 +427,15 @@ static bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t di
         return false;
     }
     const bool detach = padDetachEnabled();
-    for (unsigned l = 0; l < 2; ++l) {
+    for (unsigned l = 0; l < kPadLayers; ++l) {
         const bool upd = ((updated >> l) & 1U) != 0;
         if (!upd) {
             plan.layers[l].active = prevActive[l];
             plan.layers[l].updated = false;
             plan.layers[l].scaled = prevActive[l] && prevScaled[l];
+            plan.layers[l].geom = prevActive == padCurActive ? padCurGeom[l] : padValGeom[l];
+            plan.layers[l].video = prevActive == padCurActive ? padCurVideo[l] : padValVideo[l];
+            plan.layers[l].flip = prevActive == padCurActive ? padCurFlip[l] : padValFlip[l];
             continue;
         }
         plan.layers[l].updated = true;
@@ -320,12 +449,12 @@ static bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t di
             if (outReason) *outReason = 2;
             return false;
         }
-        if (l == 1 && !detach) {
+        if (l && !detach) {
             if (outReason) *outReason = 2;
             return false;
         }
         const uint32_t layerFlags = word(0x268u + l * 4u);
-        if (layerFlags & 7U) {
+        if (layerFlags & 4U) {
             if (outReason) *outReason = 3;
             return false;
         }
@@ -344,7 +473,8 @@ static bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t di
                 if (outReason) *outReason = 3;
                 return false;
             }
-            if (g.dw > g.sw * 4u || g.sw > g.dw * 4u || g.dh > g.sh * 4u || g.sh > g.dh * 4u) {
+            if (g.sx > 16384u || g.sy > 16384u || g.sw > 16384u - g.sx || g.sh > 16384u - g.sy ||
+                g.dw > g.sw * 4u || g.sw > g.dw * 4u || g.dh > g.sh * 4u || g.sh > g.dh * 4u) {
                 if (outReason) *outReason = 3;
                 return false;
             }
@@ -353,30 +483,21 @@ static bool padExtractSwap(const OriginalLegacySwapRequest *request, uint32_t di
         plan.layers[l].surface = surf;
         plan.layers[l].geom = g;
         plan.layers[l].scaled = padGeomScaled(g);
-    }
-    plan.activeMask = (plan.layers[0].active ? 1u : 0u) | (plan.layers[1].active ? 2u : 0u);
-    if (plan.activeMask == 0) {
-        if ((updated & 3U) == 0 && !(updated & 0x80000000U)) {
-            if (outReason) *outReason = 2;
-            return false;
-        }
-        plan.blank = true;
-    } else if (plan.activeMask == 3u) {
-        if (!detach) {
-            if (outReason) *outReason = 2;
-            return false;
-        }
-        // Only VIG0..3 carry QSEED4 scalers; DMA0..3 are unscaled. Reject if both active layers scale.
-        if (plan.layers[0].scaled && plan.layers[1].scaled) {
+        plan.layers[l].flip = static_cast<uint8_t>(layerFlags & 3U);
+        if (plan.layers[l].scaled && plan.layers[l].flip) {
             if (outReason) *outReason = 3;
             return false;
         }
+        const uint32_t fmt = native_legacy_surface_format(surf);
+        if (pad_dpu::videoFormat(fmt) && (!detach || !padReadVideo(surf, fmt, g, plan.layers[l].video))) {
+            if (outReason) *outReason = 4;
+            return false;
+        }
     }
-    plan.singleFull = (plan.activeMask == 1u && plan.layers[0].updated &&
-                       plan.layers[0].geom.sx == 0 && plan.layers[0].geom.sy == 0 &&
-                       plan.layers[0].geom.sw == dispW && plan.layers[0].geom.sh == dispH &&
-                       plan.layers[0].geom.dx == 0 && plan.layers[0].geom.dy == 0 &&
-                       plan.layers[0].geom.dw == dispW && plan.layers[0].geom.dh == dispH);
+    if (!padPlanRoute(plan) || (plan.blank && !(updated & known))) {
+        if (outReason) *outReason = 3;
+        return false;
+    }
     if (outPlan) *outPlan = plan;
     if (outReason) *outReason = 0;
     return true;
@@ -414,7 +535,7 @@ void padCancelTimedPresent() {
 }
 
 uint64_t padEffectivePeriod() const {
-    return (padActivePanelHz == 60u && vsyncHz == 120u) ? (vsyncInterval * 2u) : vsyncInterval;
+    return vsyncInterval;
 }
 
 void padObserveVblankPeriod(uint64_t edge) {
@@ -580,6 +701,13 @@ static void padVblankIrqFired(OSObject *owner, IOInterruptEventSource *sender, i
     if (!valid) return;
     self->padHandleVblankWork(edge, continuous);
 }
+static void padWbIrqFired(OSObject *owner, IOInterruptEventSource *, int) {
+    auto *self = static_cast<NativeLegacyDisplay *>(owner);
+    if (self->padHzGate && self->padWbYield) {
+        __atomic_fetch_add(&padIrqDiag.wbWake, 1u, __ATOMIC_RELAXED);
+        self->padHzGate->commandWakeup(&self->padWbYield);
+    }
+}
 static void padVblankFired(OSObject *owner, IOTimerEventSource *sender) {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
     ++opd2404_vblank_stats[2];
@@ -615,6 +743,7 @@ void padInitVblank(IOWorkLoop *loop) {
     }
     padVblank.source = padVblankSource = source;
     padVblank.regs = padDpu;
+    padVblank.registerMap = padDpuMap;
     const bool registered = padVblank.registered;
     IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
     if (auto *vsIrq = IOInterruptEventSource::interruptEventSource(this, &NativeLegacyDisplay::padVblankIrqFired)) {
@@ -629,6 +758,19 @@ void padInitVblank(IOWorkLoop *loop) {
             }
         }
         if (!padVblankIrqSource) vsIrq->release();
+    }
+    if (auto *wbIrq = IOInterruptEventSource::interruptEventSource(this, &NativeLegacyDisplay::padWbIrqFired)) {
+        if (loop->addEventSource(wbIrq) == kIOReturnSuccess) {
+            if (loop->getThread()) {
+                wbIrq->enable();
+                state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+                padVblank.wbIrqSource = padWbIrqSource = wbIrq;
+                IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+            } else {
+                loop->removeEventSource(wbIrq);
+            }
+        }
+        if (!padWbIrqSource) wbIrq->release();
     }
     uint32_t readback = 0;
     if (!registered) {
@@ -691,6 +833,13 @@ void padInitVblank(IOWorkLoop *loop) {
         }
     }
     opd2404_vblank_stats[0] = 2;
+    {
+        const uint32_t urMask = padIntfUnderrun[1] | padIntfUnderrun[2];
+        const auto st = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+        if (padVblank.regs && !(padVblank.regs[0x1010 / 4] & urMask))
+            padSetUnderrunIrqLocked(urMask, true);
+        IOSimpleLockUnlockEnableInterrupt(padVblank.lock, st);
+    }
     padArmVblank();
     if (padExtIrq.active) opd2404_ext_vblank_enable(true);
 }
@@ -698,7 +847,16 @@ void padStopVblank() {
     if (!padVblankSource) return;
     const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
     if (padVblank.registered) armcpu_spi_mask(padDisplayIntid, true);
-    padSetVblankLocked(false);
+    if (!padVblank.suspended) {
+        padSetVblankLocked(false);
+        padSetUnderrunIrqLocked(padAllUnderrun, false);
+        if (padVblank.regs && padVblank.wbDoneMask) {
+            padVblank.regs[0x1010 / 4] = padVblank.regs[0x1010 / 4] & ~padVblank.wbDoneMask;
+            padVblank.regs[0x1018 / 4] = padVblank.wbDoneMask;
+        }
+    }
+    padVblank.wbDoneMask = padVblank.wbDoneSeen = 0u;
+    padVblank.wbIrqSource = nullptr;
     padClearGpuWaitLocked();
     padVblank.fenceSource = nullptr;
     padVblank.fenceGate = nullptr;
@@ -709,6 +867,7 @@ void padStopVblank() {
     padVblank.source = nullptr;
     padVblank.irqSource = nullptr;
     padVblank.regs = nullptr;
+    padVblank.registerMap = nullptr;
     padVblank.absolute = padVblank.continuous = 0;
     IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
     if (padFenceGate) {
@@ -730,6 +889,11 @@ void padStopVblank() {
         padFenceSource->disable();
         getWorkLoop()->removeEventSource(padFenceSource);
         OSSafeReleaseNULL(padFenceSource);
+    }
+    if (padWbIrqSource) {
+        padWbIrqSource->disable();
+        getWorkLoop()->removeEventSource(padWbIrqSource);
+        OSSafeReleaseNULL(padWbIrqSource);
     }
     if (padVblankIrqSource) {
         padVblankIrqSource->disable();
@@ -806,6 +970,117 @@ void padEndGpuWait() {
     IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
 }
 
+// A writer that acquired the GPU lock before this publication is included
+// in the following fence snapshot. Later writers see the reservation when
+// resolving the manifest under that same lock. Never hold the display gate
+// while sleeping for a producer to finish.
+void padReserveScanout(const OriginalLegacySwapRequest *request, const PadSwapPlan &plan) {
+    if (padReservedFor && padReservedFor!=request) padReleaseReservations();
+    if (padReservedSlots || padPending) return;
+    for (unsigned l=0;l<kPadLayers;++l) {
+        const auto &layer=plan.layers[l];
+        if (!layer.active || !layer.updated || layer.video.enabled() ||
+            !layer.surface) continue;
+        const bool scaled=layer.geom.scaled();
+        auto *mem=native_legacy_surface_descriptor(layer.surface);
+        if (!mem || !mem->metaCast("IOMemoryDescriptor")) continue;
+        int slot=-1;
+        if (scaled) {
+            slot=directSlot(layer.surface,mem);
+        } else {
+            // Also protect unscaled direct-scanout RGB surfaces backed by a UBWC4
+            // companion (e.g. 3000x2030/3000x2120 'BGRA' app swapchains). Avoid
+            // premature slot allocation for WindowServer's in-place '&BGA' desktop.
+            for (unsigned k=0;k<kDirectSlots;++k) {
+                if (directSlots[k].surface==layer.surface && directSlots[k].memory==mem &&
+                    (!&opd2404_ubwc_companion_matches ||
+                     opd2404_ubwc_companion_matches(padSlotIosPa0[k],padSlotCompMem[k],padSlotUbwc[k].active))) {
+                    slot=int(k);
+                    break;
+                }
+            }
+            if (slot<0 && native_legacy_surface_format(layer.surface)==0x42475241u)
+                slot=directSlot(layer.surface,mem);
+        }
+        if (slot<0 || (!scaled && !padSlotCompMem[slot])) continue;
+        padReservedFor=request;
+        padReservedSlots|=1u<<slot;
+        __atomic_store_n(padPlaneUse.preparing+l,directSlots[slot].physical,__ATOMIC_RELEASE);
+        padDpuCount(padPlaneUse.reserved);
+    }
+    padPublishScanoutKeys();
+}
+void padReleaseReservations() {
+    if (!padReservedSlots) { padPublishScanoutKeys(); return; }
+    bool canceled=false;
+    for (unsigned l=0;l<kPadLayers;++l) {
+        const auto key=__atomic_exchange_n(padPlaneUse.preparing+l,0,__ATOMIC_ACQ_REL);
+        if (key && key!=__atomic_load_n(padPlaneUse.next+l,__ATOMIC_ACQUIRE)) {
+            padDpuCount(padPlaneUse.canceled);
+            canceled=true;
+        }
+    }
+    padReservedSlots=0;
+    padReservedFor=nullptr;
+    padPublishScanoutKeys();
+    if (canceled && opd2404_scanout_released) opd2404_scanout_released();
+}
+
+// Slots pin the exact pages currently visible to the DPU, including a
+// compressed companion. Do not infer an address from an unwired descriptor.
+// New surfaces, partial aliases and incomplete manifests use the old path.
+bool padProducerFences(const OriginalLegacySwapRequest *request, uint32_t *issued, uint32_t *retired,
+                       bool &busy) {
+    busy=false;
+    if (!&opd2404_surface_fences || !padUseSlots || padBlanked) {
+        padDpuCount(padDpuPerf.noSurface);
+        return false;
+    }
+    PadSwapPlan plan{};
+    if (!padCopyValidatedPlan(request, &plan) || plan.blank) {
+        padDpuCount(padDpuPerf.noPlan);
+        return false;
+    }
+    padReserveScanout(request,plan);
+    PadDpuSurface keys[kPadLayers] = {};
+    unsigned n = 0;
+    for (const auto &layer : plan.layers) {
+        if (!layer.updated || !layer.active) continue;
+        bool found = false;
+        uint32_t *miss=&padDpuPerf.newSlot;
+        for (unsigned k = 0; k < kDirectSlots; ++k) {
+            const auto &slot = directSlots[k];
+            if (slot.surface != layer.surface) continue;
+            miss=&padDpuPerf.descriptor;
+            if (!slot.memory || !slot.iova ||
+                slot.memory != native_legacy_surface_descriptor(layer.surface)) continue;
+            miss=&padDpuPerf.companion;
+            if (!&opd2404_ubwc_companion_matches ||
+                !opd2404_ubwc_companion_matches(padSlotIosPa0[k], padSlotCompMem[k], padSlotUbwc[k].active))
+                continue;
+            keys[n] = {slot.physical,padSlotMid[k],padSlotLast[k],slot.iova,padSlotPages[k],padSlotMapping[k]};
+            ++n;
+            found = true;
+            break;
+        }
+        if (!found) { padDpuCount(*miss); return false; }
+    }
+    uint32_t status = 0;
+    if (!n) { padDpuCount(padDpuPerf.empty); return false; }
+    if (!opd2404_surface_fences(keys, n, issued, retired, &status)) {
+        unsigned reason=status&0xff;
+        busy=reason==3;
+        if (reason==4 || reason==9 || reason==10) padDpuPerf.lastAliases=status>>8;
+        padDpuCount(padDpuPerf.refused[reason<11 ? reason : 0]);
+        return false;
+    }
+    padDpuCount(padDpuPerf.precise);
+    if (int32_t(*issued-*retired)>0) padDpuCount(padDpuPerf.pendingExact);
+    if (status & 0x100u) padDpuCount(padDpuPerf.unrelated);
+    if ((status&0xff) == 2) padDpuCount(padDpuPerf.skipped);
+    return true;
+}
+
 int padQuerySwapFences(const OriginalLegacySwapRequest *request, uint32_t *issued, uint32_t *retired) {
     // The family gate keeps the previous latch and this queue head stable
     // across retries. Only sample the panel when starting a new fence wait.
@@ -834,7 +1109,54 @@ int padQuerySwapFences(const OriginalLegacySwapRequest *request, uint32_t *issue
             padVblank.snapshotReady = false;
         }
         IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
-        if (ready) return 1;
+        if (ready) {
+            if (!fenceCaptured && padDeferredFence==request) {
+                padDeferredFence=nullptr;
+                // Before the first successful query a completion wakeup
+                // reports the entire queue. If it still has work, resolve
+                // the producer on the unchanged head before adopting that
+                // queue tail. The original snapshot remains a safe fallback.
+                if (int32_t(*issued-*retired)<=0) {
+                    padDpuCount(padDpuPerf.idleWake);
+                    return 1;
+                }
+                uint32_t target=0,done=0;
+                bool busy=false;
+                if (padProducerFences(request,&target,&done,busy)) {
+                    padDpuCount(padDpuPerf.resolvedWake);
+                    if (int32_t(*issued-target)>0) padDpuCount(padDpuPerf.shortWake);
+                    *issued=target;
+                    *retired=done;
+                    return 1;
+                }
+                padDpuCount(padDpuPerf.global);
+                padDpuCount(padDpuPerf.pendingGlobal);
+                padDpuCount(padDpuPerf.globalWake);
+            }
+            return 1;
+        }
+    }
+    if (!fenceCaptured) {
+        const bool retry=padDeferredFence==request;
+        bool busy=false;
+        if (padProducerFences(request,issued,retired,busy)) {
+            if (retry) padDpuCount(padDpuPerf.resolvedTimer);
+            padDeferredFence=nullptr;
+            return 1;
+        }
+        // Both queries acquire g.lock. Do not issue a second try-lock
+        // for the whole queue after the scoped query lost the same race.
+        if (busy) {
+            if (!retry) padDpuCount(padDpuPerf.deferred);
+            padDeferredFence=request;
+            return 0;
+        }
+        padDeferredFence=nullptr;
+        padDpuCount(padDpuPerf.global);
+        const int ready=opd2404_frame_fences(issued,retired);
+        if (ready!=1) padDpuCount(padDpuPerf.noSnapshot);
+        else if (int32_t(*issued-*retired)>0) padDpuCount(padDpuPerf.pendingGlobal);
+        return ready;
     }
     return opd2404_frame_fences(issued, retired);
 }
@@ -848,6 +1170,8 @@ void padMarkReadyFence(const OriginalLegacySwapRequest *request) {
 }
 
 void padForgetSwapFence(const OriginalLegacySwapRequest *request) {
+    if (padReservedFor==request) padReleaseReservations();
+    if (padDeferredFence==request) padDeferredFence=nullptr;
     if (request && fenceFor == request) {
         padEndGpuWait();
         if (fenceSince && !padPending && !gpuRequest && !latchRequest) transferred = false;
@@ -945,29 +1269,100 @@ static bool padSerializeScanout(void *, void *, OSSerialize *serializer) {
     return ok;
 }
 static bool padDisplayBusLive() {
-    auto *gcc = padMapWindow(0x00127000, 0x1000, kIOMapInhibitCache);
-    if (!gcc) return false;
-    const uint32_t ahb = reinterpret_cast<volatile uint32_t *>(gcc->getVirtualAddress())[1];
-    gcc->release();
-    if (ahb == UINT32_MAX || !(ahb & 1) || ((ahb & (1u << 31)) && !(ahb & 2))) return false;
-    auto *power = padMapWindow(0x0af09000, 0x1000, kIOMapInhibitCache);
-    if (!power) return false;
-    const uint32_t gdsc = reinterpret_cast<volatile uint32_t *>(power->getVirtualAddress())[1];
-    power->release();
-    return gdsc != UINT32_MAX && (gdsc & (3u << 15)) == (1u << 16);
+    return opd2404_dpu_bus_live();
 }
 uint32_t padRead(unsigned offset) const { return padDpu[offset / 4]; }
-void padWrite(unsigned offset, uint32_t value) { padDpu[offset / 4] = value; }
+void padWrite(unsigned offset, uint32_t value) {
+    padDpu[offset/4]=value;
+    ++padRegWrites;
+}
+void padConfigureUbwc() {
+    // MDSS global registers live at offset zero, before MDP_TOP. Only
+    // change the global format while the qualified linear GOP owns CTL0.
+    // Bank XOR depends on stride and is invisible on the native UI pitch.
+    constexpr unsigned reg[] = {0x144,0x150,0x154};
+    constexpr uint32_t target[] = {padUbwcStatic,3u,1u}; // SDE UBWC 4.3
+    padUbwcDiag.decoder=padRead(0x58);
+    bool match=true;
+    for (unsigned i=0;i<3;++i) {
+        padUbwcDiag.boot[i]=padRead(reg[i]);
+        match &= padUbwcDiag.boot[i]==target[i];
+    }
+    if (padUbwcDiag.decoder!=padUbwcVersion) {
+        ++padUbwcDiag.rejected;
+        return;
+    }
+    if (match) {
+        __atomic_store_n(&padUbwcDiag.ready,1u,__ATOMIC_RELEASE);
+        return;
+    }
+    if (padRead(0x170f4) || padRead(0x160ec) || padRead(0x170ec)) {
+        ++padUbwcDiag.rejected;
+        return;
+    }
+    for (unsigned i=0;i<3;++i) padWrite(reg[i],target[i]);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned i=0;i<3;++i) {
+        if (padRead(reg[i])==target[i]) continue;
+        for (unsigned n=0;n<3;++n) padWrite(reg[n],padUbwcDiag.boot[n]);
+        __asm__ volatile("dsb sy" ::: "memory");
+        ++padUbwcDiag.rejected;
+        return;
+    }
+    ++padUbwcDiag.configured;
+    __atomic_store_n(&padUbwcDiag.ready,1u,__ATOMIC_RELEASE);
+}
+static bool padAnyUnderrun() {
+    return (__atomic_load_n(&padIrqDiag.underrun[1], __ATOMIC_RELAXED) |
+            __atomic_load_n(&padIrqDiag.underrun[2], __ATOMIC_RELAXED)) != 0u;
+}
+void padUpdateDpuPerf(bool cwb) const {
+    if (padBlanked || padDcsAsleep || !padReady) return;
+    unsigned layers = 0u;
+    bool scaled = false;
+    for (unsigned l = 0u; l < kPadLayers; ++l) {
+        if (!padCurActive[l]) continue;
+        ++layers;
+        if (padGeomScaled(padCurGeom[l])) scaled = true;
+    }
+    const bool dpActive = (opd2404_dpu_power_refmask() & OPD2404_DPU_CLIENT_DP) != 0u;
+    opd2404_dpu_update_perf(padActivePanelHz ? padActivePanelHz : 120u,
+                            layers ? layers : 1u, scaled, cwb, dpActive, padAnyUnderrun());
+}
+bool padEnsureDsiMaps() {
+    static constexpr uint32_t kDsiAddr[2] = {0x0ae94000u, 0x0ae96000u};
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (!padDsiHost[i]) {
+            padDsiHostMap[i] = padMapWindow(kDsiAddr[i], 0x1000u, kIOMapInhibitCache);
+            if (!padDsiHostMap[i]) return false;
+            padDsiHost[i] = reinterpret_cast<volatile uint32_t *>(padDsiHostMap[i]->getVirtualAddress());
+        }
+    }
+    return true;
+}
 bool padQualify() {
     if (padTried) return padQualified;
     if (!primary || !bootMapping || bootMapping->getPhysicalAddress() != padBase ||
         bootMapping->getLength() < 12000 * padHeight) return false;
     opd2404_flip_stats[0] = 1;
-    if (!padDisplayBusLive()) return false;
-    padDpuMap = padMapWindow(0x0ae00000, 0x50000, kIOMapInhibitCache);
-    if (!padDpuMap) return false;
+    bool needCold = !padDisplayBusLive();
+    if (!needCold) {
+        padDpuMap = padMapWindow(0x0ae00000, 0x84000, kIOMapInhibitCache);
+        if (!padDpuMap) return false;
+        padDpu = reinterpret_cast<volatile uint32_t *>(padDpuMap->getVirtualAddress());
+        needCold = (padRead(0x36000) != 1u || padRead(0x160f4) != 6u);
+    }
+    if (needCold) {
+        padFormat = 0x237ffu;
+        padPattern = 0x03020001u;
+        padVig1OutXy = 750u;
+        padActivePanelHz = 120u;
+        if (!padColdBringup(true)) return false;
+        __atomic_store_n(&opd2404_panel_mode[1], 120u, __ATOMIC_RELEASE);
+        __atomic_store_n(&opd2404_panel_active_hz, 120, __ATOMIC_RELEASE);
+        for (unsigned t = 0; t < 40u && padRead(0x16018); ++t) IOSleep(1);
+    }
     padTried = true;
-    padDpu = reinterpret_cast<volatile uint32_t *>(padDpuMap->getVirtualAddress());
     if (padRead(0) != 0xa0000000 || padRead(0x160f4) != 6 ||
         padRead(0x160fc) != 0xf0000 || padRead(0x160e8) != 15 ||
         padRead(0x36000) != 1 || padRead(0x37000) != 1 || padRead(0x16018)) return false;
@@ -986,6 +1381,7 @@ bool padQualify() {
         padOpModeSaved[i] = padRead(p + 0x38);
         padFetchCfgSaved[i] = padRead(p + 0x48);
     }
+    padConfigureUbwc();
     padQseedVersion = padRead(padPipe(0) + 0xa00);
     padVig1OutXy = padRead(padPipe(1) + 0x10);
     opd2404_dpu_detach_stats[24] = padCtlLayerSaved[0];
@@ -1039,8 +1435,7 @@ bool padQualify() {
 }
 // The stock CSOT 60/120 Hz pair has identical clocks, active pixels, panel
 // commands, and horizontal timing. Only VFP changes (2382 to 26 lines).
-// The observed inherited fetch start is in the first two lines after active
-// video and fits both modes. Both DSI hosts and both INTFs must agree.
+// Restore the exact firmware fetch trigger on handoff failure.
 static constexpr unsigned padHTotal = 738, padSlowLines = 4712, padFastLines = 2356;
 
 void padSetPeriods(volatile uint32_t *host[2], unsigned lines) {
@@ -1049,6 +1444,7 @@ void padSetPeriods(volatile uint32_t *host[2], unsigned lines) {
         __asm__ volatile("dsb sy" ::: "memory");
         host[i][0x2c / 4] = ((lines - 1) << 16) | (padHTotal - 1);
         host[i][0x1e4 / 4] = 1;
+        padWrite(0x36170 + 0x1000 * i, lines==padSlowLines ? 1720279u : padTiming(120)->fetchStart());
         padWrite(0x3600c + 0x1000 * i, lines * padHTotal);
     }
     __asm__ volatile("dsb sy" ::: "memory");
@@ -1122,80 +1518,244 @@ void padSelectRefresh() {
     }
     for (auto &map : maps) OSSafeReleaseNULL(map);
 }
-IOReturn padSwitchPanelHz(unsigned targetHz) {
-    if (targetHz != 60u && targetHz != 120u) return kIOReturnBadArgument;
-    if (!padDsiHost[0] || !padDsiHost[1] || !padDpu || padBlanked || opd2404_panel_mode[1] != 120u)
-        return kIOReturnNotReady;
-    if (targetHz == padActivePanelHz) return kIOReturnSuccess;
-    if (padRead(0x16018) & (1u << 31)) return kIOReturnBusy;
-    const unsigned lines = (targetHz == 60u) ? padSlowLines : padFastLines;
-    padSetPeriods(padDsiHost, lines);
-    padActivePanelHz = targetHz;
-    padPeriodEst = {};
-    padLastHwVblankAbs = 0;
-    __atomic_store_n(&opd2404_panel_active_hz, int(targetHz), __ATOMIC_RELEASE);
-    __atomic_fetch_add(&opd2404_panel_hz_switches, 1u, __ATOMIC_RELAXED);
-    return kIOReturnSuccess;
+#include "PadDpuPanel.inc"
+#include "PadDpuDsc.inc"
+#include "PadDpuColor.inc"
+#include "PadDpuWriteback.inc"
+static unsigned padAutoNextHz(unsigned cur, unsigned maxHz, bool up) {
+    static constexpr unsigned kRates[7] = {30u, 48u, 50u, 60u, 90u, 120u, 144u};
+    if (up) {
+        if (cur < 120u && maxHz >= 120u) return 120u; // snappy ProMotion wake from idle/scroll
+        for (unsigned r : kRates) if (r > cur && r <= maxHz) return r;
+        return maxHz;
+    }
+    unsigned best = 30u;
+    for (unsigned r : kRates) if (r <= cur && r <= maxHz) best = r;
+    return best;
 }
 void padAutoHzObserveSwap(uint64_t nowAbs) {
-    if (!__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE) || padBlanked) return;
+    const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+    if (!mode || padBlanked) return;
+    const unsigned maxHz = (mode >= 2) ? 144u : 120u;
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
-    if (padActivePanelHz == 60u) {
-        // At 60 Hz panel latches are physically 16.67 ms apart, so detect >60 Hz demand
-        // via a queued backlog at latch time rather than impossible <12.5 ms latch spacing.
-        if (pendingSwapRequest() != nullptr) {
-            if (++padAutoFastStreak >= 2u) {
-                (void)padSwitchPanelHz(120u);
-                padAutoWinStartNs = nowNs;
-                padAutoWinSwaps = 0u;
-                padAutoFastStreak = 0u;
-            }
-        } else {
+    const unsigned curHz = padActivePanelHz ? padActivePanelHz : 120u;
+    const bool backlog = pendingSwapRequest() != nullptr;
+    const uint64_t upThreshNs = 1000000000ULL / (curHz + 10u);
+    const uint64_t dtNs = (padAutoLastSwapNs && nowNs > padAutoLastSwapNs) ? (nowNs - padAutoLastSwapNs) : 0ULL;
+    if (curHz < maxHz && (backlog || (dtNs && dtNs < upThreshNs))) {
+        if (++padAutoFastStreak >= 2u) {
+            const unsigned target = padAutoNextHz(curHz, maxHz, true);
+            if (target != curHz) (void)padSwitchPanelHz(target);
+            padAutoWinStartNs = nowNs;
+            padAutoWinSwaps = 0u;
             padAutoFastStreak = 0u;
         }
-    } else if (padAutoLastSwapNs && nowNs > padAutoLastSwapNs) {
-        const uint64_t dtNs = nowNs - padAutoLastSwapNs;
-        if (dtNs < 12500000ULL) ++padAutoFastStreak;
-        else if (dtNs >= 13500000ULL) padAutoFastStreak = 0u;
+    } else if (!backlog && (!dtNs || dtNs >= 1000000000ULL / curHz)) {
+        padAutoFastStreak = 0u;
     }
     padAutoLastSwapNs = nowNs;
     if (!padAutoWinStartNs) padAutoWinStartNs = nowNs;
     ++padAutoWinSwaps;
     if (nowNs >= padAutoWinStartNs + 1000000000ULL) {
-        if (padActivePanelHz == 120u && padAutoWinSwaps <= 64u && padAutoFastStreak == 0u) {
-            (void)padSwitchPanelHz(60u);
+        if (curHz > 30u && padAutoFastStreak == 0u) {
+            static constexpr unsigned kRates[7] = {30u, 48u, 50u, 60u, 90u, 120u, 144u};
+            unsigned want = 30u;
+            for (unsigned r : kRates) {
+                if (r > maxHz) break;
+                if (padAutoWinSwaps <= r + 2u) { want = r; break; }
+                want = r;
+            }
+            if (want < curHz) (void)padSwitchPanelHz(want);
         }
         padAutoWinStartNs = nowNs;
         padAutoWinSwaps = 0u;
     }
-    if (padAutoHzTimer && padActivePanelHz == 120u) {
-        padAutoHzTimer->setTimeoutMS(500);
-    }
+    if (padAutoHzTimer && padActivePanelHz > 30u)
+        padAutoHzTimer->setTimeoutMS(padActivePanelHz > 60u ? 500 : 1800);
 }
 static void padAutoHzIdleFired(OSObject *owner, IOTimerEventSource *) {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
     if (!__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE) || self->padBlanked || self->padPending) return;
-    if (self->padActivePanelHz == 120u) {
-        uint64_t nowNs = 0;
-        absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-        if (!self->padAutoLastSwapNs || nowNs >= self->padAutoLastSwapNs + 400000000ULL) {
-            if (self->padSwitchPanelHz(60u) == kIOReturnBusy && self->padAutoHzTimer)
-                self->padAutoHzTimer->setTimeoutMS(50);
-        }
+    if (self->padActivePanelHz <= 30u) return;
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    const uint64_t idleNs = self->padAutoLastSwapNs ? (nowNs - self->padAutoLastSwapNs) : 3000000000ULL;
+    const unsigned target = (self->padActivePanelHz > 60u) ? (idleNs >= 400000000ULL ? 60u : 0u)
+                                                           : (idleNs >= 2000000000ULL ? 30u : 0u);
+    if (target) {
+        const IOReturn rc = self->padSwitchPanelHz(target);
+        if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(50);
+        else if (rc == kIOReturnSuccess && target > 30u && self->padAutoHzTimer)
+            self->padAutoHzTimer->setTimeoutMS(1800);
+    } else if (self->padAutoHzTimer) {
+        self->padAutoHzTimer->setTimeoutMS(400);
     }
 }
-static IOReturn padHzAction(OSObject *owner, void *arg0, void *, void *, void *) {
+bool padColdBringup(bool pulseReset) {
+    const auto *mode = padTiming(padActivePanelHz ? padActivePanelHz : 120u);
+    if (!mode) return false;
+    const bool dpActive = (opd2404_dpu_power_refmask() & OPD2404_DPU_CLIENT_DP) != 0u;
+    const bool wasDown = !opd2404_dpu_bus_live();
+    if (!opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_INTERNAL, true)) { padPanelDiag.failure = 10; return false; }
+    if (!padDpuMap) {
+        padDpuMap = padMapWindow(0x0ae00000u, 0x84000u, kIOMapInhibitCache);
+        if (!padDpuMap) { padPanelDiag.failure = 10; return false; }
+        padDpu = reinterpret_cast<volatile uint32_t *>(padDpuMap->getVirtualAddress());
+    }
+    if (&native_ufs_dpu_smmu_rearm) (void)native_ufs_dpu_smmu_rearm();
+    if (wasDown) (void)opd2404_dpu_vbif_init();
+    opd2404_dpu_invalidate_qos_cache();
+    if (!opd2404_dpu_dsi_power_on(false)) { padPanelDiag.failure = 11; return false; }
+    IOSleep(1);
+    if (!padEnsureDsiMaps()) { padPanelDiag.failure = 11; return false; }
+    if (!padEnsureDscCold()) { padPanelDiag.failure = 11; return false; }
+    // Send all LP11 panel reset & DCS/PPS init BEFORE starting CTL0 or enabling video mode:
+    // triggering CTL_START/CTL_PERIPH_FLUSH while DSI_CTRL is in command-only mode (0x1f5)
+    // latches CMD_MODE_MDP_BUSY (0x5) and blocks subsequent DMA SW triggers (0x8007).
+    if (!padResetMap) padResetMap = padMapWindow(0x0f185000u, 0x1000u, kIOMapInhibitCache);
+    if (pulseReset) (void)padPulsePanelReset();
+    if (!padSendDcs(padDcsOn)) { padPanelDiag.failure = 12; return false; }
+    if (padDsc && padDsc->verified && !padDscSendPps()) { padPanelDiag.failure = 13; return false; }
+    if (!padSameDcs(mode->select, padPanelModes[0].select) && !padSendDcs(mode->select)) { padPanelDiag.failure = 14; return false; }
+    if (padCabcMode && padSetCabc(padCabcMode) != kIOReturnSuccess) { padPanelDiag.failure = 14; return false; }
+    opd2404_dpu_dsi_set_video(true);
+    const uint32_t savedIntrEn = dpActive ? (padRead(0x1010u) & (padExtVblank | padIntfUnderrun[0])) : 0u;
+    const pad_dpu::bringup::Timing tm{
+        mode->hpw, mode->hbp, mode->hfp, mode->vpw, mode->vbp, mode->vfp, padWidth, padHeight
+    };
+    const uint32_t fmt = padFormat ? padFormat : 0x237ffu;
+    const uint32_t pat = padPattern ? padPattern : 0x03020001u;
+    const uint32_t fetchCfg = padFetchCfgSaved[0] ? padFetchCfgSaved[0] : 0x87u;
+    // Program VIG0..3 FDT QoS/CDP before CTL_START/INTF_EN to avoid frame-0 underruns.
+    for (unsigned i = 0; i < 4u; ++i)
+        opd2404_dpu_setup_pipe_qos(i, false, false, true, true);
+    pad_dpu::bringup::programCore(
+        [this](uint32_t off, uint32_t v) { padWrite(off, v); },
+        padDsc->lane, tm, padBase, padUbwcStatic, fmt, pat, fetchCfg);
+    if (savedIntrEn) padWrite(0x1010u, savedIntrEn);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (mode->hz != 120u) padApplyPeriods(*mode);
+    padWrite(0x3608cu, 0x11u);
+    padWrite(0x3708cu, 0x11u);
+    padWrite(0x360a8u, 3u);
+    padWrite(0x370a8u, 3u);
+    // Start master INTF1 first (sde_encoder_phys_vid.c:1261); mirror to INTF2 only if needed.
+    padWrite(0x36000u, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!(padRead(0x37000u) & 1u)) padWrite(0x37000u, 1u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!padConfirmPeriods(*mode)) { padPanelDiag.failure = 15; return false; }
+    padPanelDiag.failure = 0;
+    padDmaInited = false;
+    padInitDmaPipes();
+    padSuspendIrqs(false);
+    if (padVblankSource && padVblank.lock) {
+        const auto st = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+        padVblank.regs = padDpu;
+        padVblank.registerMap = padDpuMap;
+        padSetUnderrunIrqLocked(padIntfUnderrun[1] | padIntfUnderrun[2], true);
+        IOSimpleLockUnlockEnableInterrupt(padVblank.lock, st);
+    }
+    padDma45Inited = false;
+    padDmaWasActive = false;
+    padVigWasUbwc = false;
+    padDmaWasUbwc = false;
+    padVigWasExtFmt = false;
+    padPipeCpMask = 0u;
+    padUsedPipeMask = 0xfu;
+    padUsedMrMask = 0u;
+    padLayoutLatched = false;
+    padLayoutQueued = false;
+    padCustomMode = false;
+    padDeepAsleep = false;
+    padDsiAsleep = false;
+    padDcsAsleep = false;
+    ++padPanelDiag.reinit;
+    padApplyBorderAndDim(padCurBg, padDimArgb, true);
+    if (padDimArgb || (padCurBg & 0x00ffffffu)) padWrite(0x16018u, 0x3c0u);
+    (void)padRestoreColor();
+    padPeriodEst = {};
+    padLastHwVblankAbs = 0;
+    return true;
+}
+IOReturn padColdReset() {
+    if (!padReady || !padQualified || padBlanked || padDcsAsleep || padChangingMode)
+        return kIOReturnNotReady;
+    padWaitForCapture();
+    if (padWbArmed || padWbBusy) return kIOReturnBusy;
+    if (padPending) {
+        const uint64_t end = nowUs() + 2u * 1000000u / (padActivePanelHz ? padActivePanelHz : 120u) + 5000u;
+        while (padPending && (padRead(0x360ac) == padFrame[0] || padRead(0x370ac) == padFrame[1]) && nowUs() < end)
+            IOSleep(1);
+        padLatch();
+    }
+#if PAD_BACKLIGHT_PM
+    (void)opd2404_backlight_power(false);
+#endif
+    if (!padBlankForSleep()) {
+#if PAD_BACKLIGHT_PM
+        (void)opd2404_backlight_power(true);
+#endif
+        return kIOReturnBusy;
+    }
+    const bool slept = padPanelStandby(true);
+    if (!slept) {
+        if (padDpu && padDisplayBusLive()) {
+            padWrite(0x36000u, 0u);
+            padWrite(0x37000u, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            IOSleep(2);
+            opd2404_dpu_dsi_power_off();
+        }
+        padDsiAsleep = true;
+    }
+    IOSleep(100);
+    const bool woke = slept ? padPanelStandby(false) : padColdBringup(true);
+    padBlanked = !woke;
+#if PAD_BACKLIGHT_PM
+    if (woke) (void)opd2404_backlight_power(true);
+#endif
+    if (woke) {
+        padArmVblank();
+        kickSwapQueue();
+    }
+    return woke ? kIOReturnSuccess : kIOReturnIOError;
+}
+static IOReturn padHzAction(OSObject *owner, void *arg0, void *operation, void *target, void *) {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
     const unsigned reqHz = static_cast<unsigned>(uintptr_t(arg0));
-    if (reqHz == 0u) {
-        __atomic_store_n(&opd2404_panel_auto_hz, 1, __ATOMIC_RELEASE);
-        if (self->padAutoHzTimer && self->padActivePanelHz == 120u)
-            self->padAutoHzTimer->setTimeoutMS(500);
+    if (uintptr_t(operation)==PadColdReset) return self->padColdReset();
+    if (uintptr_t(operation)==PadSetHsic) return self->padSetHsic(reqHz);
+    if (uintptr_t(operation)==PadSetDither) return self->padSetDither(reqHz);
+    if (uintptr_t(operation)==PadSetIgc) return self->padSetIgc(reqHz);
+    if (uintptr_t(operation)==PadSetGamut) return self->padSetGamut(reqHz);
+    if (uintptr_t(operation)==PadReleaseDma45) return self->padReleaseDma45();
+    if (uintptr_t(operation)==PadSetDim) return self->padSetDim(reqHz);
+    if (uintptr_t(operation)==PadEndCapture) {
+        self->padWbClosing=true;
+        self->padWaitForCapture();
         return kIOReturnSuccess;
     }
-    __atomic_store_n(&opd2404_panel_auto_hz, 0, __ATOMIC_RELEASE);
-    return self->padSwitchPanelHz(reqHz);
+    if (uintptr_t(operation)==PadCapture) return self->padWbCapture(reqHz,static_cast<PadWbTarget *>(target));
+    if (uintptr_t(operation)==PadSetCabc) {
+        if (self->padDcsAsleep || self->padChangingMode || self->padBlanked) return kIOReturnNotReady;
+        return self->padSetCabc(reqHz);
+    }
+    if (reqHz == 0u) {
+        if (!padTiming(self->padActivePanelHz)) {
+            IOReturn status = self->padSwitchPanelHz(120);
+            if (status != kIOReturnSuccess) return status;
+        }
+        const int aMode = (self->padActivePanelHz == 144u) ? 2 : 1;
+        __atomic_store_n(&opd2404_panel_auto_hz, aMode, __ATOMIC_RELEASE);
+        if (self->padAutoHzTimer && self->padActivePanelHz > 30u)
+            self->padAutoHzTimer->setTimeoutMS(self->padActivePanelHz > 60u ? 500 : 1800);
+        return kIOReturnSuccess;
+    }
+    const auto rc = self->padSwitchPanelHz(reqHz);
+    if (rc == kIOReturnSuccess) __atomic_store_n(&opd2404_panel_auto_hz, 0, __ATOMIC_RELEASE);
+    return rc;
 }
 bool padInitialize() {
     if (padReady) return true;
@@ -1225,16 +1785,25 @@ bool padInitialize() {
     padPackWorker = thread_call_allocate_with_priority(padFrameWorker, &padJob, THREAD_CALL_PRIORITY_USER);
     unsigned mode = 0;
     if (PE_get_default("opd2404-dpu-scanout", &mode, sizeof(mode)) && mode == 2 &&
-        &native_ufs_dpu_map && &native_ufs_dpu_state && native_ufs_dpu_state == 0x80000004) {
-        directPages = static_cast<uint64_t *>(IOMallocData(8192 * sizeof(uint64_t)));
+        &native_ufs_dpu_map && &native_ufs_dpu_state && (native_ufs_dpu_state >> 31)) {
+        directPages = static_cast<uint64_t *>(IOMallocData(16384 * sizeof(uint64_t)));
         padUseSlots = directPages != nullptr;
     }
     padReady = true;
+    opd2404_dpu_rm_register_release(&padRmReleaseDpCb);
+    (void)opd2404_dpu_power_init();
+    (void)opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_INTERNAL, true);
+    opd2404_dpu_dsi_capture_boot();
+    (void)opd2404_dpu_vbif_init();
+    for (unsigned i = 0; i < 4u; ++i)
+        opd2404_dpu_setup_pipe_qos(i, false, false, true, true);
     unsigned cpuPresent = 0;
     padCommitDirect = PAD_DPU_COMMIT_ACTIVE &&
                       PE_parse_boot_argn("offline-legacy-cpu-present", &cpuPresent, sizeof(cpuPresent)) &&
                       cpuPresent == 1;
     padInitVblank(loop);
+    padReadDscHandoff();
+    padInitPanelMonitor(loop);
     auto *stats = OSSerializer::forTarget(nullptr, padSerializeScanout);
     if (stats) {
         setProperty("CaihongScanout", stats);
@@ -1432,8 +2001,10 @@ bool padDraw(const uint8_t *source, uint64_t stride, uint64_t length, bool half)
     return true;
 }
 bool padBlankForSleep() {
+    padWaitForCapture();
     if (!padInitialize()) return false;
     if (padBlanked) return true;
+    if (padWbArmed && (!padDisplayBusLive() || !padWbDrain())) return false;
     // Both targets remain owned by this display. A previously scheduled latch
     // can still occur while macOS finishes the sleep transition.
     for (unsigned i = 0; i < padChunks; ++i)
@@ -1448,11 +2019,15 @@ bool padBlankForSleep() {
         // references until the pipes have latched the replacement.
         padProgram(false);
         if (!padWaitBootLatch()) return false;
+        padWatchLatch(true);
         pendingSlot = shownSlot = -1;
-        padPendingSlot1 = padShownSlot1 = padAllocSlot0 = -1;
+        padPendingSlot1 = padShownSlot1 = -1;
+        padDropExtraLayers();
         padNextTail = padTailShown = false;
         padCurActive[0] = padCurActive[1] = false;
         padNextActive[0] = padNextActive[1] = false;
+        padCurFormat[0] = padCurFormat[1] = padNextFormat[0] = padNextFormat[1] = 0u;
+        padCurTransfer[0] = padCurTransfer[1] = padNextTransfer[0] = padNextTransfer[1] = 0u;
         padSyncValidatedState();
         OSSafeReleaseNULL(padShownView);
         OSSafeReleaseNULL(padNextView);
@@ -1494,13 +2069,110 @@ void padInitDmaPipes() {
         const unsigned lm = padLm(i);
         padWrite(lm + 0x08, 0u);
         padWrite(lm + 0x10, 0u);
-        // LM Stage 6 (DPU_STAGE_4, LM_BLEND4 @ +0x80): premultiplied BGRA alpha-over.
+        // LM stages 4..10 (CTL stages 6..12, +0x80..+0x110): premultiplied BGRA alpha-over.
         // const_alpha: fg=0xff (bits 23:16), bg=0x00 (bits 7:0).
         // blend_op: FG_ALPHA_FG_CONST(0<<0) | BG_ALPHA_FG_PIXEL(2<<8) | BG_INV_ALPHA(1<<10) = 0x600.
-        padWrite(lm + 0x84, 0x00ff0000u);
-        padWrite(lm + 0x80, 0x00000600u);
+        for (unsigned st = 4u; st < 11u; ++st) {
+            const unsigned bo = lm + 0x20u + st * 0x18u;
+            padWrite(bo + 0x04u, 0x00ff0000u);
+            padWrite(bo + 0x00u, 0x00000600u);
+        }
+        opd2404_dpu_setup_pipe_qos(4u + i, false, false, true, true);
     }
     padDmaInited = true;
+}
+void padInitDma45() {
+    if (padDma45Inited || opd2404_dpu_rm_dp_active()) return;
+    const unsigned vig0 = padPipe(0);
+    const uint32_t fetchCfg = padRead(vig0 + 0x48);
+    const uint32_t clkCtrl = padRead(vig0 + 0x330);
+    for (unsigned i = 4u; i < 6u; ++i) {
+        const unsigned d = padDma(i);
+        padWrite(d + 0x28, 0u);
+        padWrite(d + 0x3c, 0u);
+        padWrite(d + 0x40, 0u);
+        padWrite(d + 0x44, 0u);
+        padWrite(d + 0x48, fetchCfg);
+        padWrite(d + 0xb4, 0u);
+        padWrite(d + 0x170, 0u);
+        padWrite(d + 0x330, clkCtrl);
+        opd2404_dpu_setup_pipe_qos(4u + i, false, false, true, true);
+    }
+    padDma45Inited = true;
+}
+bool padApplyBorderAndDim(uint32_t bgArgb, uint32_t dimArgb, bool force) {
+    bool wrote = false;
+    if (force || bgArgb != padAppliedBg) {
+        uint32_t c0 = 0u, c1 = 0u;
+        pad_dpu::rm::packBorderColor(bgArgb, c0, c1);
+        for (unsigned i = 0; i < 4u; ++i) {
+            const unsigned lm = padLm(i);
+            padWrite(lm + 0x08u, c0);
+            padWrite(lm + 0x10u, c1);
+        }
+        padAppliedBg = bgArgb;
+        padDpuPerf.bgArgb = bgArgb;
+        wrote = true;
+    }
+    if (force || dimArgb != padDpuPerf.dimArgb) {
+        uint32_t c0 = 0u, c1 = 0u, alpha = 0u;
+        pad_dpu::rm::packDimColor(dimArgb, c0, c1, alpha);
+        const uint32_t sz = (padHeight << 16) | 750u;
+        for (unsigned i = 0; i < 4u; ++i) {
+            // Stage 8 (CTL stage 10, LM_BLEND8 @ +0xe0): reserved above 4 active SSPP layers (5..8).
+            const unsigned bo = padLm(i) + 0x20u + 8u * 0x18u;
+            if (alpha) {
+                padWrite(bo + 0x08u, c0);
+                padWrite(bo + 0x0cu, c1);
+                padWrite(bo + 0x10u, sz);
+                padWrite(bo + 0x14u, 0u);
+                padWrite(bo + 0x00u, 1u << 16); // enable FG color fill, const FG/BG alpha
+                padWrite(bo + 0x04u, (alpha << 16) | (0xffu - alpha));
+            } else {
+                padWrite(bo + 0x00u, 0x00000600u);
+                padWrite(bo + 0x04u, 0x00ff0000u);
+            }
+        }
+        padDpuPerf.dimArgb = dimArgb;
+        wrote = true;
+    }
+    return wrote;
+}
+IOReturn padSetDim(uint32_t argb) {
+    if (!padDpu || !padQualified || !padDisplayBusLive()) return kIOReturnNotReady;
+    padDimArgb = argb;
+    if (padApplyBorderAndDim(padCurBg, padDimArgb, true)) {
+        __asm__ volatile("dsb sy" ::: "memory");
+        padWrite(0x16018u, 0x3c0u);
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    return kIOReturnSuccess;
+}
+IOReturn padReleaseDma45() {
+    padDma45Inited = false;
+    padLayoutLatched = padLayoutQueued = false;
+    if (!(padUsedPipeMask & 0x300u) || !padDpu || !padDisplayBusLive()) {
+        padUsedPipeMask &= ~0x300u;
+        padUsedMrMask &= ~0x300u;
+        padPipeCpMask &= ~0x300u;
+        return kIOReturnSuccess;
+    }
+    for (unsigned i = 0; i < 4u; ++i) padWrite(0x160b8u + i * 4u, 0u);
+    padWrite(0x160fcu, padRead(0x160fcu) & ~0x30u);
+    const uint32_t mask = (1u << 13) | (1u << 14) | (1u << 17) | 0x3c0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+    padWrite(0x16018u, mask);
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (unsigned t = 0; t < 35u; ++t) {
+        if (!(padRead(0x16018u) & ((1u << 13) | (1u << 14)))) break;
+        IOSleep(1);
+    }
+    padUsedPipeMask &= ~0x300u;
+    padUsedMrMask &= ~0x300u;
+    padPipeCpMask &= ~0x300u;
+    padCurPlan = {};
+    padDpuCount(padDpuPerf.rmReleases);
+    return kIOReturnSuccess;
 }
 uint32_t padPairX0(unsigned i) const {
     return (padVig1OutXy == 750u) ? ((i < 2u) ? 0u : 1500u) : (i * 750u);
@@ -1517,26 +2189,54 @@ unsigned padDirectCleanBytes(uint64_t physical, uint64_t viewLen, unsigned linea
 }
 PadUbwcScanInfo padQuerySlotUbwc(int slot, unsigned stride, const PadScanGeom &g) const {
     PadUbwcScanInfo info{};
-    if (slot < 0 || slot >= int(kDirectSlots) || padGeomScaled(g)) return info;
-    if (__atomic_load_n(&opd2404_dpu_ubwc_scanout, __ATOMIC_RELAXED) == 0)
-        return info;
+    if (slot < 0 || slot >= int(kDirectSlots) || !opd2404_dpu_ubwc_ready()) return info;
     const PadUbwcScanInfo &su = padSlotUbwc[slot];
-    if (!su.active || stride != su.pixelPitch)
+    if (!su.active || stride != su.pixelPitch ||
+        !pad_dpu::ubwcCovers(su.totalBytes,su.pixelOffset,stride,su.flagPitch,
+                             uint64_t(g.sx)+g.sw,uint64_t(g.sy)+g.sh))
         return info;
     return su;
 }
+void padClearPipeErrors(unsigned p, bool vig, unsigned idx) {
+    // The status is sticky until W1C. Preserve evidence from every
+    // programmed pipe, including faults between userspace samples.
+    if (vig ? padVigWasUbwc : padDmaWasUbwc) {
+        const uint32_t data=padRead(p+0x138), meta=padRead(p+0x12c);
+        padDpuCount(padDpuPerf.ubwcSamples);
+        if (data) { padDpuCount(padDpuPerf.ubwcDataErrors); padDpuPerf.ubwcLastData=data; }
+        if (meta) { padDpuCount(padDpuPerf.ubwcMetaErrors); padDpuPerf.ubwcLastMeta=meta; }
+        if (data || meta) padDpuPerf.ubwcErrorPipes |= 1u<<(idx+(vig ? 0 : 4));
+        if (meta) padWrite(p+0x12c,1u<<31);
+    }
+    padWrite(p+0x138,1u<<31);
+}
+static uint8_t padReadTransfer(OSObject *surface, uint32_t fourcc) {
+    if (!surface || fourcc == 0x42475241u || fourcc == 0x26424741u)
+        return static_cast<uint8_t>(pad_dpu::Transfer::Sdr);
+    uint8_t tr = (fourcc == 0x52476841u && halfOfferFormat() != NGP_RGBA16F_ENCODED)
+        ? static_cast<uint8_t>(pad_dpu::Transfer::Linear)
+        : static_cast<uint8_t>(pad_dpu::Transfer::Sdr);
+    uint32_t seed = 0u;
+    OSObject *attr = pad_surface_copy_value(surface, "TransferFunction", &seed);
+    if (attr) {
+        if (auto *s = OSDynamicCast(OSString, attr)) {
+            if (s->isEqualTo("Linear")) tr = static_cast<uint8_t>(pad_dpu::Transfer::Linear);
+            else if (s->isEqualTo("SMPTE_ST_2084_PQ")) tr = static_cast<uint8_t>(pad_dpu::Transfer::Pq);
+            else if (s->isEqualTo("ITU_R_2100_HLG")) tr = static_cast<uint8_t>(pad_dpu::Transfer::Hlg);
+            else if (s->isEqualTo("sRGB") || s->isEqualTo("ITU_R_709_2") || s->isEqualTo("ITU_R_2020"))
+                tr = static_cast<uint8_t>(pad_dpu::Transfer::Sdr);
+        }
+        attr->release();
+    }
+    return tr;
+}
 void padProgramPipeSurface(unsigned p, bool isVig, unsigned idx, uint32_t addr, unsigned stride,
-                           uint32_t bgraPat, const PadUbwcScanInfo &u, bool resetUbwc) {
-    const uint32_t baseOp = (isVig ? padOpModeSaved[idx] : 0u) | (1u << 31);
+                           uint32_t bgraPat, const PadUbwcScanInfo &u, bool resetUbwc,
+                           bool scaled=false, uint32_t fourcc=0u, uint8_t transfer=0u, uint8_t flip=0u) {
+    const uint32_t flipBits = ((flip & 1u) ? (1u << 13) : 0u) | ((flip & 2u) ? (1u << 14) : 0u);
+    const uint32_t baseOp = ((isVig && idx < 4u) ? padOpModeSaved[idx] : 0u) | (1u << 31) | flipBits;
+    const uint32_t cpBit = 1u << (isVig ? idx : (4u + idx));
     if (u.active) {
-        // SM8650 (DPU 10.0, ubwc_4_0_hbb16):
-        //   SRC0 = macrotile pixels (iova + pixelOffset), SRC2 = flag/meta plane (iova),
-        //   YSTRIDE0 = pixelPitch, YSTRIDE1 = flagPitch,
-        //   SRC_FORMAT = padFormat | (MDP_FETCH_UBWC(2) << 30) = 0x800237ff,
-        //   UNPACK_PATTERN = ABGR8888 (C2_R|C0_G<<8|C1_B<<16|C3_A<<24 = 0x03010002) matching GPU WZYX,
-        //   SRC_OP_MODE |= MDSS_MDP_OP_BWC_EN (BIT 0),
-        //   UBWC_STATIC_CTRL (+0x44) = BIT(30) (UBWC_4_0 non-YUV),
-        //   FETCH_CONFIG (+0x48) = 0x87 | ((HBB(16) - 13) << 18) = 0x000c0087.
         padWrite(p + 0x14, addr + u.pixelOffset);
         padWrite(p + 0x18, 0u);
         padWrite(p + 0x1c, addr);
@@ -1546,69 +2246,171 @@ void padProgramPipeSurface(unsigned p, bool isVig, unsigned idx, uint32_t addr, 
         padWrite(p + 0x30, padFormat | (2u << 30));
         padWrite(p + 0x34, 0x03010002u);
         padWrite(p + 0x38, baseOp | (1u << 0));
-        padWrite(p + 0x44, 0x40000000u);
-        padWrite(p + 0x48, 0x000c0087u);
-        padWrite(p + 0x138, 0x80000000u);
+        const bool stats=isVig && scaled;
+        if (stats) padWrite(p + 0x7c,0);
+        padWrite(p + 0x44, 0x40000000u | (stats ? 1u<<24 : 0));
+        padWrite(p + 0x48, padUbwcFetch);
+        if (padPipeCpMask & cpBit) {
+            padWrite(p + 0x200u, 0u);
+            padWrite(p + 0x700u, 0u);
+            padPipeCpMask &= ~cpBit;
+        }
+        padClearPipeErrors(p,isVig,idx);
     } else {
+        pad_dpu::PixelFormat pf{padFormat, bgraPat, 4u, false, false, false};
+        if (fourcc && fourcc != 0x42475241u && fourcc != 0x26424741u)
+            (void)pad_dpu::decodePixelFormat(fourcc, 0u, padFormat, padPattern, pf);
         padWrite(p + 0x14, addr);
         padWrite(p + 0x24, stride);
-        padWrite(p + 0x30, padFormat);
-        padWrite(p + 0x34, bgraPat);
-        if (resetUbwc) {
+        padWrite(p + 0x30, pf.srcFormat);
+        padWrite(p + 0x34, pf.unpackPattern);
+        if (resetUbwc || pf.is10Bit || pf.isFp16 || flipBits) {
             padWrite(p + 0x18, 0u);
             padWrite(p + 0x1c, 0u);
             padWrite(p + 0x20, 0u);
             padWrite(p + 0x28, 0u);
             padWrite(p + 0x38, baseOp);
             padWrite(p + 0x44, 0u);
-            padWrite(p + 0x48, padFetchCfgSaved[idx] ? padFetchCfgSaved[idx] : 0x000c0087u);
-            padWrite(p + 0x138, 0x80000000u);
+            const uint32_t fCfg = (idx < 4u && padFetchCfgSaved[idx]) ? padFetchCfgSaved[idx] : 0x000c0087u;
+            padWrite(p + 0x48, fCfg);
+            if (resetUbwc) padClearPipeErrors(p,isVig,idx);
+        }
+        const auto tr = static_cast<pad_dpu::Transfer>(transfer);
+        const uint32_t fp16 = pf.isFp16 ? pad_dpu::fp16OpMode(tr, pad_dpu::Transfer::Sdr) : 0u;
+        const uint32_t ucsc = (!pf.isFp16) ? pad_dpu::ucscOpMode(tr, pad_dpu::Transfer::Sdr) : 0u;
+        if (fp16 || ucsc || (padPipeCpMask & cpBit)) {
+            padWrite(p + 0x200u, fp16);
+            padWrite(p + 0x700u, ucsc);
+            if (fp16 || ucsc) padPipeCpMask |= cpBit;
+            else padPipeCpMask &= ~cpBit;
         }
     }
+    opd2404_dpu_setup_pipe_qos(isVig ? idx : (4u + idx), u.active, scaled, true, true);
 }
-void padProgramLayers(const bool active[2], const uint32_t addr[2], const unsigned stride[2],
-                      const PadScanGeom geom[2], const PadUbwcScanInfo ubwc[2]) {
+void padProgramLayerState(const bool *active, const uint32_t *addr, const unsigned *stride,
+                      const PadScanGeom *geom, const PadUbwcScanInfo *ubwc,
+                      const pad_dpu::Video *video, const pad_dpu::rm::Plan &route, bool reuse,
+                      const uint32_t *fmt = nullptr, const uint8_t *tr = nullptr,
+                      const uint8_t *flip = nullptr, uint32_t bg = 0u) {
     const uint32_t bgraPat = (3u << 24) | (padPattern & 0xffffffu);
-    const bool two = active[0] && active[1];
-    int vigLayer = -1, dmaLayer = -1;
-    uint32_t vigStage = 5u, dmaStage = 6u;
-    if (!two) {
-        vigLayer = active[0] ? 0 : (active[1] ? 1 : -1);
-        vigStage = 5u;
-    } else {
-        const bool vigOnTop = !padGeomScaled(geom[0]) && padGeomScaled(geom[1]);
-        if (vigOnTop) {
-            dmaLayer = 0; dmaStage = 5u;
-            vigLayer = 1; vigStage = 6u;
-        } else {
-            vigLayer = 0; vigStage = 5u;
-            dmaLayer = 1; dmaStage = 6u;
+    const unsigned count = __builtin_popcount(route.activeMask);
+    if (!reuse) {
+        bool anyScaled = false;
+        for (unsigned l = 0; l < kPadLayers; ++l)
+            if (active[l] && geom[l].scaled()) { anyScaled = true; break; }
+        const bool dpActive = (opd2404_dpu_power_refmask() & OPD2404_DPU_CLIENT_DP) != 0u;
+        opd2404_dpu_update_perf(padActivePanelHz ? padActivePanelHz : 120u,
+                                count ? count : 1u, anyScaled, padWbBusy || padWbArmed,
+                                dpActive, padAnyUnderrun());
+    }
+    padDpuCount(padDpuPerf.layers[count]);
+    const bool simpleFull = route.activeMask == 1 && geom[0] == padFullGeom && !video[0].enabled() &&
+                            (!flip || !(flip[0] & 3u));
+    const bool two = count == 2;
+    bool anyFlip = false;
+    for (unsigned l = 0; l < kPadLayers; ++l) {
+        if (!active[l]) continue;
+        if (flip && (flip[l] & 3u)) anyFlip = true;
+        if (geom[l].scaled()) padDpuCount(padDpuPerf.scaled);
+        if (video[l].enabled()) {
+            padDpuCount(video[l].ten ? padDpuPerf.video10 : padDpuPerf.video8);
+            padDpuPerf.csc = video[l].matrix;
+            if (video[l].transfer == uint8_t(pad_dpu::Transfer::Pq) ||
+                video[l].transfer == uint8_t(pad_dpu::Transfer::Hlg)) padDpuCount(padDpuPerf.fmtHdr);
+        } else if (fmt) {
+            if (fmt[l] == 0x6c313072u) padDpuCount(padDpuPerf.fmt10);
+            else if (fmt[l] == 0x52476841u) padDpuCount(padDpuPerf.fmtFp16);
+            if (tr && (tr[l] == uint8_t(pad_dpu::Transfer::Pq) || tr[l] == uint8_t(pad_dpu::Transfer::Hlg)))
+                padDpuCount(padDpuPerf.fmtHdr);
         }
     }
-    const bool simpleFull = (!two && vigLayer >= 0 && geom[vigLayer] == padFullGeom);
+    if (reuse) {
+        uint32_t mask = 0u;
+        for (unsigned k = 0; k < route.count; ++k) {
+            const auto &it = route.items[k];
+            const unsigned p = pad_dpu::rm::ssppBase(it.pipe);
+            const bool vig = pad_dpu::rm::isVig(it.pipe);
+            const unsigned l = it.layer;
+            if (it.rect == 1u) {
+                padWrite(p + 0x18u, addr[l]);
+            } else if (video[l].enabled()) {
+                padWrite(p + 0x14u, addr[l] + video[l].yBase);
+                padWrite(p + 0x18u, addr[l] + video[l].uvBase);
+            } else if (ubwc[l].active) {
+                padWrite(p + 0x14u, addr[l] + ubwc[l].pixelOffset);
+                padWrite(p + 0x1cu, addr[l]);
+                padClearPipeErrors(p, vig, vig ? it.pipe : (it.pipe - 4u));
+                if (vig && padGeomScaled(geom[l])) padDpuCount(padDpuPerf.scaledUbwc);
+            } else {
+                padWrite(p + 0x14u, addr[l]);
+            }
+            mask |= pad_dpu::rm::ctlFlushBit(it.pipe);
+        }
+        if (padApplyBorderAndDim(bg, padDimArgb, false)) mask |= 0x3c0u;
+        if (padVigWasUbwc || padDmaWasUbwc)
+            __atomic_fetch_add(&opd2404_dpu_ubwc_flips, 1u, __ATOMIC_RELAXED);
+        if (two) __atomic_fetch_add(&opd2404_dpu_detach_stats[33], 1u, __ATOMIC_RELAXED);
+        else if (!simpleFull) __atomic_fetch_add(&opd2404_dpu_detach_stats[2], 1u, __ATOMIC_RELAXED);
+        padLastFlushMask = mask;
+        __asm__ volatile("dsb sy" ::: "memory");
+        padWrite(0x16018, mask);
+        __asm__ volatile("dsb sy" ::: "memory");
+        return;
+    }
     if (simpleFull && !padCustomMode) {
-        const PadUbwcScanInfo &u = ubwc[vigLayer];
+        const PadUbwcScanInfo &u = ubwc[0];
+        const uint32_t f0 = fmt ? fmt[0] : 0u;
+        const uint8_t t0 = tr ? tr[0] : 0u;
         for (unsigned i = 0; i < 4; ++i) {
             const unsigned p = padPipe(i);
-            padProgramPipeSurface(p, true, i, addr[vigLayer], stride[vigLayer], bgraPat, u, padVigWasUbwc);
+            padProgramPipeSurface(p, true, i, addr[0], stride[0], bgraPat, u,
+                                  padVigWasUbwc || padVigWasExtFmt, false, f0, t0);
         }
+        uint32_t fMask = padPipeMask;
+        if (padApplyBorderAndDim(bg, padDimArgb, false)) fMask |= 0x3c0u;
         padVigWasUbwc = u.active;
+        padVigWasExtFmt = (f0 == 0x6c313072u || f0 == 0x52476841u || t0 != 0u);
+        padUsedPipeMask = 0xfu;
+        padUsedMrMask = 0u;
+        padCurPlan = route;
         if (u.active) __atomic_fetch_add(&opd2404_dpu_ubwc_flips, 1u, __ATOMIC_RELAXED);
-        padLastFlushMask = padPipeMask | padShadowFlushMask;
+        padLastFlushMask = fMask | padShadowFlushMask;
         __asm__ volatile("dsb sy" ::: "memory");
-        padWrite(0x16018, padPipeMask);
+        padWrite(0x16018, fMask);
         __asm__ volatile("dsb sy" ::: "memory");
         return;
     }
     if (!padDmaInited) padInitDmaPipes();
-    static constexpr uint32_t kVigFlush[4] = {1u << 0, 1u << 1, 1u << 2, 1u << 18};
-    static constexpr uint32_t kDmaFlush[4] = {1u << 11, 1u << 12, 1u << 24, 1u << 25};
+    if (route.usesDma45 && !padDma45Inited) padInitDma45();
+    (void)padApplyBorderAndDim(bg, padDimArgb, false);
+    const bool dpActive = opd2404_dpu_rm_dp_active();
     uint32_t fetchActive = 0u;
     uint32_t flushMask = (1u << 17) | 0x3c0u;
-    bool vigOn[4] = {}, dmaOn[4] = {};
-    if (vigLayer >= 0) {
+    for (unsigned pi = 0; pi < pad_dpu::rm::kNumPipes; ++pi) {
+        if ((padUsedMrMask & (1u << pi)) && !(route.mrPipeMask & (1u << pi)) && (pi < 8u || !dpActive)) {
+            padWrite(pad_dpu::rm::ssppBase(pi) + 0x170u, 0u);
+            flushMask |= pad_dpu::rm::ctlFlushBit(pi);
+        }
+    }
+    bool vigUbwc = false, dmaUbwc = false, vigTop = false;
+    uint32_t ext[4][5]{};
+    for (unsigned m = 0; m < 4u; ++m) ext[m][0] = (1u << 24);
+    for (unsigned k = 0; k < route.count; ++k) {
+        const auto &it = route.items[k];
+        if (it.rect != 0u || !pad_dpu::rm::isVig(it.pipe)) continue;
+        const unsigned i = it.pipe;
+        const unsigned vigLayer = it.layer;
+        const auto &v = video[vigLayer];
+        const bool yuv = v.enabled();
+        vigUbwc |= ubwc[vigLayer].active;
+        vigTop |= it.stage >= 6u;
+        if (!yuv && (padCscMask & (1u << i))) {
+            padWrite(padPipe(i)+0x1a00, 0);
+            padCscMask &= ~(1u<<i);
+        }
         const PadScanGeom &g = geom[vigLayer];
-        const bool scaled = padGeomScaled(g);
+        const bool scaled = padGeomScaled(g) || yuv;
+        if (scaled && ubwc[vigLayer].active) padDpuCount(padDpuPerf.scaledUbwc);
         const uint32_t stepX = scaled ? static_cast<uint32_t>((uint64_t(g.sw) << 21) / g.dw) : (1u << 21);
         const uint32_t stepY = scaled ? static_cast<uint32_t>((uint64_t(g.sh) << 21) / g.dh) : (1u << 21);
         // Stock SM8650 libqseed3.so (QSEED3_V1_9_LITE, hw ver 0x3003) + msm_drm sde_hw_setup_scaler3:
@@ -1632,26 +2434,21 @@ void padProgramLayers(const bool active[2], const uint32_t addr[2], const unsign
             if (clean > 0) return static_cast<int32_t>((clean + 0x1fffffLL) >> 21);
             return -static_cast<int32_t>((-clean) >> 21);
         };
-        for (unsigned i = 0; i < 4; ++i) {
+        {
             const unsigned p = padPipe(i);
             const unsigned q = p + 0xa00;
-            const uint32_t lmX0 = i * 750u, lmX1 = lmX0 + 750u;
-            const uint32_t ox0 = g.dx > lmX0 ? g.dx : lmX0;
-            const uint32_t ox1 = (g.dx + g.dw) < lmX1 ? (g.dx + g.dw) : lmX1;
-            flushMask |= kVigFlush[i];
-            if (ox0 >= ox1) {
-                padWrite(q + 0x04, padQseedOpSaved[i]);
-                continue;
-            }
-            vigOn[i] = true;
-            fetchActive |= (1u << (16u + i));
-            const uint32_t outX = ox0 - padPairX0(i), outY = g.dy, outW = ox1 - ox0, outH = g.dh;
+            const uint32_t ox0 = it.ox0, ox1 = it.ox1;
+            const uint8_t fl = flip ? (flip[vigLayer] & 3u) : 0u;
+            flushMask |= pad_dpu::rm::ctlFlushBit(it.pipe);
+            fetchActive |= pad_dpu::rm::fetchActiveBit(it.pipe);
+            const uint32_t outX = ox0 - padPairX0(it.slice), outY = g.dy, outW = ox1 - ox0, outH = g.dh;
             uint32_t srcX = 0, srcY = g.sy, srcW = 0, srcH = g.sh;
             uint32_t initX = 0, initY = 0;
             uint32_t peLr = 0, peTb = 0, reqW = 0, reqH = g.sh;
             uint32_t preloadX = 4u, preloadY = 2u;
+            uint32_t uvPhaseX=0, uvPhaseY=0, uvPe=0, uvSize=0, uvLoadX=0, uvLoadY=0;
             if (!scaled) {
-                srcX = g.sx + (ox0 - g.dx);
+                srcX = (fl & 1u) ? (g.sx + g.sw - (ox1 - g.dx)) : (g.sx + (ox0 - g.dx));
                 srcW = outW;
                 reqW = srcW;
             } else {
@@ -1659,10 +2456,12 @@ void padProgramLayers(const bool active[2], const uint32_t addr[2], const unsign
                 int64_t relX0s = p0 >> 21;
                 if (relX0s < 0) relX0s = 0;
                 if (relX0s >= int64_t(g.sw)) relX0s = int64_t(g.sw) - 1;
+                if (yuv) relX0s &= ~1LL;
                 const uint32_t relX0 = static_cast<uint32_t>(relX0s);
                 const int64_t pEnd = gInitX + int64_t(ox1 - 1u - g.dx) * int64_t(stepX);
                 int64_t relX1s = (pEnd >> 21) + 1;
                 if (relX1s <= relX0s) relX1s = relX0s + 1;
+                if (yuv) relX1s = (relX1s + 1) & ~1LL;
                 if (relX1s > int64_t(g.sw)) relX1s = int64_t(g.sw);
                 const uint32_t relX1 = static_cast<uint32_t>(relX1s);
                 srcX = g.sx + relX0;
@@ -1699,6 +2498,23 @@ void padProgramLayers(const bool active[2], const uint32_t addr[2], const unsign
                 if (plY > 127) plY = 127;
                 preloadX = static_cast<uint32_t>(plX);
                 preloadY = static_cast<uint32_t>(plY);
+                if (yuv) {
+                    // Calculate CbCr taps in the subsampled coordinate
+                    // system before masking the signed phase. Halving
+                    // the encoded luma phase loses one bit at seams.
+                    const int64_t x = (pipeInitX >> 1) - (1LL<<19);
+                    const int64_t y = (gInitY >> 1) - (1LL<<19);
+                    uvPhaseX = uint32_t(x) & 0x1fffffu;
+                    uvPhaseY = uint32_t(y) & 0x1fffffu;
+                    const int32_t le = qseedLeftExt(x, 5);
+                    const int32_t re = qseedRightExt(x, outW, stepX/2, srcW/2, 5);
+                    const int32_t left = le < 0 ? 0 : le < availLeft/2 ? le : availLeft/2;
+                    const int32_t right = re < 0 ? 0 : re < availRight/2 ? re : availRight/2;
+                    uvPe = (uint32_t(left)<<8) | (uint32_t(right)<<24);
+                    uvSize = ((srcH/2)<<16) | (srcW/2 + left + right);
+                    uvLoadX = uint32_t(12 + left - le);
+                    uvLoadY = uint32_t(4 - qseedLeftExt(y, 1));
+                }
             }
             const uint32_t srcSize = (srcH << 16) | srcW;
             const uint32_t reqSize = (reqH << 16) | reqW;
@@ -1708,117 +2524,145 @@ void padProgramLayers(const bool active[2], const uint32_t addr[2], const unsign
             padWrite(p + 0x10, (outY << 16) | outX);
             // SM8650 (DPU 10.0) requires MDSS_MDP_OP_PE_OVERRIDE (BIT 31) and explicit
             // SW_PIX_EXT programming on every active pipe (both unscaled and scaled).
-            padProgramPipeSurface(p, true, i, addr[vigLayer], stride[vigLayer], bgraPat,
-                                  scaled ? PadUbwcScanInfo{} : ubwc[vigLayer], true);
+            if (yuv) {
+                padProgramVideo(i, addr[vigLayer], v);
+                if (fl) padWrite(p + 0x38u, padRead(p + 0x38u) | ((fl & 1u) ? (1u << 13) : 0u) | ((fl & 2u) ? (1u << 14) : 0u));
+                padCscMask |= 1u << i;
+                if (v.transfer != 0u) padPipeCpMask |= (1u << i);
+            } else {
+                const uint32_t flFmt = fmt ? fmt[vigLayer] : 0u;
+                const uint8_t tl = tr ? tr[vigLayer] : 0u;
+                padProgramPipeSurface(p, true, i, addr[vigLayer], stride[vigLayer], bgraPat,
+                                      ubwc[vigLayer], true, scaled, flFmt, tl, fl);
+            }
+            if (!(route.mrPipeMask & (1u << it.pipe))) padWrite(p + 0x170u, 0u);
             padWrite(p + 0x100, peLr);
             padWrite(p + 0x104, peTb);
             padWrite(p + 0x108, reqSize);
-            padWrite(p + 0x110, peLr);
+            padWrite(p + 0x110, yuv ? uvPe : peLr);
             padWrite(p + 0x114, peTb);
-            padWrite(p + 0x118, reqSize);
+            padWrite(p + 0x118, yuv ? uvSize : reqSize);
             padWrite(p + 0x120, peLr);
             padWrite(p + 0x124, peTb);
             padWrite(p + 0x128, reqSize);
             if (scaled) {
-                const uint32_t preloadReg = (preloadY << 24) | (preloadX << 16) | (preloadY << 8) | preloadX;
+                const uint32_t preloadReg = ((yuv ? uvLoadY : preloadY) << 24) |
+                                            ((yuv ? uvLoadX : preloadX) << 16) | (preloadY << 8) | preloadX;
                 padWrite(q + 0x90, initX & 0x1fffffu);
                 padWrite(q + 0x94, initY & 0x1fffffu);
-                padWrite(q + 0x98, initX & 0x1fffffu);
-                padWrite(q + 0x9c, initY & 0x1fffffu);
+                padWrite(q + 0x98, yuv ? uvPhaseX : initX);
+                padWrite(q + 0x9c, yuv ? uvPhaseY : initY);
                 padWrite(q + 0x10, stepX & 0xffffffu);
                 padWrite(q + 0x14, stepY & 0xffffffu);
-                padWrite(q + 0x18, stepX & 0xffffffu);
-                padWrite(q + 0x1c, stepY & 0xffffffu);
+                padWrite(q + 0x18, yuv ? (stepX/2u) : stepX);
+                padWrite(q + 0x1c, yuv ? (stepY/2u) : stepY);
                 padWrite(q + 0x20, preloadReg);
                 padWrite(q + 0x40, reqSize);
-                padWrite(q + 0x44, reqSize);
+                padWrite(q + 0x44, yuv ? uvSize : reqSize);
                 padWrite(q + 0x48, (outH << 16) | outW);
                 // EN | BIL(3)<<16 | NON_DX(BIT14) | ALPHA_EN(BIT10) | ALPHA_BIL(1)<<29
-                padWrite(q + 0x04, (1u << 0) | (3u << 16) | (1u << 14) | (1u << 10) | (1u << 29));
+                const uint32_t vFmt = fmt ? fmt[vigLayer] : 0u;
+                const bool isDx = v.ten || vFmt == 0x6c313072u || vFmt == 0x52476841u;
+                padWrite(q + 0x04, 1u | (3u<<16) | (isDx ? 0u : 1u<<14) |
+                         (yuv ? (1u<<12) | (3u<<24) : (1u<<10) | (1u<<29)));
             } else {
                 padWrite(q + 0x04, padQseedOpSaved[i]);
             }
         }
     }
-    if (dmaLayer >= 0) {
+    // Program DMA0..5 REC0 items, then SmartDMA v2.5 REC1 items (after REC0 sets YSTRIDE0[15:0]).
+    for (unsigned k = 0; k < route.count; ++k) {
+        const auto &it = route.items[k];
+        if (it.rect != 0u || pad_dpu::rm::isVig(it.pipe)) continue;
+        const unsigned dIdx = it.pipe - 4u;
+        const unsigned dmaLayer = it.layer;
+        dmaUbwc |= ubwc[dmaLayer].active;
         const PadScanGeom &g = geom[dmaLayer];
-        for (unsigned i = 0; i < 4; ++i) {
-            const uint32_t lmX0 = i * 750u, lmX1 = lmX0 + 750u;
-            const uint32_t ox0 = g.dx > lmX0 ? g.dx : lmX0;
-            const uint32_t ox1 = (g.dx + g.dw) < lmX1 ? (g.dx + g.dw) : lmX1;
-            if (ox0 >= ox1) continue;
-            dmaOn[i] = true;
-            fetchActive |= (1u << i);
-            flushMask |= kDmaFlush[i];
-            const unsigned d = padDma(i);
-            const uint32_t outX = ox0 - padPairX0(i), outY = g.dy, outW = ox1 - ox0, outH = g.dh;
-            const uint32_t srcX = g.sx + (ox0 - g.dx), srcY = g.sy;
-            const uint32_t srcSize = (outH << 16) | outW;
-            padWrite(d + 0x00, srcSize);
-            padWrite(d + 0x08, (srcY << 16) | srcX);
-            padWrite(d + 0x0c, srcSize);
-            padWrite(d + 0x10, (outY << 16) | outX);
-            padProgramPipeSurface(d, false, i, addr[dmaLayer], stride[dmaLayer], bgraPat,
-                                  ubwc[dmaLayer], true);
-            padWrite(d + 0x100, 0u);
-            padWrite(d + 0x104, 0u);
-            padWrite(d + 0x108, srcSize);
-            padWrite(d + 0x110, 0u);
-            padWrite(d + 0x114, 0u);
-            padWrite(d + 0x118, srcSize);
-            padWrite(d + 0x120, 0u);
-            padWrite(d + 0x124, 0u);
-            padWrite(d + 0x128, srcSize);
+        const uint8_t fl = flip ? (flip[dmaLayer] & 3u) : 0u;
+        fetchActive |= pad_dpu::rm::fetchActiveBit(it.pipe);
+        flushMask |= pad_dpu::rm::ctlFlushBit(it.pipe);
+        const unsigned d = padDma(dIdx);
+        const uint32_t outX = it.ox0 - padPairX0(it.slice), outY = g.dy;
+        const uint32_t outW = it.ox1 - it.ox0, outH = g.dh;
+        const uint32_t srcX = (fl & 1u) ? (g.sx + g.sw - (it.ox1 - g.dx)) : (g.sx + (it.ox0 - g.dx));
+        const uint32_t srcSize = (outH << 16) | outW;
+        padWrite(d + 0x00, srcSize);
+        padWrite(d + 0x08, (g.sy << 16) | srcX);
+        padWrite(d + 0x0c, srcSize);
+        padWrite(d + 0x10, (outY << 16) | outX);
+        padProgramPipeSurface(d, false, dIdx, addr[dmaLayer], stride[dmaLayer], bgraPat,
+                              ubwc[dmaLayer], true, false,
+                              fmt ? fmt[dmaLayer] : 0u, tr ? tr[dmaLayer] : 0u, fl);
+        padWrite(d + 0x100, 0u); padWrite(d + 0x104, 0u); padWrite(d + 0x108, srcSize);
+        padWrite(d + 0x110, 0u); padWrite(d + 0x114, 0u); padWrite(d + 0x118, srcSize);
+        padWrite(d + 0x120, 0u); padWrite(d + 0x124, 0u); padWrite(d + 0x128, srcSize);
+        if (!(route.mrPipeMask & (1u << it.pipe))) padWrite(d + 0x170u, 0u);
+    }
+    for (unsigned k = 0; k < route.count; ++k) {
+        const auto &it = route.items[k];
+        if (it.rect != 1u) continue;
+        const unsigned l = it.layer;
+        const unsigned p = pad_dpu::rm::ssppBase(it.pipe);
+        const PadScanGeom &g = geom[l];
+        const uint32_t outX = it.ox0 - padPairX0(it.slice), outW = it.ox1 - it.ox0, outH = it.oy1 - it.oy0;
+        const uint32_t srcX = g.sx + (it.ox0 - g.dx);
+        const uint32_t sz = (outH << 16) | outW;
+        pad_dpu::PixelFormat pf{padFormat, bgraPat, 4u, false, false, false};
+        const uint32_t f = fmt ? fmt[l] : 0u;
+        if (f && f != 0x42475241u && f != 0x26424741u)
+            (void)pad_dpu::decodePixelFormat(f, 0u, padFormat, padPattern, pf);
+        padWrite(p + 0x160u, sz);
+        padWrite(p + 0x164u, (it.oy0 << 16) | outX);
+        padWrite(p + 0x16cu, sz);
+        padWrite(p + 0x168u, (g.sy << 16) | srcX);
+        padWrite(p + 0x174u, pf.srcFormat);
+        padWrite(p + 0x178u, pf.unpackPattern);
+        padWrite(p + 0x17cu, 1u << 31);
+        padWrite(p + 0x18u, addr[l]);
+        padWrite(p + 0x24u, (padRead(p + 0x24u) & 0xffffu) | ((stride[l] & 0xffffu) << 16));
+        padWrite(p + 0x170u, (it.mrMode == pad_dpu::rm::kTimeMx) ? 7u : 3u);
+        flushMask |= pad_dpu::rm::ctlFlushBit(it.pipe);
+    }
+    for (unsigned i = 0; i < 4u; ++i) {
+        if (!(route.pipeMask & (1u << i))) {
+            padWrite(padPipe(i) + 0xa04u, padQseedOpSaved[i]);
+            if (padCscMask & (1u << i)) { padWrite(padPipe(i) + 0x1a00u, 0u); padCscMask &= ~(1u << i); }
         }
     }
-    if (padDmaWasActive) flushMask |= padDmaPipeMask;
-    if (padVig1OutXy == 750u) {
-        uint32_t l01 = (1u << 24);
-        if (vigOn[0]) l01 |= (vigStage << 0);
-        if (vigOn[1]) l01 |= (vigStage << 3);
-        if (dmaOn[0]) l01 |= (dmaStage << 18);
-        if (dmaOn[1]) l01 |= (dmaStage << 21);
-        padWrite(0x16000, l01);
-        padWrite(0x16004, l01);
-        padWrite(0x16040, 0u);
-        padWrite(0x16044, 0u);
-        padWrite(0x16070, 0u);
-        padWrite(0x16074, 0u);
-        uint32_t l23 = (1u << 24);
-        if (vigOn[2]) l23 |= (vigStage << 6);
-        if (vigOn[3]) l23 |= (vigStage << 26);
-        uint32_t e23 = 0u;
-        if (dmaOn[2]) e23 |= (dmaStage << 0);
-        if (dmaOn[3]) e23 |= (dmaStage << 4);
-        padWrite(0x16008, l23);
-        padWrite(0x1600c, l23);
-        padWrite(0x16048, 0u);
-        padWrite(0x1604c, 0u);
-        padWrite(0x16078, e23);
-        padWrite(0x1607c, e23);
-    } else {
-        static constexpr uint32_t kVigShift[4] = {0, 3, 6, 26};
-        for (unsigned i = 0; i < 4; ++i) {
-            uint32_t l = (1u << 24);
-            uint32_t e2 = 0u;
-            if (vigOn[i]) l |= (vigStage << kVigShift[i]);
-            if (dmaOn[i]) {
-                if (i == 0) l |= (dmaStage << 18);
-                else if (i == 1) l |= (dmaStage << 21);
-                else if (i == 2) e2 |= (dmaStage << 0);
-                else e2 |= (dmaStage << 4);
-            }
-            padWrite(0x16000 + i * 4, l);
-            padWrite(0x16040 + i * 4, 0u);
-            padWrite(0x16070 + i * 4, e2);
+    for (unsigned k = 0; k < route.count; ++k) {
+        const auto &it = route.items[k];
+        if (padVig1OutXy == 750u) {
+            const unsigned baseLm = (it.slice / 2u) * 2u;
+            pad_dpu::rm::encodeStage(it.pipe, it.rect, it.stage, ext[baseLm]);
+            pad_dpu::rm::encodeStage(it.pipe, it.rect, it.stage, ext[baseLm + 1u]);
+        } else {
+            pad_dpu::rm::encodeStage(it.pipe, it.rect, it.stage, ext[it.slice]);
         }
+    }
+    for (unsigned m = 0; m < 4u; ++m) {
+        padWrite(0x16000u + m * 4u, ext[m][0]);
+        padWrite(0x16040u + m * 4u, ext[m][1]);
+        padWrite(0x16070u + m * 4u, ext[m][2]);
+        padWrite(0x160a0u + m * 4u, ext[m][3]);
+        padWrite(0x160b8u + m * 4u, ext[m][4]);
+    }
+    for (unsigned pi = 0; pi < pad_dpu::rm::kNumPipes; ++pi) {
+        if ((padUsedPipeMask & (1u << pi)) && !(route.pipeMask & (1u << pi)) && (pi < 8u || !dpActive))
+            flushMask |= pad_dpu::rm::ctlFlushBit(pi);
     }
     padWrite(0x160fc, fetchActive);
     padCustomMode = !simpleFull;
-    padDmaWasActive = (dmaLayer >= 0);
-    padVigWasOnTop = (two && vigLayer == 1);
-    padVigWasUbwc = (vigLayer >= 0 && !padGeomScaled(geom[vigLayer]) && ubwc[vigLayer].active);
-    padDmaWasUbwc = (dmaLayer >= 0 && ubwc[dmaLayer].active);
+    padDmaWasActive = (route.pipeMask & 0x3f0u) != 0u;
+    padUsedPipeMask = route.pipeMask;
+    padUsedMrMask = route.mrPipeMask;
+    padCurPlan = route;
+    padVigWasOnTop = vigTop;
+    padVigWasUbwc = vigUbwc;
+    padDmaWasUbwc = dmaUbwc;
+    if (route.borrowed) padDpuCount(padDpuPerf.rmBorrows);
+    if (route.usesDma45) padDpuCount(padDpuPerf.rmDma45);
+    if (route.usesMr) padDpuCount(padDpuPerf.rmMultiRect);
+    if (anyFlip) padDpuCount(padDpuPerf.flipFlips);
     if (padVigWasUbwc || padDmaWasUbwc) __atomic_fetch_add(&opd2404_dpu_ubwc_flips, 1u, __ATOMIC_RELAXED);
     if (two) __atomic_fetch_add(&opd2404_dpu_detach_stats[33], 1u, __ATOMIC_RELAXED);
     else if (!simpleFull) __atomic_fetch_add(&opd2404_dpu_detach_stats[2], 1u, __ATOMIC_RELAXED);
@@ -1827,16 +2671,71 @@ void padProgramLayers(const bool active[2], const uint32_t addr[2], const unsign
     padWrite(0x16018, flushMask);
     __asm__ volatile("dsb sy" ::: "memory");
 }
+void padProgramLayers(const bool *active, const uint32_t *addr, const unsigned *stride,
+                      const PadScanGeom *geom, const PadUbwcScanInfo *ubwc,
+                      const pad_dpu::Video *video, const pad_dpu::rm::Plan &route,
+                      const uint32_t *fmt = nullptr, const uint8_t *tr = nullptr,
+                      const uint8_t *flip = nullptr, uint32_t bg = 0u) {
+    const auto began=mach_absolute_time();
+    const auto writes=padRegWrites;
+    const pad_dpu::FetchLayout previous{padCurActive,padCurStride,padCurGeom,padCurUbwcInfo,padCurVideo,padCurFormat,padCurTransfer};
+    const pad_dpu::FetchLayout requested{active,stride,geom,ubwc,video,fmt,tr};
+    bool flipSame = true;
+    for (unsigned l = 0; l < kPadLayers; ++l)
+        if (active[l] && (flip ? flip[l] : 0u) != padCurFlip[l]) { flipSame = false; break; }
+    // Only the two-interface latch publishes a reusable register image.
+    // Cursor-only updates, cancellation and timing changes invalidate it.
+    padLayoutQueued=padPending && !padCanceled && !padChangingMode && !padBlanked && route.activeMask;
+    const bool reuse=padLayoutQueued && padLayoutLatched && !padShadowFlushMask &&
+        padCurPlan.count > 0 && !(padCurPlan.usesDma45 && opd2404_dpu_rm_dp_active()) &&
+        flipSame && bg == padCurBg &&
+        &opd2404_dpu_reuse_layout && __atomic_load_n(&opd2404_dpu_reuse_layout,__ATOMIC_RELAXED) &&
+        requested.matches(previous);
+    padLayoutLatched=false;
+    padProgramLayerState(active,addr,stride,geom,ubwc,video,reuse ? padCurPlan : route,reuse,fmt,tr,flip,bg);
+    const auto elapsed=mach_absolute_time()-began;
+    unsigned kind=0;
+    for (unsigned i=0;i<kPadLayers;++i) if (active[i]) {
+        if (video[i].enabled()) { kind=2; break; }
+        if (geom[i].scaled()) kind=1;
+    }
+    auto &p=padPrograms[kind][reuse ? 1 : 0];
+    __atomic_fetch_add(&p.writes,uint32_t(padRegWrites-writes),__ATOMIC_RELAXED);
+    __atomic_fetch_add(&p.ticks,elapsed,__ATOMIC_RELAXED);
+    __atomic_fetch_add(&p.calls,1ull,__ATOMIC_RELAXED);
+}
 void padProgram(bool tail, uint32_t directAddress = 0, unsigned directStride = 0,
-                PadUbwcScanInfo directUbwc = {}) {
+                PadUbwcScanInfo directUbwc = {}, uint32_t directFormat = 0u, uint8_t directTransfer = 0u) {
     if (directAddress) {
-        const bool active[2] = {true, false};
-        const uint32_t addr[2] = {directAddress, 0u};
-        const unsigned stride[2] = {directStride, 0u};
-        const PadScanGeom geom[2] = {padFullGeom, padFullGeom};
-        const PadUbwcScanInfo ubwc[2] = {directUbwc, {}};
-        padProgramLayers(active, addr, stride, geom, ubwc);
+        const bool active[kPadLayers] = {true, false};
+        const uint32_t addr[kPadLayers] = {directAddress, 0u};
+        const unsigned stride[kPadLayers] = {directStride, 0u};
+        const PadScanGeom geom[kPadLayers] = {padFullGeom, padFullGeom};
+        const PadUbwcScanInfo ubwc[kPadLayers] = {directUbwc, {}};
+        const uint32_t fmts[kPadLayers] = {directFormat, 0u};
+        const uint8_t trs[kPadLayers] = {directTransfer, 0u};
+        pad_dpu::Video video[kPadLayers]{};
+        pad_dpu::rm::LayerCaps caps[kPadLayers]{};
+        padBuildRmCaps(active, geom, video, ubwc, fmts, trs, nullptr, caps);
+        pad_dpu::rm::Plan route{};
+        if (pad_dpu::rm::allocate(active, geom, video, caps, !opd2404_dpu_rm_dp_active(),
+                                  padVig1OutXy == 750u, route))
+            padProgramLayers(active, addr, stride, geom, ubwc, video, route, fmts, trs, nullptr, 0u);
         return;
+    }
+    if (padPipeCpMask) {
+        const bool dpActive = opd2404_dpu_rm_dp_active();
+        for (unsigned i = 0; i < 6u; ++i) {
+            if (i < 4u && (padPipeCpMask & (1u << i))) { padWrite(padPipe(i) + 0x200u, 0u); padWrite(padPipe(i) + 0x700u, 0u); }
+            if ((i < 4u || !dpActive) && (padPipeCpMask & (1u << (4u + i)))) { padWrite(padDma(i) + 0x200u, 0u); padWrite(padDma(i) + 0x700u, 0u); }
+        }
+        padPipeCpMask = 0u;
+    }
+    padVigWasExtFmt = false;
+    padLayoutQueued=padLayoutLatched=false;
+    if (padCscMask) {
+        for (unsigned i=0; i<4; ++i) if (padCscMask & (1u<<i)) padWrite(padPipe(i)+0x1a00, 0);
+        padCscMask = 0;
     }
     const unsigned address = tail ? padTail : padBase;
     const unsigned stride = tail ? padPitch : 12000;
@@ -1867,12 +2766,24 @@ void padProgram(bool tail, uint32_t directAddress = 0, unsigned directStride = 0
             padWrite(0x16000 + i * 4, padCtlLayerSaved[i]);
             padWrite(0x16040 + i * 4, 0u);
             padWrite(0x16070 + i * 4, 0u);
+            padWrite(0x160a0 + i * 4, 0u);
+            padWrite(0x160b8 + i * 4, 0u);
+        }
+        const bool dpActive = opd2404_dpu_rm_dp_active();
+        for (unsigned pi = 0; pi < pad_dpu::rm::kNumPipes; ++pi) {
+            if ((padUsedMrMask & (1u << pi)) && (pi < 8u || !dpActive))
+                padWrite(pad_dpu::rm::ssppBase(pi) + 0x170u, 0u);
+            if ((padUsedPipeMask & (1u << pi)) && pi >= 4u && (pi < 8u || !dpActive))
+                flushMask |= pad_dpu::rm::ctlFlushBit(pi);
         }
         padWrite(0x160fc, 0xf0000u);
         flushMask |= (padDmaWasActive ? padDmaPipeMask : 0u) | (1u << 17) | 0x3c0u;
         padCustomMode = false;
         padDmaWasActive = false;
         padVigWasOnTop = false;
+        padUsedPipeMask = 0xfu;
+        padUsedMrMask = 0u;
+        padCurPlan = {};
     }
     for (unsigned i = 0; i < 4; ++i) {
         const unsigned p = padPipe(i);
@@ -1889,7 +2800,7 @@ void padProgram(bool tail, uint32_t directAddress = 0, unsigned directStride = 0
             padWrite(p + 0x38, padOpModeSaved[i] | (1u << 31));
             padWrite(p + 0x44, 0u);
             padWrite(p + 0x48, padFetchCfgSaved[i] ? padFetchCfgSaved[i] : 0x000c0087u);
-            padWrite(p + 0x138, 0x80000000u);
+            padClearPipeErrors(p,true,i);
         }
     }
     padVigWasUbwc = false;
@@ -1928,6 +2839,8 @@ void padRecordQueueStats(const OriginalLegacySwapRequest *request) {
     }
 }
 void padFinishSubmitCommon(const OriginalLegacySwapRequest *request, bool isDirect) {
+    padReleaseReservations();
+    padRecoveryStage = 0;
     if (isDirect && padCommitDirect && padOverlapEnabled() && activateOnlyPendingSwap(request)) {
         padActiveRequest = request;
         __atomic_fetch_add(&opd2404_committed_swaps[0], 1, __ATOMIC_RELAXED);
@@ -1935,9 +2848,42 @@ void padFinishSubmitCommon(const OriginalLegacySwapRequest *request, bool isDire
     padArmVblank();
     ++opd2404_flip_stats[1];
     const bool irqTiming = padVblankSource && padVblankMisses < 2;
-    padTimer->setTimeoutUS(irqTiming ? (padActivePanelHz == 60u ? 20000 : 10000) : 200);
+    padTimer->setTimeoutUS(irqTiming ? (1200000u / padActivePanelHz) : 200u);
 }
-void padSubmit(const OriginalLegacySwapRequest *request, int slot = -1, unsigned stride = 0) {
+void padWatchScanout(unsigned i,int slot) {
+    const bool watch=slot>=0 && !padNextVideo[i].enabled() &&
+        (padNextGeom[i].scaled() || padSlotCompMem[slot]!=nullptr);
+    const uint64_t key=watch ? directSlots[slot].physical : 0;
+    if (watch) {
+        padArmedSlots|=1u<<slot;
+        padDpuCount(padPlaneUse.armed);
+        if (!padNextUbwcInfo[i].active) padDpuCount(padPlaneUse.linear);
+        if (key==__atomic_load_n(padPlaneUse.shown+i,__ATOMIC_ACQUIRE)) padDpuCount(padPlaneUse.repeated);
+    }
+    __atomic_store_n(padPlaneUse.next+i,key,__ATOMIC_RELEASE);
+    __atomic_store_n(padPlaneUse.anchors+i,watch && padSlotCompMem[slot] ? padSlotIosPa0[slot] : 0,__ATOMIC_RELEASE);
+}
+void padWatchLatch(bool clear) {
+    padLayoutLatched=padLayoutQueued && !clear && !padCanceled && !padLate &&
+                     !padRecoveryStage && !padBlanked && !padChangingMode;
+    padLayoutQueued=false;
+    if (clear) padReleaseReservations();
+    bool released=false;
+    for (unsigned i=0; i<kPadLayers; ++i) {
+        const auto pending=__atomic_load_n(padPlaneUse.next+i,__ATOMIC_ACQUIRE);
+        const auto shown=__atomic_load_n(padPlaneUse.shown+i,__ATOMIC_ACQUIRE);
+        released |= clear ? (shown || pending) : (shown && shown!=pending);
+        __atomic_store_n(padPlaneUse.shown+i,clear ? 0 : pending,__ATOMIC_RELEASE);
+        __atomic_store_n(padPlaneUse.next+i,0,__ATOMIC_RELEASE);
+        if (clear) __atomic_store_n(padPlaneUse.anchors+i,0,__ATOMIC_RELEASE);
+    }
+    padScanningSlots=clear ? 0 : padArmedSlots;
+    padArmedSlots=0;
+    padPublishScanoutKeys();
+    if (released && opd2404_scanout_released) opd2404_scanout_released();
+}
+void padSubmit(const OriginalLegacySwapRequest *request, int slot = -1, unsigned stride = 0,
+               uint32_t fourcc = 0u, uint8_t transfer = 0u) {
     if (slot >= 0) padRecordQueueStats(request);
     __asm__ volatile("dsb sy" ::: "memory");
     padStart = mach_absolute_time();
@@ -1960,13 +2906,29 @@ void padSubmit(const OriginalLegacySwapRequest *request, int slot = -1, unsigned
     padNextUbwcInfo[0] = u;
     padNextUbwcInfo[1] = {};
     padNextUbwc = u.active;
+    for (unsigned l=0; l<kPadLayers; ++l) {
+        padNextVideo[l] = {};
+        padNextFormat[l] = (l == 0 && slot >= 0) ? fourcc : 0u;
+        padNextTransfer[l] = (l == 0 && slot >= 0) ? transfer : 0u;
+        padNextFlip[l] = 0u;
+        if (l < 2) continue;
+        padExtraPending[l-2] = -1;
+        padExtraStride[l-2] = 0;
+        OSSafeReleaseNULL(padExtraNext[l-2]);
+        padNextUbwcInfo[l] = {};
+        padNextActive[l] = false;
+    }
     for (unsigned i = 0; i < 2; ++i) padFrame[i] = padRead(0x360ac + i * 0x1000);
-    padProgram(padNextTail, slot >= 0 ? directSlots[slot].iova : 0, stride, u);
+    for (unsigned i=0;i<kPadLayers;++i) padWatchScanout(i,i==0 ? slot : -1);
+    padNextBg = 0u;
+    padProgram(padNextTail, slot >= 0 ? directSlots[slot].iova : 0, stride, u, fourcc, transfer);
     padFinishSubmitCommon(request, slot >= 0);
 }
-void padSubmitLayers(const OriginalLegacySwapRequest *request, const bool active[2],
-                     const int slots[2], const unsigned strides[2], const PadScanGeom geoms[2],
-                     const bool updated[2]) {
+void padSubmitLayers(const OriginalLegacySwapRequest *request, const bool *active,
+                     const int *slots, const unsigned *strides, const PadScanGeom *geoms,
+                     const pad_dpu::Video *video, const PadSwapPlan &plan, const pad_dpu::rm::Plan &route,
+                     const uint32_t *fmts = nullptr, const uint8_t *trs = nullptr,
+                     const uint8_t *flips = nullptr) {
     padRecordQueueStats(request);
     __asm__ volatile("dsb sy" ::: "memory");
     padStart = mach_absolute_time();
@@ -1980,23 +2942,31 @@ void padSubmitLayers(const OriginalLegacySwapRequest *request, const bool active
     padNextTail = false;
     padNextStride = active[0] ? strides[0] : 0u;
     padNextStride1 = active[1] ? strides[1] : 0u;
-    padNextActive[0] = active[0];
-    padNextActive[1] = active[1];
-    padNextGeom[0] = geoms[0];
-    padNextGeom[1] = geoms[1];
-    const uint32_t addrs[2] = {
-        (active[0] && slots[0] >= 0) ? directSlots[slots[0]].iova : 0u,
-        (active[1] && slots[1] >= 0) ? directSlots[slots[1]].iova : 0u,
-    };
-    const PadUbwcScanInfo ubwcs[2] = {
-        (active[0] && slots[0] >= 0) ? (updated[0] ? padQuerySlotUbwc(slots[0], strides[0], geoms[0]) : padCurUbwcInfo[0]) : PadUbwcScanInfo{},
-        (active[1] && slots[1] >= 0) ? (updated[1] ? padQuerySlotUbwc(slots[1], strides[1], geoms[1]) : padCurUbwcInfo[1]) : PadUbwcScanInfo{},
-    };
-    padNextUbwcInfo[0] = ubwcs[0];
-    padNextUbwcInfo[1] = ubwcs[1];
-    padNextUbwc = ubwcs[0].active || ubwcs[1].active;
+    padNextUbwc = false;
+    uint32_t addrs[kPadLayers]{};
+    for (unsigned l=0; l<kPadLayers; ++l) {
+        padNextActive[l] = active[l];
+        padNextGeom[l] = geoms[l];
+        padNextVideo[l] = video[l];
+        padNextFormat[l] = (active[l] && fmts) ? fmts[l] : 0u;
+        padNextTransfer[l] = (active[l] && trs) ? trs[l] : 0u;
+        padNextFlip[l] = (active[l] && flips) ? flips[l] : 0u;
+        if (l >= 2) {
+            padExtraPending[l-2] = active[l] ? slots[l] : -1;
+            padExtraStride[l-2] = active[l] ? strides[l] : 0;
+        }
+        if (active[l]) {
+            addrs[l] = directSlots[slots[l]].iova;
+            padNextUbwcInfo[l] = plan.layers[l].updated ? padQuerySlotUbwc(slots[l], strides[l], geoms[l]) :
+                                                         padCurUbwcInfo[l];
+            padNextUbwc |= padNextUbwcInfo[l].active;
+        } else padNextUbwcInfo[l] = {};
+    }
     for (unsigned i = 0; i < 2; ++i) padFrame[i] = padRead(0x360ac + i * 0x1000);
-    padProgramLayers(active, addrs, strides, geoms, ubwcs);
+    for (unsigned i=0;i<kPadLayers;++i) padWatchScanout(i,active[i]?slots[i]:-1);
+    padNextBg = plan.background;
+    padProgramLayers(active, addrs, strides, geoms, padNextUbwcInfo, video, route,
+                     padNextFormat, padNextTransfer, padNextFlip, plan.background);
     padFinishSubmitCommon(request, true);
 }
 void padFillSwapDiag(uint32_t out[16], uint32_t exitCode, bool sampleHw) {
@@ -2052,10 +3022,9 @@ bool padAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *request) {
     padRecordUnvalidatedHead(request);
     uint32_t width = 0, height = 0;
     getDisplayDimensions(&width, &height);
-    const bool curScaled[2] = {
-        padCurActive[0] && padGeomScaled(padCurGeom[0]),
-        padCurActive[1] && padGeomScaled(padCurGeom[1]),
-    };
+    bool curScaled[kPadLayers]{};
+    for (unsigned l=0; l<kPadLayers; ++l)
+        curScaled[l] = padCurActive[l] && padGeomScaled(padCurGeom[l]);
     PadSwapPlan plan{};
     unsigned reason = 0;
     if (!padExtractSwap(request, width, height, padCurActive, curScaled, &plan, &reason)) {
@@ -2066,18 +3035,20 @@ bool padAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *request) {
         memcpy(surfaces, bytes + kRequestSurfaces, sizeof(surfaces));
         if (surfaces[0] || surfaces[1] || surfaces[2] || surfaces[3]) return false;
         plan = {};
-        for (unsigned l = 0; l < 2; ++l) {
+        for (unsigned l = 0; l < kPadLayers; ++l) {
             const bool disableLayer = (((upd >> l) & 1u) != 0);
             plan.layers[l].active = disableLayer ? false : padCurActive[l];
             plan.layers[l].updated = disableLayer;
+            plan.layers[l].geom = padCurGeom[l];
+            plan.layers[l].video = padCurVideo[l];
             plan.layers[l].scaled = plan.layers[l].active && curScaled[l];
         }
-        plan.activeMask = (plan.layers[0].active ? 1u : 0u) | (plan.layers[1].active ? 2u : 0u);
-        plan.blank = (plan.activeMask == 0);
-        plan.singleFull = false;
+        if (!padPlanRoute(plan)) return false;
     } else if (!plan.blank) {
-        for (unsigned l = 0; l < 2; ++l) {
+        for (unsigned l = 0; l < kPadLayers; ++l) {
             if (!plan.layers[l].active || !plan.layers[l].updated) continue;
+            // Video was validated with the real plane sizes in padExtractSwap.
+            if (plan.layers[l].video.enabled()) continue;
             OSObject *ls = plan.layers[l].surface;
             IOMemoryDescriptor *memory = ls ? native_legacy_surface_descriptor(ls) : nullptr;
             const uint32_t format = ls ? native_legacy_surface_format(ls) : 0;
@@ -2089,9 +3060,10 @@ bool padAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *request) {
             const PadScanGeom &g = plan.layers[l].geom;
             const uint32_t reqW = plan.singleFull ? width : (g.sx + g.sw);
             const uint32_t reqH = plan.singleFull ? height : (g.sy + g.sh);
-            const bool fmtOk = plan.singleFull ? nativeScanoutFormat(format, planes) :
-                (nativeBgra(format, planes) && stride <= 0xffff && !(stride & 3) &&
-                 stride * reqH <= UINT32_MAX && memory && memory->getLength() <= 8192ull * 4096);
+            const bool fmtOk = plan.singleFull ? (nativeScanoutFormat(format, planes) &&
+                (format != 0x6c313072u || (stride <= 0xffff && !(stride & 3) && memory && memory->getLength() <= 16384ull * 4096))) :
+                (nativeDirectRgb(format, planes) && stride <= 0xffff && !(stride & 3) &&
+                 stride * reqH <= UINT32_MAX && memory && memory->getLength() <= 16384ull * 4096);
             if (!ls || surfW < reqW || surfH < reqH || !fmtOk ||
                 !memory || !memory->metaCast("IOMemoryDescriptor") ||
                 !native_legacy_surface_bounds(reqW, reqH, stride, alloc, memory->getLength())) {
@@ -2102,12 +3074,7 @@ bool padAdoptUnvalidatedSwap(const OriginalLegacySwapRequest *request) {
     const bool noNewerValidated = (validatedCount() == 0);
     addValidated(request);
     padStoreValidatedPlan(request, plan);
-    if (noNewerValidated) {
-        for (unsigned l = 0; l < 2; ++l) {
-            padValActive[l] = plan.layers[l].active;
-            padValScaled[l] = plan.layers[l].active && plan.layers[l].scaled;
-        }
-    }
+    if (noNewerValidated) padRememberValidated(plan);
     stat(0);
     note(1, -1, request);
     return true;
@@ -2128,20 +3095,26 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
         if (padBlanked) finishTransfer(request, true);
         return true;
     }
-    int slots[2] = {-1, -1};
-    unsigned strides[2] = {0, 0};
-    PadScanGeom geoms[2] = {padFullGeom, padFullGeom};
-    IOMemoryMap *views[2] = {nullptr, nullptr};
-    bool active[2] = {plan.layers[0].active, plan.layers[1].active};
+    int slots[kPadLayers] = {-1, -1, -1, -1};
+    unsigned strides[kPadLayers]{};
+    PadScanGeom geoms[kPadLayers]{};
+    pad_dpu::Video video[kPadLayers]{};
+    uint32_t fmts[kPadLayers]{};
+    uint8_t trs[kPadLayers]{};
+    uint8_t flips[kPadLayers]{};
+    for (unsigned l = 0; l < kPadLayers; ++l) flips[l] = plan.layers[l].flip;
+    IOMemoryMap *views[kPadLayers]{};
+    bool active[kPadLayers]{};
+    for (unsigned l=0; l<kPadLayers; ++l) active[l] = plan.layers[l].active;
     const uint64_t mappingStart = nowUs();
     uint64_t cleanUsTotal = 0;
     bool ok = true;
     uint32_t failCode = 0;
-    for (unsigned l = 0; l < 2 && ok; ++l) {
+    for (unsigned l = 0; l < kPadLayers && ok; ++l) {
         if (!active[l]) continue;
         if (!plan.layers[l].updated) {
-            const int prevSlot = (l == 0) ? shownSlot : padShownSlot1;
-            IOMemoryMap *prevView = (l == 0) ? padShownView : padShownView1;
+            const int prevSlot = (l == 0) ? shownSlot : l == 1 ? padShownSlot1 : padExtraShown[l-2];
+            IOMemoryMap *prevView = (l == 0) ? padShownView : l == 1 ? padShownView1 : padExtraView[l-2];
             if (!padCurActive[l] || prevSlot < 0 || !prevView) {
                 active[l] = false;
                 continue;
@@ -2149,30 +3122,56 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
             slots[l] = prevSlot;
             strides[l] = padCurStride[l];
             geoms[l] = padCurGeom[l];
+            video[l] = padCurVideo[l];
+            fmts[l] = padCurFormat[l];
+            trs[l] = padCurTransfer[l];
+            flips[l] = padCurFlip[l];
             prevView->retain();
             views[l] = prevView;
             continue;
         }
         OSObject *surf = plan.layers[l].surface;
         IOMemoryDescriptor *mem = native_legacy_surface_descriptor(surf);
-        const uint64_t st = padSurfaceStride(surf);
+        const auto &v = plan.layers[l].video;
+        video[l] = v;
+        const uint64_t st = v.enabled() ? v.yPitch : padSurfaceStride(surf);
         const uint64_t alloc = native_legacy_surface_allocation(surf);
         const PadScanGeom &g = plan.layers[l].geom;
+        if (g.sx > UINT32_MAX - g.sw || g.sy > UINT32_MAX - g.sh) {
+            failCode = 4u | (l << 8);
+            ok = false;
+            break;
+        }
         const uint32_t reqW = g.sx + g.sw, reqH = g.sy + g.sh;
+        const uint32_t lFmt = native_legacy_surface_format(surf);
+        const uint32_t lPlanes = native_legacy_surface_planes(surf);
+        fmts[l] = v.enabled() ? 0u : lFmt;
+        trs[l] = v.enabled() ? v.transfer : padReadTransfer(surf, lFmt);
         if (!mem || !mem->metaCast("IOMemoryDescriptor") ||
-            !nativeBgra(native_legacy_surface_format(surf), native_legacy_surface_planes(surf)) ||
+            (!v.enabled() && !nativeDirectRgb(lFmt, lPlanes)) ||
             st > 0xffff || (st & 3) || st * reqH > UINT32_MAX ||
             native_legacy_surface_width(surf) < reqW || native_legacy_surface_height(surf) < reqH ||
-            !native_legacy_surface_bounds(reqW, reqH, st, alloc, mem->getLength())) {
+            (v.enabled() ? (v.bytes > alloc || alloc > mem->getLength()) :
+              !native_legacy_surface_bounds(reqW, reqH, st, alloc, mem->getLength()))) {
             failCode = 4u | (l << 8);
             ok = false;
             break;
         }
         noteSurface(surf, mem);
-        if (l == 1) padAllocSlot0 = slots[0];
         const int slot = directSlot(surf, mem);
-        padAllocSlot0 = -1;
         if (slot < 0) { failCode = 5u | (l << 8); ok = false; break; }
+        if (g.scaled()) {
+            padDpuPerf.scaledFormat=native_legacy_surface_format(surf);
+            padDpuPerf.scaledWidth=g.sw;
+            padDpuPerf.scaledHeight=g.sh;
+            padDpuPerf.scaledPitch=unsigned(st);
+        }
+        padAllocating |= 1u << slot;
+        if (padSlotUbwc[slot].active && (v.enabled() || !padQuerySlotUbwc(slot, unsigned(st), g).active)) {
+            failCode = 8u | (l << 8);
+            ok = false;
+            break;
+        }
         IOMemoryMap *view = padMapSource(mem, true);
         if (!view || !view->getVirtualAddress() || view->getLength() < alloc) {
             OSSafeReleaseNULL(view);
@@ -2181,7 +3180,7 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
             break;
         }
         const uint64_t began = nowUs();
-        const unsigned cleanLen = padDirectCleanBytes(directSlots[slot].physical, view->getLength(), static_cast<unsigned>(st * reqH));
+        const unsigned cleanLen = v.enabled() ? v.bytes : padDirectCleanBytes(directSlots[slot].physical, view->getLength(), static_cast<unsigned>(st * reqH));
         padCleanDirectScanout(request, slot, directSlots[slot].physical,
                               view->getVirtualAddress(), cleanLen);
         cleanUsTotal += nowUs() - began;
@@ -2190,11 +3189,23 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
         geoms[l] = g;
         views[l] = view;
     }
+    padAllocating = 0;
     opd2404_source_views[2] = static_cast<uint32_t>(nowUs() - mappingStart);
     opd2404_source_views[3] = static_cast<uint32_t>(cleanUsTotal);
-    if (ok && !active[0] && !active[1]) {
-        OSSafeReleaseNULL(views[0]);
-        OSSafeReleaseNULL(views[1]);
+    PadUbwcScanInfo candUbwc[kPadLayers]{};
+    for (unsigned l = 0; l < kPadLayers; ++l) {
+        if (ok && active[l] && slots[l] >= 0) {
+            candUbwc[l] = plan.layers[l].updated ? padQuerySlotUbwc(slots[l], strides[l], geoms[l])
+                                                 : padCurUbwcInfo[l];
+        }
+    }
+    pad_dpu::rm::LayerCaps rmCaps[kPadLayers]{};
+    padBuildRmCaps(active, geoms, video, candUbwc, fmts, trs, flips, rmCaps);
+    pad_dpu::rm::Plan route{};
+    if (ok && !pad_dpu::rm::allocate(active, geoms, video, rmCaps, !opd2404_dpu_rm_dp_active(),
+                                     padVig1OutXy == 750u, route)) ok = false;
+    if (ok && !route.activeMask) {
+        for (auto &view : views) OSSafeReleaseNULL(view);
         padDraw(nullptr, 0, 0, false);
         native_legacy_frame_observed(1, 0, 0, 0, 0, 0);
         stat(8);
@@ -2202,22 +3213,25 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
         padSubmit(request);
         return true;
     }
-    if (!ok || (active[0] && active[1] && padGeomScaled(geoms[0]) && padGeomScaled(geoms[1]))) {
+    if (!ok) {
+        padDpuCount(padDpuPerf.rejects);
         opd2404_dpu_detach_stats[45] = failCode ? failCode : 7u;
-        OSSafeReleaseNULL(views[0]);
-        OSSafeReleaseNULL(views[1]);
+        for (auto &view : views) OSSafeReleaseNULL(view);
         native_legacy_transfer_observed(kIOReturnNoMemory, request, 0);
         finishTransfer(request, true);
         return true;
     }
-    const bool cursorOnly = !plan.layers[0].updated && active[0] && slots[0] >= 0 && slots[0] == shownSlot &&
-                            (!active[1] || padShownSlot1 < 0 || slots[1] == padShownSlot1);
+    const bool cursorOnly = !(route.activeMask & ~3u) && !padCurActive[2] && !padCurActive[3] &&
+                            !video[0].enabled() && !video[1].enabled() &&
+                            !plan.layers[0].updated && active[0] && slots[0] >= 0 && slots[0] == shownSlot &&
+                            (active[1] ? (padShownSlot1 >= 0 && slots[1] == padShownSlot1)
+                                       : padShownSlot1 < 0);
     if (cursorOnly) {
-        const uint32_t addrs[2] = {
+        const uint32_t addrs[kPadLayers] = {
             directSlots[slots[0]].iova,
             (active[1] && slots[1] >= 0) ? directSlots[slots[1]].iova : 0u,
         };
-        const PadUbwcScanInfo ubwcs[2] = {
+        const PadUbwcScanInfo ubwcs[kPadLayers] = {
             padCurUbwcInfo[0],
             (active[1] && slots[1] >= 0)
                 ? (plan.layers[1].updated ? padQuerySlotUbwc(slots[1], strides[1], geoms[1]) : padCurUbwcInfo[1])
@@ -2225,20 +3239,18 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
         };
         padCurUbwcInfo[1] = ubwcs[1];
         padCurUbwc = ubwcs[0].active || ubwcs[1].active;
-        padProgramLayers(active, addrs, strides, geoms, ubwcs);
+        padProgramLayers(active, addrs, strides, geoms, ubwcs, video, route, fmts, trs, flips, plan.background);
         padShadowFlushMask |= padLastFlushMask;
+        padCurBg = plan.background;
+        padCurVideo[1] = {};
+        padCurFormat[1] = active[1] ? fmts[1] : 0u;
+        padCurTransfer[1] = active[1] ? trs[1] : 0u;
+        padCurFlip[1] = active[1] ? flips[1] : 0u;
         padCurActive[1] = active[1];
         padCurGeom[1] = geoms[1];
         padCurStride[1] = active[1] ? strides[1] : 0u;
         OSSafeReleaseNULL(views[0]);
-        if (active[1] && padShownSlot1 < 0 && slots[1] >= 0) {
-            padShownSlot1 = slots[1];
-            OSSafeReleaseNULL(padShownView1);
-            padShownView1 = views[1];
-            views[1] = nullptr;
-        } else {
-            OSSafeReleaseNULL(views[1]);
-        }
+        OSSafeReleaseNULL(views[1]);
         padArmVblank();
         native_legacy_transfer_observed(kIOReturnSuccess, request, 12000 * padHeight);
         finishTransfer(request, true);
@@ -2249,8 +3261,11 @@ bool padTryMultiLayerSwap(const OriginalLegacySwapRequest *request, const PadSwa
     padNextView = views[0];
     padNextView1 = views[1];
     countFormat(5);
-    const bool updated[2] = {plan.layers[0].updated, plan.layers[1].updated};
-    padSubmitLayers(request, active, slots, strides, geoms, updated);
+    for (unsigned j=0; j<2; ++j) {
+        OSSafeReleaseNULL(padExtraNext[j]);
+        padExtraNext[j] = views[2+j];
+    }
+    padSubmitLayers(request, active, slots, strides, geoms, video, plan, route, fmts, trs, flips);
     return true;
 }
 static void padPoll(OSObject *owner, IOTimerEventSource *) {
@@ -2266,16 +3281,39 @@ void padLatch() {
     const unsigned frame[] = {padRead(0x360ac), padRead(0x370ac)};
     if ((padRead(0x16018) & padLastFlushMask) || frame[0] == padFrame[0] || frame[1] == padFrame[1]) {
         if (ns > 50000000 && !padLate) { ++opd2404_flip_stats[3]; padLate = true; }
+        // Re-arm the latched register bank without changing either page
+        // table. A stale IRQ or one advancing half cannot retire a frame.
+        if (padLate && !padRecoveryStage) {
+            padRecoveryStage = 1;
+            padDpuCount(padDpuPerf.retries);
+            __asm__ volatile("dsb sy" ::: "memory");
+            padWrite(0x16018, padLastFlushMask);
+            __asm__ volatile("dsb sy" ::: "memory");
+            padFrame[0] = frame[0];
+            padFrame[1] = frame[1];
+        } else if (ns > 120000000 && padRecoveryStage == 1 && padDsiHost[0] && padDsiHost[1]) {
+            padRecoveryStage = 2;
+            padApplyPeriods(*padTiming(padActivePanelHz));
+            padLastFlushMask |= 1u << 31;
+            padWrite(0x16018, padLastFlushMask);
+            __asm__ volatile("dsb sy" ::: "memory");
+            padFrame[0] = frame[0];
+            padFrame[1] = frame[1];
+        } else if (ns > 250000000 && padRecoveryStage < 3) {
+            padRecoveryStage = 3;
+            padDpuCount(padDpuPerf.stuck);
+            padUpdateLiveDiag(31u);
+        }
         unsigned retryUs = padLate ? 16000 : 200;
         if (!padLate && frame[0] == padFrame[0] && frame[1] == padFrame[1] &&
             opd2404_panel_mode[1] == 120) {
-            // Both INTFs scan the stock 2356-line mode. Sleep through the
+            // Use the current FDT timing on both links. Sleep through the
             // middle of a scan instead of waking the IOKit loop every 200 us.
             const unsigned left = padRead(0x360b0) & 0xffff;
             const unsigned right = padRead(0x370b0) & 0xffff;
             const unsigned later = left > right ? left : right;
-            const unsigned activeLines = (padActivePanelHz == 60u) ? padSlowLines : padFastLines;
-            const unsigned frameUs = (padActivePanelHz == 60u) ? 16667u : 8333u;
+            const unsigned activeLines = padTiming(padActivePanelHz)->lines();
+            const unsigned frameUs = (1000000u + padActivePanelHz / 2) / padActivePanelHz;
             if (left && right && later < activeLines &&
                 later - (left < right ? left : right) <= 16) {
                 const unsigned untilUs = (activeLines - later) * frameUs / activeLines;
@@ -2285,6 +3323,8 @@ void padLatch() {
         padTimer->setTimeoutUS(retryUs);
         return;
     }
+    padWatchLatch(false);
+    if (padRecoveryStage) padDpuCount(padDpuPerf.rescued);
     padShadowFlushMask = 0u;
     padTailShown = padNextTail;
     shownSlot = pendingSlot;
@@ -2300,15 +3340,34 @@ void padLatch() {
     padCurUbwcInfo[0] = padNextUbwcInfo[0];
     padCurUbwcInfo[1] = padNextUbwcInfo[1];
     padCurUbwc = padNextUbwc;
+    padCurBg = padNextBg;
     OSSafeReleaseNULL(padShownView);
     padShownView = padNextView;
     padNextView = nullptr;
     OSSafeReleaseNULL(padShownView1);
     padShownView1 = padNextView1;
     padNextView1 = nullptr;
-    const bool anyDirect = (shownSlot >= 0 || padShownSlot1 >= 0);
+    for (unsigned l=0; l<kPadLayers; ++l) {
+        padCurVideo[l] = padNextVideo[l];
+        padCurFormat[l] = padNextFormat[l];
+        padCurTransfer[l] = padNextTransfer[l];
+        padCurFlip[l] = padNextFlip[l];
+        if (l < 2) continue;
+        const unsigned j=l-2;
+        padExtraShown[j] = padExtraPending[j];
+        padExtraPending[j] = -1;
+        padCurActive[l] = padNextActive[l];
+        padCurGeom[l] = padNextGeom[l];
+        padCurStride[l] = padExtraStride[j];
+        padCurUbwcInfo[l] = padNextUbwcInfo[l];
+        OSSafeReleaseNULL(padExtraView[j]);
+        padExtraView[j] = padExtraNext[j];
+        padExtraNext[j] = nullptr;
+    }
+    const bool anyDirect = shownSlot >= 0 || padShownSlot1 >= 0 || padExtraShown[0] >= 0 || padExtraShown[1] >= 0;
     const auto nextLatches = __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) + 1u;
-    if ((nextLatches & 63) == 1 && padShownView && padCurStride[0] >= 12000 &&
+    if ((nextLatches & 63) == 1 && !padCurUbwc && !padCurVideo[0].enabled() &&
+        padCurFormat[0] != 0x52476841u && padShownView && padCurStride[0] >= 12000 &&
         padShownView->getLength() >= uint64_t(padCurStride[0]) * 2060ULL) {
         const auto *base = reinterpret_cast<const uint8_t *>(padShownView->getVirtualAddress());
         const unsigned st = padCurStride[0];
@@ -2330,7 +3389,7 @@ void padLatch() {
     }
     const bool simpleSnap = (shownSlot >= 0 && padShownSlot1 < 0 && padShownView && !padCustomMode && !padCurUbwc);
     opd2404_scanout_latched(padTailShown ? padChunkBase : nullptr,
-                            simpleSnap ? padCurStride[0] : padPitch,
+                            simpleSnap ? padCurStride[0] : anyDirect ? UINT32_MAX : padPitch,
                             simpleSnap ? padShownView->getVirtualAddress() : 0);
     if (anyDirect) {
         const auto latches = __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) + 1u;
@@ -2408,7 +3467,13 @@ void padLatch() {
     finishTransfer(request);
 }
 void padStop() {
+    if (padHzGate) (void)padHzGate->runCommand(nullptr,reinterpret_cast<void *>(uintptr_t(PadEndCapture)));
+    padStopPanelMonitor();
     padStopVblank();
+    padWbRelease();
+    padDscRelease();
+    if (padQualified && !padDcsAsleep && padDisplayBusLive()) (void)padRestoreColor(true);
+    padStopColor();
     padCancelTimedPresent();
     if (padTimedTimer) {
         if (auto *loop = getWorkLoop()) loop->removeEventSource(padTimedTimer);
@@ -2418,13 +3483,16 @@ void padStop() {
         padTimer->cancelTimeout();
         if (padReady) getWorkLoop()->removeEventSource(padTimer);
     }
-    if (padReady && (padPending || padTailShown || shownSlot >= 0 || padShownSlot1 >= 0 || padCustomMode)) padProgram(false);
+    if (padReady && !padDcsAsleep && padDisplayBusLive() &&
+        (padPending || padTailShown || shownSlot >= 0 || padShownSlot1 >= 0 || padCustomMode)) padProgram(false);
     if (padUseSlots) {
-        const bool idle = (shownSlot < 0 && pendingSlot < 0 && padShownSlot1 < 0 && padPendingSlot1 < 0) || padWaitBootLatch();
+        bool hasPinned = false;
+        for (unsigned i=0; i<kDirectSlots; ++i) hasPinned |= padSlotPinned(int(i));
+        const bool idle = !hasPinned || padWaitBootLatch();
+        if (idle) padWatchLatch(true);
         for (unsigned i = 0; i < kDirectSlots; ++i) {
             auto &slot = directSlots[i];
-            if (!slot.memory || (!idle && (int(i) == shownSlot || int(i) == pendingSlot ||
-                                           int(i) == padShownSlot1 || int(i) == padPendingSlot1))) continue;
+            if (!slot.memory || (!idle && padSlotPinned(int(i)))) continue;
             if (!native_ufs_dpu_map(i, nullptr, 0)) continue;
             if (padSlotCompMem[i]) {
                 padSlotCompMem[i]->complete();
@@ -2439,7 +3507,7 @@ void padStop() {
             padSlotIosPa0[i] = 0;
             if (&opd2404_set_dpu_scanout_slot) opd2404_set_dpu_scanout_slot(i, 0);
         }
-        IOFreeData(directPages, 8192 * sizeof(uint64_t));
+        IOFreeData(directPages, 16384 * sizeof(uint64_t));
         directPages = nullptr;
         padUseSlots = false;
     }
@@ -2447,13 +3515,15 @@ void padStop() {
     OSSafeReleaseNULL(padNextView);
     OSSafeReleaseNULL(padShownView1);
     OSSafeReleaseNULL(padNextView1);
-    padShownSlot1 = padPendingSlot1 = padAllocSlot0 = -1;
+    padShownSlot1 = padPendingSlot1 = -1;
+    padDropExtraLayers();
     padCurActive[0] = padCurActive[1] = false;
     padNextActive[0] = padNextActive[1] = false;
     padValActive[0] = padValActive[1] = false;
     padValScaled[0] = padValScaled[1] = false;
     padClearValidatedPlans();
-    padDmaInited = padDmaWasActive = padVigWasOnTop = padCustomMode = false;
+    padDmaInited = padDma45Inited = padDmaWasActive = padVigWasOnTop = padCustomMode = false;
+    padUsedPipeMask = 0xfu; padUsedMrMask = 0u; padCurPlan = {};
     padVigWasUbwc = padDmaWasUbwc = padCurUbwc = padNextUbwc = false;
     padCurUbwcInfo[0] = padCurUbwcInfo[1] = {};
     padNextUbwcInfo[0] = padNextUbwcInfo[1] = {};
@@ -2481,6 +3551,8 @@ void padStop() {
         OSSafeReleaseNULL(padDsiHostMap[i]);
         padDsiHost[i] = nullptr;
     }
+    opd2404_dpu_rm_register_release(nullptr);
     OSSafeReleaseNULL(padDpuMap);
+    (void)opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_INTERNAL, false);
     if (padHalfRow) { IOFreeData(padHalfRow, 12000); padHalfRow = nullptr; }
 }

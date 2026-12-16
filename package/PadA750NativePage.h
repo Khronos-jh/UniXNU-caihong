@@ -18,9 +18,9 @@ extern "C" uint64_t opd2404_read_clean_bytes[2];
 extern "C" uint64_t opd2404_private_noncoh[2];
 extern "C" void opd2404_note_gpu_cleaned_import(uint64_t physical, size_t bytes);
 extern "C" bool opd2404_consume_gpu_cleaned_import(uint64_t physical, size_t bytes);
-extern "C" void opd2404_note_ubwc_surface(uint64_t physical, uint32_t totalBytes,
+extern "C" bool opd2404_note_ubwc_surface(uint64_t physical, uint32_t totalBytes,
     uint32_t pixelOffset, uint32_t pixelPitch, uint32_t flagPitch);
-extern "C" void opd2404_note_ubwc_companion(uint64_t iosPhysical, IOMemoryDescriptor *compDesc,
+extern "C" bool opd2404_note_ubwc_companion(uint64_t iosPhysical, IOMemoryDescriptor *compDesc,
     uint32_t totalBytes, uint32_t pixelOffset, uint32_t pixelPitch, uint32_t flagPitch);
 extern "C" void opd2404_clear_ubwc_surface(uint64_t physical);
 extern "C" void opd2404_clear_ubwc_by_companion(IOMemoryDescriptor *compDesc);

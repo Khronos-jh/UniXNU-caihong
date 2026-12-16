@@ -243,7 +243,7 @@ def main() -> None:
             extra_cdhashes.append(gpu_meta["plugin"]["cdhash"])
             if gpu_meta.get("turnip"):
                 extra_cdhashes.append(gpu_meta["turnip"]["cdhash"])
-            runtime["plugin_metadata"] = str((args.gpu_bundle / "plugin-build.json").relative_to(ROOT))
+            runtime["plugin_metadata"] = str((args.gpu_bundle / "plugin-build.json").resolve().relative_to(ROOT))
         ADDON["write"](addon_path, [(n, mode, data) for n, (mode, data) in files.items()])
         if entries(addon_path) != files:
             raise ValueError("Addon readback differs")

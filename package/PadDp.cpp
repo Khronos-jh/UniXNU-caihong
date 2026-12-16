@@ -20,6 +20,8 @@
 
 #include "GeniI2c.h"
 #include "PadDp.h"
+#include "PadDpuColor.h"
+#include "PadDpuPower.h"
 #include "PadQupSerialVote.h"
 
 extern "C" {
@@ -1938,13 +1940,18 @@ void dpDpuProgramSspp(uint32_t dmaBase, uint32_t sx, uint32_t sw, uint32_t sh,
     wr32(m, dmaBase + 0x0b4u, 0u);
     wr32(m, dmaBase + 0x134u, cdpCntl);
     wr32(m, dmaBase + 0x170u, 0u);
+    wr32(m, dmaBase + 0x200u, 0u); // FP16 off
+    wr32(m, dmaBase + 0x700u, 0u); // UCSC off
     wr32(m, dmaBase + 0x330u, clkCtrl);
+    opd2404_dpu_setup_pipe_qos(dmaBase == kDpuDma4 ? 8u : 9u, false, false, true, true);
 }
 
 void dpDpuStopLocked() {
     if (&opd2404_ext_vblank_enable) opd2404_ext_vblank_enable(false);
     if (!gDp.dpuActive || !gDp.mdss.va) {
+        if (gDp.dpuActive) (void)opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_DP, false);
         gDp.dpuActive = false;
+        opd2404_dpu_rm_release_dp();
         return;
     }
     const uintptr_t m = gDp.mdss.va;
@@ -1960,9 +1967,17 @@ void dpDpuStopLocked() {
     wr32(m, kDpuCtl1 + 0x134u, 0u);  // CTL_INTF_MASTER
     wr32(m, kDpuCtl1 + 0x110u, 1u);  // CTL_INTF_FLUSH (INTF_0)
     wr32(m, kDpuCtl1 + 0x018u, (1u << 17) | (1u << 31)); // CTL_FLUSH
+    wr32(m, kDpuDma4 + 0x200u, 0u);
+    wr32(m, kDpuDma4 + 0x700u, 0u);
+    if (gDp.dpuDual) {
+        wr32(m, kDpuDma5 + 0x200u, 0u);
+        wr32(m, kDpuDma5 + 0x700u, 0u);
+    }
     wr32(m, kDpuIntf0 + 0x25cu, 0xf000fu); // unbind INTF_MUX
     gDp.dpuActive = false;
     gDp.dpuDual = false;
+    (void)opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_DP, false);
+    opd2404_dpu_rm_release_dp();
 }
 
 bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
@@ -1998,6 +2013,9 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
     // Program DP pixel clock + MSA + TU + P0 (TPG off, defer SEND_VIDEO until INTF_0 is streaming!)
     dpProgramStream(mode, false, false);
     if (!gDp.pixelClkOn) return false;
+    (void)opd2404_dpu_power_ref(OPD2404_DPU_CLIENT_DP, true);
+    // Reclaim DMA4/5 from internal CTL0 RM borrow before programming CTL1.
+    (void)opd2404_dpu_rm_acquire_dp();
 
     const uintptr_t m = gDp.mdss.va;
     const uint32_t w = mode.hActive;
@@ -2030,10 +2048,12 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
         wr32(m, kDpuLm5 + 0x020u, 0x00000400u);
     }
 
-    // 4. Program PP_4/5 & MERGE_3D_2
-    wr32(m, kDpuPp4 + 0x018u, 0u);                      // PP_DITHER_EN = 0
-    if (dual) wr32(m, kDpuPp5 + 0x018u, 0u);
-    wr32(m, kDpuMerge3d2 + 0x000u, dual ? 2u : 0u);     // MERGE_3D_MODE (0=bypass, 2=H_ROW_INT)
+    // 4. Program PP_4/5 & MERGE_3D_2 (PP_DITHER is at +0xe0, stock qcom,sde-dither-off)
+    wr32(m, kDpuPp4 + 0x0e0u, 0u);                      // PP_DITHER_EN = 0
+    if (dual) wr32(m, kDpuPp5 + 0x0e0u, 0u);
+    // The mux at +0 selects the source. H_ROW_INT is mode 2 encoded
+    // as ENABLE | ((mode-1)<<1) at +4, as on the two clone mergers.
+    wr32(m, kDpuMerge3d2 + 0x004u, dual ? 3u : 0u);
 
     // 5. Program INTF_0 (EXACT stock Android SM8650 widebus=1 golden register values!)
     //    Stock Android @ 1920x1080@60Hz:
@@ -2125,7 +2145,9 @@ bool dpDpuStartLocked(const PadDpTiming &mode, uint32_t iova, uint32_t stride, b
     return true;
 }
 
-bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solidBlack) {
+bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height, bool solidBlack,
+                     uint32_t fourcc = 0u, uint8_t transfer = 0u,
+                     bool ubwc = false, uint32_t pixelOffset = 0u, uint32_t flagPitch = 0u) {
     if (!gDp.dpuActive || !gDp.mdss.va) return false;
     const uintptr_t m = gDp.mdss.va;
     const uint32_t w = width ? width : gDp.dpuWidth;
@@ -2133,19 +2155,46 @@ bool dpDpuFlipLocked(uint32_t iova, uint32_t stride, uint32_t width, uint32_t he
     const bool dual = gDp.dpuDual;
     const uint32_t sliceW = dual ? (w / 2u) : w;
 
-    wr32(m, kDpuDma4 + 0x000u, (h << 16) | sliceW);
-    wr32(m, kDpuDma4 + 0x00cu, (h << 16) | sliceW);
-    wr32(m, kDpuDma4 + 0x014u, iova);
-    wr32(m, kDpuDma4 + 0x024u, stride);
-    wr32(m, kDpuDma4 + 0x038u, solidBlack ? 0x80400000u : 0x80000000u);
+    pad_dpu::PixelFormat pf{0x000237ffu, 0x03020001u, 4u, false, false, false};
+    if (!ubwc && fourcc && fourcc != 0x42475241u && fourcc != 0x26424741u)
+        (void)pad_dpu::decodePixelFormat(fourcc, 0u, 0x000237ffu, 0x03020001u, pf);
+    const auto tr = static_cast<pad_dpu::Transfer>(transfer);
+    const uint32_t fp16 = (!ubwc && pf.isFp16) ? pad_dpu::fp16OpMode(tr, pad_dpu::Transfer::Sdr) : 0u;
+    const uint32_t ucsc = (!ubwc && !pf.isFp16) ? pad_dpu::ucscOpMode(tr, pad_dpu::Transfer::Sdr) : 0u;
+    const uint32_t fetchCfg = ubwc ? (0x87u | (3u << 18)) : (rd32(m, kDpuVig0 + 0x048u) & ~(3u << 18));
+
+    auto prog = [&](uint32_t d, unsigned pipeIdx, uint32_t sx, uint32_t sw) {
+        wr32(m, d + 0x000u, (h << 16) | sw);
+        wr32(m, d + 0x008u, sx);
+        wr32(m, d + 0x00cu, (h << 16) | sw);
+        if (ubwc && !solidBlack) {
+            wr32(m, d + 0x014u, iova + pixelOffset);
+            wr32(m, d + 0x01cu, iova);
+            wr32(m, d + 0x024u, stride);
+            wr32(m, d + 0x028u, flagPitch);
+            wr32(m, d + 0x030u, 0x000237ffu | (2u << 30));
+            wr32(m, d + 0x034u, 0x03010002u);
+            wr32(m, d + 0x038u, 0x80000001u);
+            wr32(m, d + 0x044u, 0x40000000u);
+        } else {
+            wr32(m, d + 0x014u, iova);
+            wr32(m, d + 0x01cu, 0u);
+            wr32(m, d + 0x024u, stride);
+            wr32(m, d + 0x028u, 0u);
+            wr32(m, d + 0x030u, pf.srcFormat);
+            wr32(m, d + 0x034u, pf.unpackPattern);
+            wr32(m, d + 0x038u, solidBlack ? 0x80400000u : 0x80000000u);
+            wr32(m, d + 0x044u, 0u);
+        }
+        wr32(m, d + 0x048u, fetchCfg);
+        wr32(m, d + 0x200u, fp16);
+        wr32(m, d + 0x700u, ucsc);
+        opd2404_dpu_setup_pipe_qos(pipeIdx, ubwc && !solidBlack, false, true, true);
+    };
+    prog(kDpuDma4, 8u, 0u, sliceW);
     uint32_t flush = (1u << 13) | (1u << 10) | (1u << 17);
     if (dual) {
-        wr32(m, kDpuDma5 + 0x000u, (h << 16) | (w - sliceW));
-        wr32(m, kDpuDma5 + 0x008u, sliceW);
-        wr32(m, kDpuDma5 + 0x00cu, (h << 16) | (w - sliceW));
-        wr32(m, kDpuDma5 + 0x014u, iova);
-        wr32(m, kDpuDma5 + 0x024u, stride);
-        wr32(m, kDpuDma5 + 0x038u, solidBlack ? 0x80400000u : 0x80000000u);
+        prog(kDpuDma5, 9u, sliceW, w - sliceW);
         flush |= (1u << 14) | (1u << 20);
     }
     wr32(m, kDpuCtl1 + 0x018u, flush);
@@ -2162,7 +2211,7 @@ bool dpDpuStartTestBarsLocked() {
         dpBringUpLocked(false);
         if (!gDp.trained) return false;
     }
-    if (!&native_ufs_dpu_map || !&native_ufs_dpu_state || native_ufs_dpu_state != 0x80000004u) {
+    if (!&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) {
         return false;
     }
     PadDpTiming mode = gDp.activeModeValid ? gDp.activeMode : PadDpTiming{};
@@ -2667,7 +2716,7 @@ void dpAudioShutdownLocked() {
 void dpWorker(void *, wait_result_t) {
     // Wait for internal DPU SMMU bring-up before attaching external display or touching DP MMIO
     for (unsigned w = 0; w < 60; ++w) {
-        if (&native_ufs_dpu_state && native_ufs_dpu_state == 0x80000004u) break;
+        if (&native_ufs_dpu_state && (native_ufs_dpu_state >> 31)) break;
         IOSleep(500);
     }
     // Settle so USB DWC3 QMP PHY COM clocks and WindowServer are fully up
@@ -3046,6 +3095,17 @@ bool opd2404_dp_dpu_flip(uint32_t iova, uint32_t stride, uint32_t width, uint32_
     if (!gDp.lock) return false;
     IOLockLock(gDp.lock);
     const bool ok = dpDpuFlipLocked(iova, stride, width, height, solidBlack);
+    IOLockUnlock(gDp.lock);
+    return ok;
+}
+
+bool opd2404_dp_dpu_flip_ex(uint32_t iova, uint32_t stride, uint32_t width, uint32_t height,
+                            bool solidBlack, uint32_t fourcc, uint8_t transfer,
+                            bool ubwc, uint32_t pixelOffset, uint32_t flagPitch) {
+    if (!gDp.lock) return false;
+    IOLockLock(gDp.lock);
+    const bool ok = dpDpuFlipLocked(iova, stride, width, height, solidBlack,
+                                    fourcc, transfer, ubwc, pixelOffset, flagPitch);
     IOLockUnlock(gDp.lock);
     return ok;
 }

@@ -18,6 +18,7 @@
 extern "C" {
 #include "QcomMdt.h"
 #include "QcomRpmh.h"
+#include "PadRpmhVote.h"
 #include "QcomScm.h"
 #include "Sm8550AppsSmmu.h"
 #include "PadIrisClock.h"
@@ -286,8 +287,11 @@ bool vote()
         rd(v.rsc, own + layout.cmd_enable) || rd(v.rsc, own + layout.wait_for_cmpl))
         return false;
     const uint32_t addresses[3] = {rail[0].address, rail[1].address, rail[2].address};
+    uint32_t merged[3] = {};
+    for (unsigned i = 0; i < 3; ++i)
+        merged[i] = opd2404_rpmh_merge_write(OPD2404_RPMH_CLIENT_IRIS, addresses[i], values[i]);
     QcomRpmhWrite ops[24];
-    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addresses, values, 3, ops, 24);
+    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, addresses, merged, 3, ops, 24);
     if (!n) return false;
     wr(v.rsc, tcs, irqEnable | bit);
     for (unsigned i = 0; i < n; ++i) wr(v.rsc, tcs + ops[i].offset, ops[i].value);

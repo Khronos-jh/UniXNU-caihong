@@ -34,13 +34,31 @@
 #ifdef OPD2404_DIRECT_GOP
             if (status == kIOReturnSuccess) {
 #if PAD_BACKLIGHT_PM
-                if (!opd2404_backlight_power(on)) {
+                // The glass must leave DCS sleep before either LED string
+                // comes on. Enter sleep only after both LEDs are dark.
+                if ((on && !display->padPanelStandby(false)) || !opd2404_backlight_power(on) ||
+                    (!on && !display->padPanelStandby(true))) {
+                    // Undo both the family power state and physical
+                    // transition on failure. Preserve the last successful
+                    // sleep state for the next request.
+                    if (wasBlanked) {
+                        (void)opd2404_backlight_power(false);
+                        (void)display->padPanelStandby(true);
+                    } else if (display->padPanelStandby(false)) {
+                        (void)opd2404_backlight_power(true);
+                    }
+                    const uint32_t prior = wasBlanked ? 0u : 1u;
+                    OriginalLegacyStateRequest rollback{0,prior,0,prior,1,{}};
+                    (void)display->applyStateRequest(&rollback,false);
+                    display->padBlanked = wasBlanked;
+                    display->padArmVblank();
                     native_legacy_pm_observed(5, kIOReturnNotReady, on);
                     return kIOReturnNotReady;
                 }
 #endif
                 display->padBlanked = !on;
                 opd2404_gop_set_asleep(!on);
+                display->padArmVblank();
             } else display->padBlanked = wasBlanked;
 #endif
             native_legacy_pm_observed(5, status, on);

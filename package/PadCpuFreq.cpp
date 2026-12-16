@@ -20,6 +20,7 @@
 #include <string.h>
 #include "PadPlatformLock.h"
 #include "QcomRpmh.h"
+#include "PadRpmhVote.h"
 
 extern "C" {
 extern uint64_t opd2404_cpu_idle_mach(int cpu) __attribute__((weak_import));
@@ -265,8 +266,11 @@ bool sendCpuDdrVote(unsigned level) {
         return false;
     }
 
+    uint32_t merged[4] = {};
+    for (unsigned i = 0; i < gDdr.count && i < 4u; ++i)
+        merged[i] = opd2404_rpmh_merge_write(OPD2404_RPMH_CLIENT_CPU, gDdr.addrs[i], gDdr.words[level][i]);
     QcomRpmhWrite ops[32];
-    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, gDdr.words[level], gDdr.count, ops, 32u);
+    unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, gDdr.addrs, merged, gDdr.count, ops, 32u);
     if (!n) { ++gDdr.votesFail; return false; }
 
     wr32(gDdr.rscVa, kRscTcs, irqEn | bit);

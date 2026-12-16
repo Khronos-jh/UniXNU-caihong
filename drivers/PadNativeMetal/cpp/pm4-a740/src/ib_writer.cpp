@@ -36,14 +36,6 @@ bool log_fast_sync_enabled() {
     return sLog;
 }
 
-bool exact_dirty_domains_disabled() {
-    static const bool sDisabled = []() {
-        const char *e = std::getenv("NATIVE_METAL_DISABLE_EXACT_DIRTY_DOMAINS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    return sDisabled;
-}
-
 bool a750_concurrent_bin_enabled() {
     static const bool sEnabled = []() {
         const char *e = std::getenv("NM_A750_CONCURRENT_BIN");
@@ -153,6 +145,7 @@ IbWriter::IbWriter(IbLimits limits) : limits_(limits) {
 }
 
 void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
+    present_only_ = false;
     limits_ = IbLimits{};
     limits_.chip_id = chip_id;
     limits_.max_dwords_per_ib = max_dwords;
@@ -190,8 +183,8 @@ void IbWriter::reset_scratch(uint32_t chip_id, uint32_t max_dwords) {
     break_sds_coalesce();
 }
 
-IbWriter::IbWriter(IbLimits limits, SegmentedBatch &&recycled)
-    : limits_(limits), batch_(std::move(recycled)) {
+IbWriter::IbWriter(IbLimits limits, SegmentedBatch &&recycled, bool present_only)
+    : limits_(limits), batch_(std::move(recycled)), present_only_(present_only) {
     if (limits_.max_segments == 0 || limits_.max_segments > NM_MAX_IB_SEGMENTS_PER_SUBMIT) {
         limits_.max_segments = NM_MAX_IB_SEGMENTS_PER_SUBMIT;
     }
@@ -235,28 +228,6 @@ uint32_t IbWriter::current_segment_relocs() const {
         return 0;
     }
     return batch_.segments.back().reloc_count;
-}
-
-NmEmitStatus IbWriter::claim_ib1_words(uint32_t count) {
-    if (!segment_open_ || batch_.segments.empty()) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    auto &seg = batch_.segments.back();
-    const uint64_t next_bo = segment_bo_dwords(static_cast<uint64_t>(seg.word_count) + count,
-                                               current_segment_ib2_dwords_);
-    if (next_bo > limits_.max_dwords_per_ib) {
-        return NM_EMIT_ERR_OUT_OF_CAPACITY;
-    }
-    seg.word_count += count;
-    return NM_EMIT_OK;
-}
-
-void IbWriter::append_claimed_words(const uint32_t *words, uint32_t count) {
-    if (count <= 8u) {
-        for (uint32_t i = 0; i < count; ++i) batch_.words.push_back(words[i]);
-    } else {
-        batch_.words.insert(batch_.words.end(), words, words + count);
-    }
 }
 
 NmEmitStatus IbWriter::open_segment(bool is_continuation) {
@@ -398,14 +369,13 @@ NmEmitStatus IbWriter::end_pass(uint32_t pass_id) {
     return NM_EMIT_OK;
 }
 
-NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo_refs,
-                                     uint32_t new_relocs, uint32_t segment_kind_flag,
-                                     uint32_t extra_ib2_dwords) {
+NmEmitStatus IbWriter::ensure_budget_slow(uint32_t worst_case_dwords, uint32_t new_bo_refs,
+                                          uint32_t new_relocs, uint32_t segment_kind_flag,
+                                          uint32_t extra_ib2_dwords) {
     const uint64_t extra_ib2_pad = ib2_padded_dwords(extra_ib2_dwords);
 
     // A single command that cannot even fit into a brand-new segment fails explicitly.
     const uint32_t preamble_ovh = limits_.emit_ib1_preamble ? ib1_preamble_dwords() : 0u;
-    const uint32_t fresh_overhead = compute_state_.valid ? state_restore_reserve_dwords() : (preamble_ovh + 6u);
     const uint32_t post_ovh = post_barrier_reserve_dwords();
     const uint64_t min_fresh_bo = segment_bo_dwords(
         static_cast<uint64_t>(worst_case_dwords) + preamble_ovh + post_ovh,
@@ -436,12 +406,9 @@ NmEmitStatus IbWriter::ensure_budget(uint32_t worst_case_dwords, uint32_t new_bo
         if (in_pass()) {
             return NM_EMIT_ERR_UNSPLITTABLE_PASS;
         }
-        const uint64_t fresh_bo_dw = segment_bo_dwords(
-            static_cast<uint64_t>(worst_case_dwords) + fresh_overhead + post_ovh,
-            extra_ib2_pad);
-        if (fresh_bo_dw > limits_.max_dwords_per_ib) {
-            return NM_EMIT_ERR_OUT_OF_CAPACITY;
-        }
+        // Restoration length depends on the live bindless slots. The
+        // upper bound can exceed a legal short IB. open_segment checks
+        // every store and the post-restore check uses the actual length.
         NmEmitStatus st = close_current_segment(true);
         if (st != NM_EMIT_OK) return st;
         st = open_segment(true);
@@ -794,137 +761,7 @@ void IbWriter::set_compute_bindless(uint32_t slot, uint64_t va, const NmResource
     }
 }
 
-NmEmitStatus IbWriter::emit_pkt4(uint32_t reg, const uint32_t *values, uint32_t count) {
-    // pm4_pkt4_hdr takes uint16_t reg offset; reject reg > 0xFFFFu instead of silently truncating.
-    if (reg == 0 || reg > 0xFFFFu || count == 0 || count >= 0x7Fu || !values) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    break_sds_coalesce();
-    const NmEmitStatus st = claim_ib1_words(1u + count);
-    if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg), static_cast<uint16_t>(count)));
-    append_claimed_words(values, count);
-    return NM_EMIT_OK;
-}
-
-NmEmitStatus IbWriter::emit_reg32(struct fd_reg_pair reg) {
-    if (reg.reg == 0 || reg.reg > 0xFFFFu) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    break_sds_coalesce();
-    const NmEmitStatus st = claim_ib1_words(2u);
-    if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg.reg), 1u));
-    batch_.words.push_back(static_cast<uint32_t>(reg.value & 0xFFFFFFFFu));
-    return NM_EMIT_OK;
-}
-
-NmEmitStatus IbWriter::emit_reg64(struct fd_reg_pair reg_lo, uint64_t value) {
-    if (reg_lo.reg == 0 || reg_lo.reg > 0xFFFFu) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    break_sds_coalesce();
-    const uint64_t combined = value | reg_lo.value;
-    const NmEmitStatus st = claim_ib1_words(3u);
-    if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt4_hdr(static_cast<uint16_t>(reg_lo.reg), 2u));
-    batch_.words.push_back(static_cast<uint32_t>(combined & 0xFFFFFFFFu));
-    batch_.words.push_back(static_cast<uint32_t>((combined >> 32) & 0xFFFFFFFFu));
-    return NM_EMIT_OK;
-}
-
-NmEmitStatus IbWriter::emit_pkt7(enum adreno_pm4_type3_packets opcode,
-                                 const uint32_t *payload, uint32_t count) {
-    if (count > 0x3FFFu || (count > 0 && !payload)) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    break_sds_coalesce();
-    if (!in_barrier_emit_) {
-        switch (opcode) {
-            case CP_NOP:
-            case CP_SET_MODE:
-            case CP_THREAD_CONTROL:
-            case CP_SET_MARKER:
-            case CP_SKIP_IB2_ENABLE_GLOBAL:
-            case CP_SKIP_IB2_ENABLE_LOCAL:
-            case CP_SET_VISIBILITY_OVERRIDE:
-            case CP_SET_DRAW_STATE:
-            case CP_CONTEXT_REG_BUNCH:
-            case CP_WAIT_FOR_IDLE:
-            case CP_WAIT_MEM_WRITES:
-            case CP_WAIT_FOR_ME:
-            case CP_CCHE_INVALIDATE:
-            case CP_LOAD_STATE6:
-            case CP_LOAD_STATE6_GEOM:
-            case CP_LOAD_STATE6_FRAG:
-            case CP_SET_BIN_DATA5_OFFSET:
-            case CP_SET_PSEUDO_REG:
-            case CP_WAIT_REG_MEM:
-            case CP_REG_TO_MEM:
-            case CP_COND_WRITE5:
-            case CP_MEM_TO_SCRATCH_MEM:
-            case CP_BV_BR_COUNT_OPS:
-            case CP_MODIFY_TIMESTAMP:
-            case CP_WAIT_TIMESTAMP:
-            case CP_COND_REG_EXEC:
-                break;
-            case CP_EXEC_CS:
-            case CP_EXEC_CS_INDIRECT:
-                reset_barrier_state();
-                dirty_domains_ |= NM_DIRTY_UCHE_WRITE;
-                break;
-            case CP_MEMCPY:
-            case CP_MEM_TO_MEM:
-            case CP_MEM_WRITE:
-                reset_barrier_state();
-                dirty_domains_ |= exact_dirty_domains_disabled()
-                    ? (NM_DIRTY_UCHE_WRITE | NM_DIRTY_CP_MEM_WRITE)
-                    : NM_DIRTY_CP_MEM_WRITE;
-                break;
-            case CP_BLIT:
-                reset_barrier_state();
-                dirty_domains_ |= exact_dirty_domains_disabled()
-                    ? (NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE)
-                    : (NM_DIRTY_CCU_COLOR | NM_DIRTY_BLIT_CACHE);
-                break;
-            case CP_DRAW_INDX_OFFSET:
-            case CP_DRAW_INDIRECT_MULTI:
-            case CP_INDIRECT_BUFFER:
-                reset_barrier_state();
-                if (!exact_dirty_domains_disabled() && active_pass_id_ != 0u) {
-                    if (pass_has_color_) dirty_domains_ |= NM_DIRTY_CCU_COLOR;
-                    if (pass_has_ds_) dirty_domains_ |= NM_DIRTY_CCU_DEPTH;
-                    if (pass_has_uav_writes_) dirty_domains_ |= (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
-                } else {
-                    dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
-                                      NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE;
-                }
-                break;
-            case CP_EVENT_WRITE7: {
-                const uint32_t ev = (count > 0u && payload) ? (payload[0] & 0x3Fu) : 0x3Fu;
-                if (ev == CCU_RESOLVE) {
-                    reset_barrier_state();
-                    dirty_domains_ |= exact_dirty_domains_disabled()
-                        ? (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
-                           NM_DIRTY_BLIT_CACHE | NM_DIRTY_IMAGE_WRITE)
-                        : (NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
-                           NM_DIRTY_BLIT_CACHE);
-                }
-                break;
-            }
-            default:
-                reset_barrier_state();
-                dirty_domains_ |= NM_DIRTY_CCU_COLOR | NM_DIRTY_CCU_DEPTH |
-                                  NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE;
-                break;
-        }
-    }
-    const NmEmitStatus st = claim_ib1_words(1u + count);
-    if (st != NM_EMIT_OK) return st;
-    batch_.words.push_back(pm4_pkt7_hdr(static_cast<uint8_t>(opcode), static_cast<uint16_t>(count)));
-    if (count > 0u) append_claimed_words(payload, count);
-    return NM_EMIT_OK;
-}
+// `emit_pkt7` and `emit_raw_words` are inlined in `ib_writer.hpp` so constant opcodes fold at compile time.
 
 NmEmitStatus IbWriter::emit_context_reg_bunch(const std::pair<uint32_t, uint32_t> *reg_vals, size_t count) {
     if (!reg_vals || count == 0 || count * 2 > 0x3FFFu) {
@@ -966,27 +803,7 @@ NmEmitStatus IbWriter::emit_context_reg_bunch(const std::vector<std::pair<uint32
     return emit_context_reg_bunch(reg_vals.data(), reg_vals.size());
 }
 
-NmEmitStatus IbWriter::emit_raw_words(const uint32_t *words, uint32_t count) {
-    if (count == 0) {
-        return NM_EMIT_OK;
-    }
-    if (!words) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
-    }
-    break_sds_coalesce();
-    reset_barrier_state();
-    if (!exact_dirty_domains_disabled() && active_pass_id_ != 0u) {
-        if (pass_has_color_) dirty_domains_ |= NM_DIRTY_CCU_COLOR;
-        if (pass_has_ds_) dirty_domains_ |= NM_DIRTY_CCU_DEPTH;
-        if (pass_has_uav_writes_) dirty_domains_ |= (NM_DIRTY_UCHE_WRITE | NM_DIRTY_IMAGE_WRITE);
-    } else {
-        dirty_domains_ = NM_DIRTY_ALL;
-    }
-    const NmEmitStatus st = claim_ib1_words(count);
-    if (st != NM_EMIT_OK) return st;
-    append_claimed_words(words, count);
-    return NM_EMIT_OK;
-}
+
 
 NmEmitStatus IbWriter::emit_a750_bv_wait_for_br(bool force) {
     if (!concurrent_bin_active_) {
@@ -2204,6 +2021,13 @@ NmEmitStatus IbWriter::ensure_a740_3d_static_init() {
     barrier_depth_ccu_invalidated_ = true;
     barrier_ccu_invalidated_ = true;
 
+    if (present_only_) {
+        // Same cache invalidations, WFI and final BR selection as a normal
+        // IB1. The next batch owns its own complete state initialization.
+        const uint32_t br = CP_THREAD_CONTROL_0_THREAD(CP_SET_THREAD_BR) |
+                            CP_THREAD_CONTROL_0_CONCURRENT_BIN_DISABLE;
+        return emit_pkt7(CP_THREAD_CONTROL, &br, 1);
+    }
     st = emit_reg32(SP_UPDATE_CNTL(
         A7XX,
         .vs_state = true,

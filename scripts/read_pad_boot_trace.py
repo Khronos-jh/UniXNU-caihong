@@ -63,6 +63,23 @@ def desktop_charging_intervals(polls, sessions, *, window_ms=None):
     return intervals
 
 
+def read_gpu_hang(raw, token):
+    """The GPU slot records the last pre-reset snapshot, including successful restarts."""
+    if len(raw) != 1 << 20:
+        return None
+    start = len(raw) - 2 * 4096
+    header = struct.Struct("<8sQIIII")
+    magic, sample, sequence, size, display, ufs = header.unpack_from(raw, start)
+    if (magic != b"PADBTGPU" or sample != token or not sequence or not 0 < size < 4096 - header.size):
+        return None
+    text = raw[start + header.size:start + header.size + size]
+    first = re.match(rb"OPD2404 GPU HANG PRE-RESET: seq=(\d+) uptime_ms=(\d+) completed=(\d+)\n", text)
+    if not first or int(first[1]) != sequence:
+        return None
+    return ({"sequence": sequence, "uptime_ms": int(first[2]), "completed": int(first[3]),
+             "text_bytes": size, "display_stage": display, "ufs_step": ufs}, text)
+
+
 def read_scanout(raw, token, output, first_sector=231, image="scanout.ppm"):
     offset = first_sector * 4096
     magic = raw[offset:offset + 8]
@@ -235,9 +252,23 @@ dd if=/dev/block/sda15 bs=4096 skip={offset // 4096} count={size // 4096} status
     )
     latest = b""
     panic_sector = size // 4096 - 1
+    # Preserve the raw trace and panic even if a future telemetry field needs a new decoder.
+    args.output.mkdir(parents=True, exist_ok=True)
+    (args.output / "boot-trace.bin").write_bytes(raw)
+    start = panic_sector * 4096
+    magic, sample_token, recorded, length, display, ufs = header.unpack_from(raw, start)
+    panic = None
+    if ((magic, sample_token, recorded) == (b"PADBTPAN", token, panic_sector)
+            and 0 < length < 4096 - header.size):
+        (args.output / "xnu-panic.log").write_bytes(raw[start + header.size:start + header.size + length])
+        panic = {"text_bytes": length, "display_stage": display, "ufs_step": ufs}
     for sequence in range(1, panic_sector):
         start = sequence * 4096
         magic, sample_token, recorded, length, display, ufs = header.unpack_from(raw, start)
+        if ((magic, sample_token, recorded) == (b"PADBTDPU", token, sequence)
+                and 0 < length < 4096 - header.size):
+            (args.output / "dpu-step.log").write_bytes(raw[start + header.size:start + header.size + length])
+            continue
         if ((magic, sample_token, recorded) != (b"PADBTR01", token, sequence)
                 or length > 4096 - header.size):
             continue
@@ -252,9 +283,16 @@ dd if=/dev/block/sda15 bs=4096 skip={offset // 4096} count={size // 4096} status
             if match:
                 row = {"sample": sequence, "uptime_ms": records[-1].get("uptime_ms")}
                 for field in match[1].decode("ascii").split():
+                    if field.startswith("otg(") and field.endswith(")"):
+                        row["otg"] = dict(pair.split("=", 1) for pair in field[4:-1].split(","))
+                        continue
                     key, value = field.split("=", 1)
                     if key == "fifo":
                         row[key] = [int(index) for index in value.split(",")]
+                    elif key == "cmd":
+                        row[key] = [int(index) for index in value.split("/")]
+                    elif key == "last":
+                        row[key] = value
                     else:
                         row[key] = int(value, 16 if key in ("items", "valid") else 10)
                 rows.append(row)
@@ -418,7 +456,7 @@ dd if=/dev/block/sda15 bs=4096 skip={offset // 4096} count={size // 4096} status
             if fields and (not samples or samples[-1]["fields"] != fields):
                 samples.append({"sample": sequence, "fields": fields})
         if pogo := re.search(rb"^OPD2404 pogo: (stage=[^\n]+)$", latest, re.MULTILINE):
-            fields = {key: int(value, 16 if key in ("fw", "if", "status") else 10)
+            fields = {key: value if key == "batt" else int(value, 16 if key in ("fw", "if", "status", "raw", "batt_sub") else 10)
                       for key, value in (word.split("=", 1) for word in pogo[1].decode("ascii").split())}
             if not pogo_keyboard or pogo_keyboard[-1]["fields"] != fields:
                 pogo_keyboard.append({"sample": sequence, "fields": fields})
@@ -486,20 +524,14 @@ dd if=/dev/block/sda15 bs=4096 skip={offset // 4096} count={size // 4096} status
                 if not history or history[-1]["fields"] != fields:
                     history.append({"sample": sequence, "fields": fields})
 
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "boot-trace.bin").write_bytes(raw)
     if records:
         (args.output / "xnu-boot.log").write_bytes(latest)
-    start = panic_sector * 4096
-    magic, sample_token, recorded, length, display, ufs = header.unpack_from(raw, start)
-    panic = None
-    if ((magic, sample_token, recorded) == (b"PADBTPAN", token, panic_sector)
-            and 0 < length < 4096 - header.size):
-        (args.output / "xnu-panic.log").write_bytes(raw[start + header.size:start + header.size + length])
-        panic = {"text_bytes": length, "display_stage": display, "ufs_step": ufs}
     result = {"utc": datetime.now(timezone.utc).isoformat(), "serial": hardware_serial,
               "kernel_sha256": manifest["base_kernel_sha256"], "token": trace["token"],
               "samples": records, "panic": panic}
+    if hang := read_gpu_hang(raw, token):
+        result["gpu_pre_reset"], data = hang
+        (args.output / "gpu-pre-reset.log").write_bytes(data)
     if a750:
         result["a750"] = a750
     if a750_phases:
@@ -594,7 +626,11 @@ dd if=/dev/block/sda15 bs=4096 skip={offset // 4096} count={size // 4096} status
         ]
     if library_errors:
         result["windowserver_library_errors"] = list(library_errors.values())
-    for key, sector in (("scanout", 231), ("desktop_scanout", 207)):
+    # Current board captures reserve 23 sectors before the GPU hang
+    # record. Older images used 24. Accept either only with a valid token.
+    for key, sector in (("scanout", 231), ("desktop_scanout", 208), ("desktop_scanout", 207)):
+        if key in result:
+            continue
         if scanout := read_scanout(raw, token, args.output, sector, f"{key}.ppm"):
             sample = next((sample for sample in records if sample["sequence"] == scanout["sample"]), None)
             if "elapsed_ms" not in scanout and sample and "elapsed_ms" in sample:

@@ -510,11 +510,12 @@ extern "C" unsigned opd2404_framebuffer_mode_report(char *out, size_t capacity)
     return length > 0 && static_cast<size_t>(length) < capacity ? static_cast<unsigned>(length) : 0;
 }
 
+extern "C" int opd2404_dpu_capture(unsigned, uint16_t *, unsigned, unsigned) __attribute__((weak_import));
 extern "C" bool opd2404_capture_scanout(uint16_t *pixels, size_t capacity,
     uint16_t width, uint16_t *height, uint32_t *frame)
 {
     const uint32_t generation = __atomic_load_n(&scanoutGeneration, __ATOMIC_ACQUIRE);
-    if (!generation || generation == *frame || !activeLegacyDisplay || !width)
+    if (!frame || !height || !pixels || !generation || generation == *frame || !activeLegacyDisplay || !width)
         return false;
     auto *loop = activeLegacyDisplay->getWorkLoop();
     if (!loop)
@@ -525,9 +526,11 @@ extern "C" bool opd2404_capture_scanout(uint16_t *pixels, size_t capacity,
         uint16_t width;
         uint16_t *height;
         uint32_t *frame;
+        uint16_t wbHeight=0;
+        uint32_t wbGeneration=0;
     } capture{pixels, capacity, width, height, frame};
-    return loop->runAction([](OSObject *, void *context, void *, void *, void *) -> IOReturn {
-        const auto &capture = *static_cast<const Capture *>(context);
+    const IOReturn rc=loop->runAction([](OSObject *, void *context, void *, void *, void *) -> IOReturn {
+        auto &capture = *static_cast<Capture *>(context);
         const uint32_t generation = __atomic_load_n(&scanoutGeneration, __ATOMIC_ACQUIRE);
         PE_Video video{};
         if (!generation || generation == *capture.frame || !native_legacy_gop_virtual ||
@@ -540,6 +543,14 @@ extern "C" bool opd2404_capture_scanout(uint16_t *pixels, size_t capacity,
         const uint64_t rows = (capture.width * video.v_height + video.v_width / 2) / video.v_width;
         if (!rows || rows > UINT16_MAX || rows * capture.width > capture.capacity / sizeof(*capture.pixels))
             return kIOReturnNoSpace;
+        // A multi-plane, compressed or scaled frame cannot be read from
+        // the firmware GOP. Record only dimensions and the generation here.
+        // The post-DSPP path pins its own target under its command gate.
+        if (packedPitch == UINT32_MAX) {
+            capture.wbHeight=uint16_t(rows);
+            capture.wbGeneration=generation;
+            return kIOReturnSuccess;
+        }
         const unsigned stride = packedScanout || directScanout ? packedPitch : video.v_rowBytes;
         const uintptr_t linear = directScanout ? directScanout : native_legacy_gop_virtual;
         if (directScanout) {
@@ -564,7 +575,15 @@ extern "C" bool opd2404_capture_scanout(uint16_t *pixels, size_t capacity,
         *capture.height = static_cast<uint16_t>(rows);
         *capture.frame = generation;
         return kIOReturnSuccess;
-    }, activeLegacyDisplay, &capture) == kIOReturnSuccess;
+    }, activeLegacyDisplay, &capture);
+    if (rc!=kIOReturnSuccess) return false;
+    if (capture.wbHeight) {
+        if (!opd2404_dpu_capture || opd2404_dpu_capture(1,pixels,width,capture.wbHeight))
+            return false;
+        *height=capture.wbHeight;
+        *frame=capture.wbGeneration;
+    }
+    return true;
 }
 
 void native_legacy_registration_observed(IOService *display) {

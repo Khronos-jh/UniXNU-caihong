@@ -6,6 +6,9 @@
         if (block != 65)
             return kIOReturnUnsupported;
         uint32_t mode[11] = {0, kDisplayColorID, kDisplayTimingID};
+#ifdef OPD2404_DIRECT_GOP
+        if (padDsiHost[0] && padDsiHost[1]) mode[2] = padTimingId(padActivePanelHz);
+#endif
         if (offset != 0 || parameterCount != 0 || !output || length != sizeof mode)
             return kIOReturnBadArgument;
         if (!primary || !bootMapping)

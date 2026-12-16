@@ -686,7 +686,11 @@ public:
             vb.desc_set = stage_desc_set();
             vb.desc_slot = 31u;
             vb.address_space = 2u;
-            vb.buffer_size = 384u;
+            // The imageblock dispatch metadata follows the buffer addresses
+            // and dynamic threadgroup offsets. Non-imageblock kernels keep
+            // the original 384-byte constant layout.
+            vb.buffer_size = imageblock_stride_ ? 400u : 384u;
+            vb.type_size = imageblock_stride_;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
         }
@@ -704,6 +708,7 @@ private:
     const LoweringOptions &opts_;
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
+    uint32_t imageblock_stride_ = 0;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
@@ -3201,6 +3206,23 @@ private:
         }
 
         switch (arg.kind) {
+            case AirArgKind::Imageblock: {
+                if (entry_.stage != AirStage::Compute || !opts_.bindless || imageblock_stride_ ||
+                    !arg.type_size || arg.type_size>32768 || arg.address_space>4 ||
+                    arg.type_name.find("layout_explicit") == std::string::npos) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported imageblock layout or stage");
+                }
+                imageblock_stride_ = arg.type_size;
+                uses_buffer_va_table_ = true;
+                meta_.uses_bindless = true;
+                // air.imageblock_data addresses this implicit block. It
+                // is not a texture argument or a host buffer binding.
+                av.is_ptr = true;
+                av.ptr.kind = PtrKind::ThreadgroupBuffer;
+                av.ptr.address_space = 4;
+                av.ptr.byte_offset = nir_imm_int(&b_,0);
+                break;
+            }
             case AirArgKind::Buffer: {
                 av.is_ptr = true;
                 av.ptr.metal_index = arg.location_index;
@@ -6979,11 +7001,17 @@ private:
     uint32_t cur_fn_live_bbs_ = 0;
     uint32_t cur_fn_total_bbs_ = 0;
 
+#include "air_imageblock.inc"
+
     bool lower_intrinsic_call(const std::string &name,
                               const AirInst &inst,
                               const std::vector<AirVal> &args,
                               AirVal &out) {
         out.type_id = inst.type_id;
+
+        if (starts_with(name,"air.imageblock_") || starts_with(name,"air.get_imageblock_") ||
+            starts_with(name,"air.write_imageblock_") || starts_with(name,"air.read_imageblock_"))
+            return lower_imageblock_call(name,inst,args,out);
 
         // No-op LLVM metadata/lifetime/hint intrinsics
         if (starts_with(name, "llvm.lifetime.") || starts_with(name, "llvm.dbg.") ||

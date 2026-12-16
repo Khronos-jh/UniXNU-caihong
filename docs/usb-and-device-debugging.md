@@ -15,7 +15,7 @@
 | `fastboot_serial` | `e04f9d16` | `fastboot -s e04f9d16` / `getvar serialno` |
 | `reserved_cdc_serial` | `UNIXNUPADDBG001` | UEFI USB Bulk 日志设备序列号（VID:PID `1209:0001`） |
 | `excluded_serials` | `ea5d37f8`, `XIGUADBG001` | 显式排除的其他测试机，禁止任何访问 |
-| Android 无线调试 IP | `192.168.2.5` | TLS mDNS 端口或 TCP `5555` |
+| Android 无线调试 IP | `192.168.2.73` | TLS mDNS 端口或 TCP `5555` |
 | macOS SSH 入口 | `ssh -F /root/unixnuPad/private/opd2404-ssh.conf caihong` | 主机 IP `192.168.2.10` |
 
 ---
@@ -61,7 +61,7 @@ python3 /root/unixnuPad/scripts/pad_remote_boot.py --restore
 macOS 内核在启动后会将早期日志、TCR_EL1、图形控制台采样与 panic 记录写入 `sda15`（`unixnu-boot`）末尾 1 MiB 保留区（偏移 `1023 MiB`，即 `bs=4096 skip=261888 count=256`，魔数 `PADBTINI` + 每次 stage 随机 64-bit token）：
 
 ```bash
-# 使用标准解析脚本（USB 模式不传 --host，无线模式加 --host 192.168.2.5）
+# 使用标准解析脚本（USB 模式不传 --host，无线模式加 --host 192.168.2.73）
 python3 /root/unixnuPad/scripts/read_pad_boot_trace.py \
   --output /root/unixnuPad/out/boot-trace-diag \
   --manifest /root/unixnuPad/out/power-caihong/<build-dir>/payload-build.json
@@ -86,7 +86,7 @@ python3 /root/unixnuPad/scripts/read_pad_boot_trace.py \
   adb -s e04f9d16 shell 'su -c "cmd media_session volume --stream 3 --set 0; cmd media_session volume --stream 5 --set 0"'
   ```
 - **无线 TCP `5555` 端口与免重传 `boot.fat` 技巧**：
-  - `pad_remote_boot.connect(host, port)` 会校验 `persist.adb.wifi.guid` 与 `service.adb.tls.port`（面向随机端口 TLS 无线调试）；若 Android 当前监听固定 TCP `192.168.2.5:5555`，应直接构造 `PadRecoveryADB` 绑定 `192.168.2.5:5555`，手动校验 `ro.serialno == e04f9d16`、`ro.product.model == OPD2404`、`id -u == 0` 后再调用 `run_update()`；
+  - `pad_remote_boot.connect(host, port)` 会校验 `persist.adb.wifi.guid` 与 `service.adb.tls.port`（面向随机端口 TLS 无线调试）；若 Android 当前监听固定 TCP `192.168.2.73:5555`，应直接构造 `PadRecoveryADB` 绑定 `192.168.2.73:5555`，手动校验 `ro.serialno == e04f9d16`、`ro.product.model == OPD2404`、`id -u == 0` 后再调用 `run_update()`；
   - 若 `sda15` 已校验为目标镜像但上一次 `reboot,recovery` 未进入 macOS，可向 `launcher.sh` 传入 `launch <stage> resident <launcher_sha>`，跳过 1 GiB `boot.fat` 上传，仅约 5 秒即可重新 arm 并重启进入 macOS。
 
 ---
@@ -151,7 +151,7 @@ ioreg -r -c IOAccelerator -d 1 | grep -iE "CaihongGpuTiming|CaihongFenceTiming"
 ### 3.5 重启与等待定时器建议
 
 - 从 macOS 重启回 Android：约 30–45 秒；
-- 从 Android 启动进入 macOS SSH（`192.168.2.10`）：约 75–90 秒；建议首次等待 75–85 秒，未就绪则按 15 秒短步长探测，同时用 `ping 192.168.2.5` 判断是否已提前回退到 Android，切勿设置过长的单次定时器。
+- 从 Android 启动进入 macOS SSH（`192.168.2.10`）：约 75–90 秒；建议首次等待 75–85 秒，未就绪则按 15 秒短步长探测，同时用 `ping 192.168.2.73` 判断是否已提前回退到 Android，切勿设置过长的单次定时器。
 
 ---
 
@@ -173,7 +173,7 @@ python3 /root/unixnuPad/scripts/pad_remote_boot.py \
 
 # 3B. 或无线刷入并一次性启动 macOS（详见 docs/wireless-debugging.md）
 python3 /root/unixnuPad/scripts/pad_remote_boot.py \
-  --host 192.168.2.5 \
+  --host 192.168.2.73 \
   --boot-build /root/unixnuPad/out/power-caihong/<new-build-name>
 ```
 

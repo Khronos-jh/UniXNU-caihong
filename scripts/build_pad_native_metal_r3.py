@@ -239,6 +239,7 @@ def build_cpp_libs(env: dict) -> tuple[Path, Path]:
         obj = STAGE / "obj/pm4" / f"{Path(name).stem}.o"
         pm4_objs.append(obj)
         cmd = base_flags + [
+            "-O3",
             "-I", str(DRV / "schema/include"),
             "-I", str(pm4_dir / "include"),
             "-isystem", str(pm4_dir / "third_party/mesa-registers/generated"),
