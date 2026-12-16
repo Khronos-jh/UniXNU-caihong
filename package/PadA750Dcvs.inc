@@ -38,6 +38,7 @@ extern "C" uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
 extern "C" uint32_t opd2404_direct_latches __attribute__((weak_import));
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" volatile uint32_t native_adreno_vm_fail[4];
+extern "C" volatile uint32_t opd2404_smmu_observe_diag[15];
 extern "C" volatile uint32_t native_adreno_recovery[8];
 extern "C" volatile uint32_t native_adreno_recover_trace[4];
 extern "C" volatile uint32_t native_adreno_unstick[15];
@@ -246,6 +247,12 @@ static bool padSerializeGpuTiming(void *, void *, OSSerialize *serializer)
         setNumber("VmFailStatus", native_adreno_vm_fail[1], 32) &&
         setNumber("VmFailLine", native_adreno_vm_fail[2], 32) &&
         setNumber("VmFailDetached", native_adreno_vm_fail[3], 32) &&
+        setNumber("SmmuTransientRetries", opd2404_smmu_observe_diag[0], 32) &&
+        setNumber("SmmuTransientCtxRetries", opd2404_smmu_observe_diag[12], 32) &&
+        setNumber("SmmuTransientMaxAttempts", opd2404_smmu_observe_diag[2], 32) &&
+        setNumber("SmmuTransientLastTcr", opd2404_smmu_observe_diag[4] ? opd2404_smmu_observe_diag[4] : opd2404_smmu_observe_diag[13], 32) &&
+        setNumber("SmmuTransientLastSctlr", opd2404_smmu_observe_diag[6] ? opd2404_smmu_observe_diag[6] : opd2404_smmu_observe_diag[14], 32) &&
+        setNumber("SmmuTransientLastScr0", opd2404_smmu_observe_diag[3], 32) &&
         sample->serialize(serializer);
     sample->release();
     return ok;

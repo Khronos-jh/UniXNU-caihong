@@ -111,7 +111,7 @@ directories, logs, and screenshots (`out/power-caihong/vXXX`,
 fixed-priority `48R` submit executor + `v414` selective upstream `NativeMetal`
 PR #73 Batch 1+2 port + `v415` full dual-chip A740/A750 upstream PR alignment &
 PR #72/`BSD-2-Clause-Patent` + PR #73 parity synced byte-for-byte back to
-`drivers/PadNativeMetal/`), and the latest staged/verified build is `v423`
+`drivers/PadNativeMetal/`), and the latest staged/verified build is `v424`
 (`v416`..`v417` monotonic PMU RTC `ERANGE` kernel + GPU-timeline lazy `MTLHeap` `UBWC_4`
 flag/pixel initialization & A750 partial-rect `BLIT_EVENT_CLEAR` alignment fix,
 eliminating Finder focus-transition `NSScrollEdgeEffect`/sidebar UBWC corruption
@@ -127,8 +127,12 @@ commit CPU `-38%`), fix `PadA750Dcvs.inc` `366 MHz` L3 lock (`uiHeavyAnim` `720-
 and cold-wake from `231 MHz` idle (`level <= 2` `submitWake` -> `578 MHz` + IFPC pause
 within 50 us, cutting Zoom `GPU >8ms 15->2`, Smooth Resize `UntilFence 2->0`, and lifting
 MC to `81.4%` 120 Hz), widen `wsInExtUpdate` safety timeout to `150 ms`, and keep P-core
-clusters warm during `uiDeadlineBoost`).
-The next build MUST be `v424`.
+clusters warm during `uiDeadlineBoost` — Metal changes merged upstream in
+`UniXNU/NativeMetal` PR #75; `v424` fix rare `WindowServer` GPU VM permanent-poison
+desktop freeze caused by transient `ArmSmmu4KStateMismatch` in `NativeAdrenoVm::observeCheap()`
+during concurrent `CP_SMMU_TABLE_UPDATE` via bounded retry in `ArmSmmu4KObserveOwnedContext`
+& `NativeAdrenoVm::observe*` plus `SmmuTransient*`/`MapFail1*` telemetry).
+The next build MUST be `v425`.
 
 ## Git / GitHub policy
 

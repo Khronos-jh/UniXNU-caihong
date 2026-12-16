@@ -105,6 +105,8 @@ static bool padSerializeGpuMemory(void *, void *, OSSerialize *serializer)
         {"ViewFailStatus", native_adreno_view_diag[4]},
         {"MapFail0Status", native_adreno_map_fail[0][0]},
         {"MapFail0Count", native_adreno_map_fail[0][1]},
+        {"MapFail1Status", native_adreno_map_fail[1][0]},
+        {"MapFail1Count", native_adreno_map_fail[1][1]},
         {"MapFailSpanCount", native_adreno_map_fail[5][0]},
         {"MapFailObjCount", native_adreno_map_fail[5][1]},
         {"TablePagesLive", native_adreno_table_pages[0]},

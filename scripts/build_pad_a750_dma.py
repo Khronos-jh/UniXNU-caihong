@@ -26,7 +26,7 @@ smmu = upstream / "kits/ArmSmmu4K"
 out = tree / "build/opd2404-a750-dma"
 out.mkdir(parents=True, exist_ok=True)
 sources = [smmu / f"{name}.c" for name in (
-    "ArmSmmu4K", "ArmSmmu4KContext", "ArmSmmu4KMmio", "ArmSmmu4KProgram", "ArmSmmu4KStreams",
+    "ArmSmmu4K", "ArmSmmu4KContext", "ArmSmmu4KMmio", "ArmSmmu4KStreams",
 )]
 includes = [smmu, tree / ".cache/xnu-work/osfmk"]
 assets = {}
@@ -42,6 +42,34 @@ def compile_source_view(source, replacements, prefix=""):
     path = out / source.name
     path.write_text(prefix + contents)
     return path
+
+
+sources.append(compile_source_view(smmu / "ArmSmmu4KProgram.c", {
+    """    if(read_image(io,gr1,(size_t)r->context_offset,bank,&r->readback))return ArmSmmu4KIoError;
+    r->readback_valid=1;r->enabled=r->readback.sctlr&1;
+    status=ArmSmmu4KValidateContextReadback(&actual,&r->readback);
+    if(status!=ArmSmmu4KSuccess)return status;""":
+        """    if(read_image(io,gr1,(size_t)r->context_offset,bank,&r->readback))return ArmSmmu4KIoError;
+    r->readback_valid=1;r->enabled=r->readback.sctlr&1;
+    status=ArmSmmu4KValidateContextReadback(&actual,&r->readback);
+    if(status==ArmSmmu4KStateMismatch && actual.ttbr0_switched) {
+        const uint32_t first_tcr=r->readback.tcr;
+        const uint32_t first_sctlr=r->readback.sctlr;
+        for(unsigned retry=0;retry<32;++retry) {
+            if(io->barrier(io->cookie) || read_image(io,gr1,(size_t)r->context_offset,bank,&r->readback))
+                return ArmSmmu4KIoError;
+            r->enabled=r->readback.sctlr&1;
+            status=ArmSmmu4KValidateContextReadback(&actual,&r->readback);
+            if(status!=ArmSmmu4KStateMismatch)break;
+        }
+        if(status==ArmSmmu4KSuccess) {
+            __atomic_add_fetch(&opd2404_smmu_observe_diag[12], 1u, __ATOMIC_RELAXED);
+            opd2404_smmu_observe_diag[13]=first_tcr;
+            opd2404_smmu_observe_diag[14]=first_sctlr;
+        }
+    }
+    if(status!=ArmSmmu4KSuccess)return status;""",
+}, "#include <stdint.h>\nvolatile uint32_t opd2404_smmu_observe_diag[15];\n"))
 
 
 if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
