@@ -27,6 +27,7 @@ extern uint64_t opd2404_cpu_idle_mach(int cpu) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint32_t opd2404_gpu_busy_pct __attribute__((weak_import));
 extern uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
+extern uint32_t opd2404_direct_latches __attribute__((weak_import));
 extern volatile int32_t opd2404_thermal_now[8] __attribute__((weak_import));
 extern void opd2404_thermal_sample(void) __attribute__((weak_import));
 extern unsigned armcpu_pad_sgi_probe(char *out, unsigned size) __attribute__((weak_import));
@@ -426,6 +427,8 @@ void governorThread(void *, wait_result_t) {
         ? __atomic_load_n(&opd2404_display_cadence[6], __ATOMIC_RELAXED) : 0u;
     uint32_t prevUntilMiss = &opd2404_display_cadence
         ? __atomic_load_n(&opd2404_display_cadence[7], __ATOMIC_RELAXED) : 0u;
+    uint32_t prevLatches = &opd2404_direct_latches
+        ? __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) : 0u;
     uint32_t submits = &native_adreno_method_stats
         ? (native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0])
         : 0;
@@ -533,12 +536,10 @@ void governorThread(void *, wait_result_t) {
             ? __atomic_load_n(&opd2404_display_cadence[7], __ATOMIC_RELAXED) : 0u;
         const uint32_t untilMissDelta = curUntilMiss - prevUntilMiss;
         prevUntilMiss = curUntilMiss;
-        if (framing && !activeGaming &&
-            (beforeMissDelta >= 2u || untilMissDelta >= 1u ||
-             (submitDelta >= 3u && (ewmaBusy[2] >= 550u || ewmaBusy[3] >= 550u)))) {
-            uiBoostEnd = t + uiBoostHoldAbs;
-        }
-        const bool uiDeadlineBoost = framing && !activeGaming && (t < uiBoostEnd);
+        const uint32_t curLatches = &opd2404_direct_latches
+            ? __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) : 0u;
+        const uint32_t latchDelta = curLatches - prevLatches;
+        prevLatches = curLatches;
 
         uint64_t busy[kDomains] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -549,6 +550,16 @@ void governorThread(void *, wait_result_t) {
             const unsigned d = kCpuDomain[c];
             if (b > busy[d]) busy[d] = b;
         }
+        // Instant 1st-tick boost on 120 Hz desktop animations (!activeGaming) so WindowServer
+        // never spends the first 30-50 ms of an animation crawling on a 480-499 MHz cold core.
+        if (framing && !activeGaming &&
+            (beforeMissDelta >= 1u || untilMissDelta >= 1u ||
+             ((latchDelta >= 1u || submitDelta >= 2u) &&
+              (busy[1] >= 450u || busy[2] >= 450u || busy[3] >= 450u ||
+               ewmaBusy[2] >= 450u || ewmaBusy[3] >= 450u)))) {
+            uiBoostEnd = t + uiBoostHoldAbs;
+        }
+        const bool uiDeadlineBoost = framing && !activeGaming && (t < uiBoostEnd);
         for (unsigned d = 0; d < kDomains; ++d) {
             if (busy[d] >= 880) {
                 if (highStreak[d] < 8) ++highStreak[d];
@@ -601,8 +612,8 @@ void governorThread(void *, wait_result_t) {
             // while any busy cluster ramps immediately up to kGameMaxKHz to lock 60.0 FPS.
             // Pure CPU workloads (!activeGaming) remain completely uncapped.
             unsigned want = l.count - 1;
-            const uint64_t effLoad = effBusy;
-            const uint64_t maxJumpBusy = (uiDeadlineBoost && d > 0) ? 680u : 820u;
+            const uint64_t effLoad = (uiDeadlineBoost && d > 0 && busy[d] > effBusy) ? busy[d] : effBusy;
+            const uint64_t maxJumpBusy = (uiDeadlineBoost && d > 0) ? 620u : 820u;
             if (effLoad < maxJumpBusy) {
                 const uint64_t utilMul = activeGaming
                     ? (gpuSaturated ? 118u : ((d == 2) ? 138u : 128u))
@@ -640,17 +651,17 @@ void governorThread(void *, wait_result_t) {
                     if (effBusy >= 350) {
                         if (floorKHz < kGameFloorKHz[d]) floorKHz = kGameFloorKHz[d];
                     }
-                } else if (uiDeadlineBoost && d > 0 && effBusy >= 380) {
-                    // 120 Hz UI/WindowServer deadline pressure: lift genuinely busy P-cores
-                    // to the 72% (~2.25 GHz) efficiency sweet-spot; >68% busy still scales to max.
+                } else if (uiDeadlineBoost && d > 0 && (busy[d] >= 420u || effBusy >= 320u)) {
+                    // 120 Hz UI/WindowServer deadline pressure: lift active P-cores promptly
+                    // to 85% (~2.7 GHz); >62% busy jumps straight to full turbo (3.05-3.15 GHz).
                     const uint32_t uiKHz = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 72u) / 100u);
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 85u) / 100u);
                     if (floorKHz < uiKHz) floorKHz = uiKHz;
-                } else if (uiDeadlineBoost && d > 0 && maxPBusy >= 450u) {
-                    // Keep sibling P-core clusters moderately warm (~45%, ~1.35 GHz) during heavy
-                    // 120 Hz bursts without burning high-voltage leakage power on idle clusters.
+                } else if (uiDeadlineBoost && d > 0 && (maxPBusy >= 380u || busy[2] >= 350u || busy[3] >= 350u)) {
+                    // Keep sibling P-core clusters warm (~58%, ~1.8 GHz) during brief 120 Hz bursts
+                    // so WindowServer / _rtSubmitExecutor never wake onto a cold 480 MHz core.
                     const uint32_t migKHz = static_cast<uint32_t>(
-                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 45u) / 100u);
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * 58u) / 100u);
                     if (floorKHz < migKHz) floorKHz = migKHz;
                 } else if (!activeGaming && d > 0 && effBusy >= 320) {
                     // Light interactive 120 Hz framing floor (~55% -> ~1.73 GHz) keeps desktop

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Phase 3 Layer 2: Adreno 740 (0x43050a01) GMEM Binning & Resolve PM4 Emitter.
 // Hardware sequences cross-checked word-for-word against pinned Mesa 85fda3b36405
 // (`tu_cmd_buffer.cc`, `tu_clear_blit.cc`, `tu_pass.cc`, `fd6_gmem_cache.h`, `freedreno_devices.py`)
@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -1136,6 +1137,7 @@ NmEmitStatus emit_gmem_store_cp_blit_resolve(nm::pm4::IbWriter &writer,
                                              uint32_t bin_w,
                                              uint32_t render_w,
                                              uint32_t render_h) {
+    nm::pm4::BarrierOriginScope origin(writer, nm::pm4::NmBarrierOrigin::GmemPass);
     if (gmem_sample_count == 0u || render_w == 0 || render_h == 0 ||
         dst_1x.width < render_w || dst_1x.height < render_h) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -2220,10 +2222,43 @@ static bool gmem_resolve_rects(const NmRenderPassBeginPayload &rp,
     return true;
 }
 
-bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc) {
+bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan,
+                         NmA740VscPlan &out_vsc,
+                         uint32_t vsc_bo_bytes,
+                         uint32_t chip_id) {
     out_vsc = {};
-    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u) {
+    const bool is_a750 = (chip_id == NM_ADRENO750_CHIP_ID);
+    const uint32_t min_bo_bytes = is_a750 ? NM_A750_VSC_MIN_BO_BYTES : NM_A740_VSC_MIN_BO_BYTES;
+    if (plan.tile_count_x == 0u || plan.tile_count_y == 0u || plan.total_tiles < 2u ||
+        vsc_bo_bytes < min_bo_bytes) {
         return false;
+    }
+    uint32_t prim_pitch = 0u;
+    uint32_t draw_pitch = 0u;
+    uint32_t prim_offset = 0u;
+    uint32_t draw_offset = 0u;
+    uint32_t size_offset = 0u;
+    if (is_a750) {
+        // Adreno 750 fixed 40 MiB/slot layout (1 MiB prim / 256 KiB draw, no dynamic pitch scaling).
+        prim_pitch = NM_A750_VSC_PRIM_STRM_PITCH;
+        draw_pitch = NM_A750_VSC_DRAW_STRM_PITCH;
+        prim_offset = NM_A750_VSC_PRIM_OFFSET;
+        draw_offset = NM_A750_VSC_DRAW_OFFSET;
+        size_offset = NM_A750_VSC_SIZE_OFFSET;
+    } else {
+        // Adreno 740: scale per-pipe VSC stream pitches proportionally when NATIVE_METAL_VSC_BO_MB > 8 MiB
+        // (default 8 MiB or NM_A740_VSC_MIN_BO_BYTES gives scale=1 -> bit-exact 128 KiB / 64 KiB layout).
+        uint32_t scale = vsc_bo_bytes / (8u * 1024u * 1024u);
+        if (scale < 1u) scale = 1u;
+        if (scale > 8u) scale = 8u;
+        prim_pitch = NM_A740_VSC_PRIM_STRM_PITCH * scale;
+        draw_pitch = NM_A740_VSC_DRAW_STRM_PITCH * scale;
+        prim_offset = 0u;
+        draw_offset = NM_A740_VSC_MAX_PIPES * prim_pitch;
+        size_offset = draw_offset + NM_A740_VSC_MAX_PIPES * draw_pitch;
+        if (size_offset + 0x2000u > vsc_bo_bytes) {
+            return false;
+        }
     }
     uint32_t pipe_w = 1u;
     uint32_t pipe_h = 1u;
@@ -2267,14 +2302,29 @@ bool plan_gmem_vsc_pipes(const NmA740GmemTilePlan &plan, NmA740VscPlan &out_vsc)
     out_vsc.pipe_count_x = pipe_cnt_x;
     out_vsc.pipe_count_y = pipe_cnt_y;
     out_vsc.used_pipes = used_pipes;
+    out_vsc.prim_strm_pitch = prim_pitch;
+    out_vsc.draw_strm_pitch = draw_pitch;
+    out_vsc.prim_offset = prim_offset;
+    out_vsc.draw_offset = draw_offset;
+    out_vsc.size_offset = size_offset;
     return true;
 }
 
-NmEmitStatus emit_gmem_vsc_pseudo_regs(IbWriter &writer, uint64_t vsc_bo_va) {
+NmEmitStatus emit_gmem_vsc_pseudo_regs(IbWriter &writer, uint64_t vsc_bo_va, const NmA740VscPlan *vsc) {
     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
-    const uint64_t prim_base = vsc_bo_va + NM_A740_VSC_PRIM_OFFSET;
-    const uint64_t draw_base = vsc_bo_va + NM_A740_VSC_DRAW_OFFSET;
-    const uint64_t size_base = vsc_bo_va + NM_A740_VSC_SIZE_OFFSET;
+    const bool a750 = writer.is_a750();
+    const uint32_t prim_off = (vsc && vsc->prim_strm_pitch)
+        ? vsc->prim_offset
+        : (a750 ? NM_A750_VSC_PRIM_OFFSET : NM_A740_VSC_PRIM_OFFSET);
+    const uint32_t draw_off = (vsc && vsc->prim_strm_pitch)
+        ? vsc->draw_offset
+        : (a750 ? NM_A750_VSC_DRAW_OFFSET : NM_A740_VSC_DRAW_OFFSET);
+    const uint32_t size_off = (vsc && vsc->size_offset)
+        ? vsc->size_offset
+        : (a750 ? NM_A750_VSC_SIZE_OFFSET : NM_A740_VSC_SIZE_OFFSET);
+    const uint64_t prim_base = vsc_bo_va + prim_off;
+    const uint64_t draw_base = vsc_bo_va + draw_off;
+    const uint64_t size_base = vsc_bo_va + size_off;
     const uint32_t pseudo_pkt[9] = {
         A6XX_CP_SET_PSEUDO_REG__0_PSEUDO_REG(VSC_PIPE_DATA_DRAW_BASE),
         static_cast<uint32_t>(draw_base & 0xFFFFFFFFu),
@@ -2297,9 +2347,19 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     if (vsc_bo_va == 0ULL || vsc.used_pipes == 0u || rp.render_width == 0u || rp.render_height == 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
+    const bool a750 = writer.is_a750();
+    const uint32_t prim_pitch = vsc.prim_strm_pitch
+        ? vsc.prim_strm_pitch
+        : (a750 ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
+    const uint32_t draw_pitch = vsc.draw_strm_pitch
+        ? vsc.draw_strm_pitch
+        : (a750 ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
+    if (prim_pitch <= NM_A740_VSC_PAD_BYTES || draw_pitch <= NM_A740_VSC_PAD_BYTES) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
 
     // 1. Program A7XX VSC pseudo-registers (Mesa tu_cmd_buffer.cc:295-303).
-    NmEmitStatus st = emit_gmem_vsc_pseudo_regs(writer, vsc_bo_va);
+    NmEmitStatus st = emit_gmem_vsc_pseudo_regs(writer, vsc_bo_va, &vsc);
     if (st != NM_EMIT_OK) return st;
 
     // 2. Configure BINNING_PASS bin size & full-framebuffer scissor (Mesa fd6_gmem.cc:1013-1035,1254-1261).
@@ -2365,17 +2425,26 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_pkt4(REG_A6XX_VSC_PIPE_CONFIG_REG(0), vsc.pipe_config, NM_A740_VSC_MAX_PIPES);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(.dword = NM_A740_VSC_PRIM_STRM_PITCH));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_STRIDE(.dword = prim_pitch));
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(.dword = NM_A740_VSC_PRIM_STRM_PITCH - NM_A740_VSC_PAD_BYTES));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_PRIM_LENGTH(.dword = prim_pitch - NM_A740_VSC_PAD_BYTES));
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(.dword = NM_A740_VSC_DRAW_STRM_PITCH));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_STRIDE(.dword = draw_pitch));
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = NM_A740_VSC_DRAW_STRM_PITCH - NM_A740_VSC_PAD_BYTES));
+    st = writer.emit_reg32(A6XX_VSC_PIPE_DATA_DRAW_LENGTH(.dword = draw_pitch - NM_A740_VSC_PAD_BYTES));
     if (st != NM_EMIT_OK) return st;
     // REG_A7XX_VSC_UNKNOWN_0D08 (0x0d08): Mesa tu_cmd_buffer.cc:2835 clears to 0 on A7XX.
     const uint32_t vsc_0d08_zero = 0u;
     st = writer.emit_pkt4(0x0d08u, &vsc_0d08_zero, 1u);
+    if (st != NM_EMIT_OK) return st;
+
+    // Disable FS execution & FS early preamble before VSC_BINNING_START so BINNING_PASS
+    // never runs stale/cross-process FS preambles against unprogrammed SP_GFX_BINDLESS_BASE[1].
+    st = writer.emit_reg32(A6XX_SP_PS_CNTL_0(.dword = 0u));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(A6XX_SP_PS_CONFIG(.enabled = false));
+    if (st != NM_EMIT_OK) return st;
+    st = writer.emit_reg32(SP_PS_CONST_CONFIG(A7XX, .constlen = 4u, .enabled = false));
     if (st != NM_EMIT_OK) return st;
 
     st = emit_event_write7(writer, VSC_BINNING_START);
@@ -2391,7 +2460,8 @@ NmEmitStatus emit_gmem_binning_pass_begin(IbWriter &writer,
 }
 
 NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
-                                        bool flush_lrz, bool concurrent_bin) {
+                                        bool flush_lrz, const NmA740VscPlan *vsc,
+                                        bool concurrent_bin) {
     if (vsc_bo_va == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
 
     // 1. Disable draw-state groups so Tile #0 re-binds fresh full VS+FS state (Mesa fd6_gmem.cc:1044).
@@ -2418,6 +2488,54 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     st = writer.emit_pkt7(CP_WAIT_FOR_ME, nullptr, 0);
     if (st != NM_EMIT_OK) return st;
 
+    // 3. Adreno 740 non-concurrent-binning: Mesa Turnip emit_vsc_overflow_test
+    //    (tu_cmd_buffer.cc:2645-2675, 2814). Record per-pipe draw/prim stream overflow into
+    //    vsc_bo + state_offset + 0x100/0x104 so the host driver can grow stream pitches cleanly.
+    //    Adreno 750 uses fixed 40 MiB/slot VSC streams and skips this overflow test.
+    if (!writer.is_a750() && !concurrent_bin && vsc != nullptr && vsc->used_pipes > 0u) {
+        static const bool sDisableOverflowTest = []() {
+            const char *e = std::getenv("NATIVE_METAL_DISABLE_VSC_OVERFLOW_TEST");
+            return e && e[0] != '\0' && e[0] != '0';
+        }();
+        if (!sDisableOverflowTest) {
+            const uint32_t draw_pitch = vsc->draw_strm_pitch ? vsc->draw_strm_pitch : NM_A740_VSC_DRAW_STRM_PITCH;
+            const uint32_t prim_pitch = vsc->prim_strm_pitch ? vsc->prim_strm_pitch : NM_A740_VSC_PRIM_STRM_PITCH;
+            const uint32_t state_off = vsc->size_offset ? (vsc->size_offset + 0x1000u) : NM_A740_VSC_STATE_OFFSET;
+            const uint64_t draw_ovf_va = vsc_bo_va + static_cast<uint64_t>(state_off) + 0x100ULL;
+            const uint64_t prim_ovf_va = vsc_bo_va + static_cast<uint64_t>(state_off) + 0x104ULL;
+            const uint32_t cw0 = CP_COND_WRITE5_0_FUNCTION(WRITE_GE) | CP_COND_WRITE5_0_WRITE_MEMORY;
+            for (uint32_t i = 0u; i < vsc->used_pipes; ++i) {
+                const uint32_t draw_pkt[8] = {
+                    cw0,
+                    REG_A6XX_VSC_PIPE_DATA_DRAW_SIZE(i),
+                    0u,
+                    draw_pitch - NM_A740_VSC_PAD_BYTES,
+                    0xFFFFFFFFu,
+                    static_cast<uint32_t>(draw_ovf_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((draw_ovf_va >> 32u) & 0xFFFFFFFFu),
+                    draw_pitch,
+                };
+                st = writer.emit_pkt7(CP_COND_WRITE5, draw_pkt, 8);
+                if (st != NM_EMIT_OK) return st;
+
+                const uint32_t prim_pkt[8] = {
+                    cw0,
+                    REG_A6XX_VSC_PIPE_DATA_PRIM_SIZE(i),
+                    0u,
+                    prim_pitch - NM_A740_VSC_PAD_BYTES,
+                    0xFFFFFFFFu,
+                    static_cast<uint32_t>(prim_ovf_va & 0xFFFFFFFFu),
+                    static_cast<uint32_t>((prim_ovf_va >> 32u) & 0xFFFFFFFFu),
+                    prim_pitch,
+                };
+                st = writer.emit_pkt7(CP_COND_WRITE5, prim_pkt, 8);
+                if (st != NM_EMIT_OK) return st;
+            }
+            st = writer.emit_pkt7(CP_WAIT_MEM_WRITES, nullptr, 0);
+            if (st != NM_EMIT_OK) return st;
+        }
+    }
+
     const uint32_t zero = 0u;
     st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &zero, 1);
     if (st != NM_EMIT_OK) return st;
@@ -2428,7 +2546,10 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
     // to VSC state memory and load it into CP scratch memory so per-tile CP_REG_TEST
     // (SOURCE_SCRATCH_MEM) can skip empty tiles safely across Level-1 preemption.
     if (writer.is_a750()) {
-        const uint64_t vsc_state_va = vsc_bo_va + NM_A740_VSC_STATE_OFFSET;
+        const uint32_t state_off = (vsc && vsc->size_offset)
+            ? (vsc->size_offset + 0x1000u)
+            : NM_A750_VSC_STATE_OFFSET;
+        const uint64_t vsc_state_va = vsc_bo_va + state_off;
         const uint32_t reg2mem[3] = {
             CP_REG_TO_MEM_0_REG(REG_A6XX_VSC_CHANNEL_VISIBILITY(0)) |
                 CP_REG_TO_MEM_0_CNT(NM_A740_VSC_MAX_PIPES),
@@ -2467,7 +2588,7 @@ NmEmitStatus emit_gmem_binning_pass_end(IbWriter &writer, uint64_t vsc_bo_va,
             const uint32_t wait_bv = CP_BV_BR_COUNT_OPS_0_OP(PIPE_BR_WAIT_FOR_BV);
             st = writer.emit_pkt7(CP_BV_BR_COUNT_OPS, &wait_bv, 1);
             if (st != NM_EMIT_OK) return st;
-            st = emit_gmem_vsc_pseudo_regs(writer, vsc_bo_va);
+            st = emit_gmem_vsc_pseudo_regs(writer, vsc_bo_va, vsc);
             if (st != NM_EMIT_OK) return st;
         }
 
@@ -2520,6 +2641,7 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                                   bool skip_fb_tile_begin_sync,
                                   bool emit_a2d_scissor,
                                   NmGmemTileCondSkip *partial_cond_skip) {
+    BarrierOriginScope origin(writer, NmBarrierOrigin::GmemPass);
     GmemResolveRects rects{};
     if (!gmem_resolve_rects(rp, plan, clip, rects)) return NM_EMIT_ERR_INVALID_ARGUMENT;
     const auto &mem = rects.mem;
@@ -2630,17 +2752,25 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
         vst = writer.emit_pkt7(CP_SET_MODE, &mode0_vsc, 1);
         if (vst != NM_EMIT_OK) return vst;
 
+        const bool a750 = writer.is_a750();
+        const uint32_t draw_pitch = vsc->draw_strm_pitch
+            ? vsc->draw_strm_pitch
+            : (a750 ? NM_A750_VSC_DRAW_STRM_PITCH : NM_A740_VSC_DRAW_STRM_PITCH);
+        const uint32_t prim_pitch = vsc->prim_strm_pitch
+            ? vsc->prim_strm_pitch
+            : (a750 ? NM_A750_VSC_PRIM_STRM_PITCH : NM_A740_VSC_PRIM_STRM_PITCH);
         // Adreno 750 (a7xx_gen3, has_abs_bin_mask=true) uses 5-dword CP_SET_BIN_DATA5_OFFSET with ABS_MASK.
-        if (writer.is_a750()) {
+        // Adreno 740 (a7xx_gen2, has_abs_bin_mask=false) uses 4-dword CP_SET_BIN_DATA5_OFFSET (Mesa tu_cmd_buffer.cc:1664).
+        if (a750) {
             const uint32_t bin_pkt[5] = {
                 vsc->pipe_sizes[pipe] |
                     CP_SET_BIN_DATA5_0_VSC_N(slot) |
                     CP_SET_BIN_DATA5_0_VSC_MASK(1u) |
                     CP_SET_BIN_DATA5_0_ABS_MASK(ABS_MASK),
                 slot_mask,
-                pipe * NM_A740_VSC_DRAW_STRM_PITCH,
+                pipe * draw_pitch,
                 pipe * 4u,
-                pipe * NM_A740_VSC_PRIM_STRM_PITCH,
+                pipe * prim_pitch,
             };
             vst = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin_pkt, 5);
         } else {
@@ -2648,9 +2778,9 @@ NmEmitStatus emit_gmem_tile_begin(IbWriter &writer,
                 vsc->pipe_sizes[pipe] |
                     CP_SET_BIN_DATA5_0_VSC_N(slot) |
                     CP_SET_BIN_DATA5_0_VSC_MASK(1u),
-                pipe * NM_A740_VSC_DRAW_STRM_PITCH,
+                pipe * draw_pitch,
                 pipe * 4u,
-                pipe * NM_A740_VSC_PRIM_STRM_PITCH,
+                pipe * prim_pitch,
             };
             vst = writer.emit_pkt7(CP_SET_BIN_DATA5_OFFSET, bin_pkt, 4);
         }
@@ -3445,6 +3575,7 @@ NmEmitStatus emit_gmem_tile_end(IbWriter &writer,
 }
 
 NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
+    BarrierOriginScope origin(writer, NmBarrierOrigin::GmemPass);
     // Phase A + nm04a + FastSync (Mesa tu_cmd_buffer.cc:350-420, 717): Transition directly from
     // GMEM pass #k to GMEM pass #(k+1) without bouncing RB_CCU_CACHE_CNTL back to SYSMEM and
     // immediately back to GMEM. Only mark CCU/Blit dirty here; real shader UAV writes already
@@ -3455,19 +3586,18 @@ NmEmitStatus emit_gmem_inter_pass_sync(IbWriter &writer) {
 }
 
 NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
+    BarrierOriginScope origin(writer, NmBarrierOrigin::GmemPass);
     // 1+2. Clean all dirty caches (CCU color/depth + A7XX resolve/blit + A750 CACHE_CLEAN) ->
     //      CP_WAIT_MEM_WRITES + WFI -> invalidate CCU & UCHE -> WFI, updating IbWriter barrier
     //      state so trailing SIGNAL_FENCE / close_current_segment coalesce cleanly.
     NmEmitStatus st = writer.emit_a740_barrier(true, true, true);
     if (st != NM_EMIT_OK) return st;
 
-    // Reset software visibility override, IB2 skip, and VPC_SO_OVERRIDE before leaving GMEM pass.
-    const uint32_t vis_off = 0u;
-    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_off, 1);
+    // Disable IB2 skip and restore VPC_SO_OVERRIDE before leaving GMEM pass.
+    const uint32_t skip_off = 0u;
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &skip_off, 1);
     if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_GLOBAL, &vis_off, 1);
-    if (st != NM_EMIT_OK) return st;
-    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &vis_off, 1);
+    st = writer.emit_pkt7(CP_SKIP_IB2_ENABLE_LOCAL, &skip_off, 1);
     if (st != NM_EMIT_OK) return st;
     st = writer.emit_reg32(VPC_SO_OVERRIDE(A7XX, .disable = false));
     if (st != NM_EMIT_OK) return st;
@@ -3542,7 +3672,16 @@ NmEmitStatus emit_gmem_pass_epilogue(IbWriter &writer) {
         {tpl_wo.reg, static_cast<uint32_t>(tpl_wo.value)},
         {tpla_wo.reg, static_cast<uint32_t>(tpla_wo.value)},
     };
-    return writer.emit_context_reg_bunch(restore_wo, 5);
+    st = writer.emit_context_reg_bunch(restore_wo, 5);
+    if (st != NM_EMIT_OK) return st;
+
+    // Restore visibility override = 1 and RM6_DIRECT_RENDER (USES_GMEM = 0) so IB1 end /
+    // subsequent SYSMEM draws / TTBR0 switch never inherit VISIBILITY_OVERRIDE=0 or RM6_BIN_RENDER_END.
+    const uint32_t vis_on = 1u;
+    st = writer.emit_pkt7(CP_SET_VISIBILITY_OVERRIDE, &vis_on, 1);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t m_direct = pack_marker(RM6_DIRECT_RENDER, false);
+    return writer.emit_pkt7(CP_SET_MARKER, &m_direct, 1);
 }
 
 } // namespace nm::pm4

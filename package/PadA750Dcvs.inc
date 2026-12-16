@@ -642,18 +642,18 @@ static void padGovernA750()
         if (!padReadA750HfiCore(kPadGmuRegGfxPwrClkStatus, curPwrClk))
             __atomic_store_n(&padA750GfxPwrClkStatus, curPwrClk, __ATOMIC_RELAXED);
         // Active-load IFPC suppression: hold GMU keepalive whenever the GPU is under sustained
-        // 3D/compute load or high-rate 120 Hz UI animation to avoid ~40/s GX power-collapse +
+        // 3D/compute load or high-rate 120 Hz UI animation to avoid GX power-collapse +
         // AHB fence stalls (200-400 us each), releasing back to full IFPC after 200 ms of low
-        // load so loading screens (15-22% busy) and desktop stay cool like stock Android!
+        // load so loading screens (15-22% busy, <60 Hz) and idle desktop stay cool like Android.
         const bool ifpcWantPause = observed &&
             (avgPct >= 35u || percent >= 50u ||
-             (sumLatches >= 5u && (avgPct >= 15u || percent >= 25u)) ||
+             (sumLatches >= 4u && (avgPct >= 6u || percent >= 12u)) ||
              (submitWake != 0 && (avgPct >= 25u || sumLatches >= 2u)));
         if (ifpcWantPause) {
             autoIfpcPause = true;
             ifpcIdleNs = 0;
         } else if (autoIfpcPause) {
-            if (!observed || (avgPct < 22u && percent < 28u)) {
+            if (!observed || (sumLatches < 4u && avgPct < 22u && percent < 28u)) {
                 ifpcIdleNs += ns;
                 if (ifpcIdleNs >= 200000000ull) {
                     autoIfpcPause = false;
@@ -745,16 +745,18 @@ static void padGovernA750()
         // Sheet, SmoothScroll) never lose displayBound and sawtooth down to 231-578 MHz.
         const unsigned instantPct = percent > avgPct ? percent : avgPct;
         const bool activeDisplaySwaps = (swapAgeNs <= 300000000ull) && (sumLatches >= 2u || latchDelta >= 1u);
-        const bool highRateAnim = activeDisplaySwaps && (sumLatches >= 5u);
+        const bool highRateAnim = activeDisplaySwaps && (sumLatches >= 4u);
         const bool displayBound = extended && ceiling == padTopLevel && observed &&
             (avgPct >= 3 || percent >= 12 || fenceMissDelta >= 1u || beforeMissDelta >= 1u) &&
             (ageNs <= 300000000ull || activeDisplaySwaps);
         const bool gpuLoadedForBoost = (avgPct >= 42u);
-        if (displayBound && gpuLoadedForBoost && (fenceMissDelta >= 1u || over8Delta >= 1u)) {
+        const bool uiAnimNeedsBoost = highRateAnim && (avgPct >= 6u || percent >= 10u);
+        if (displayBound && (gpuLoadedForBoost || uiAnimNeedsBoost) &&
+            (fenceMissDelta >= 1u || over8Delta >= 1u)) {
             uiAnimHoldUntil = now + uiAnimHoldAbs;
         }
         const bool uiAnimBoostActive = displayBound && (now < uiAnimHoldUntil) &&
-            (avgPct >= 38u || (highRateAnim && avgPct >= 34u));
+            (avgPct >= 38u || (highRateAnim && avgPct >= 8u));
         const unsigned lightFloor = (extended && ceiling == padTopLevel) ? 2u : 1u;
         unsigned target = level;
         if (cooling) {
@@ -767,15 +769,26 @@ static void padGovernA750()
             quiet = 0;
             stepCooldownNs = 0;
         } else if (displayBound && (fenceMissDelta >= 1u || sumFenceMiss >= 1u)) {
-            // DPU missed 120 Hz VSync waiting on a GPU producer fence: only jump to 680..903 MHz
-            // when GPU is genuinely loaded or running a high-rate 120 Hz animation; during light
-            // 15-22% loading screens cap boost to 422 MHz (lvl 4) matching Android (231-366 MHz)
-            // so shader compilation never pre-heats the GPU die +15 C before Frame 1.
-            if (!gpuLoadedForBoost) {
+            // DPU missed 120 Hz VSync waiting on a GPU producer fence:
+            // - For genuine 120 Hz UI animations (`highRateAnim`: >= 4 latches/64ms) even at
+            //   10-25% GPU utilization (Mission Control, Genie, Settings), boost to 629-720 MHz
+            //   so GPU finishes well inside the remaining post-CPU frame budget.
+            // - For low-rate 20-60 FPS 3D loading screens (`!gpuLoadedForBoost && !highRateAnim`),
+            //   keep the Android-like 366 MHz (lvl 3) cap to prevent thermal pre-heat.
+            if (!gpuLoadedForBoost && !highRateAnim) {
                 const unsigned lightMissCap = ceiling >= 3u ? 3u : ceiling;
                 if (level < lightMissCap) {
                     __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                     target = lightMissCap;
+                    stepCooldownNs = 0;
+                }
+            } else if (!gpuLoadedForBoost && highRateAnim) {
+                const unsigned uiTarget = (sumFenceMiss >= 2u && ceiling >= 9u)
+                    ? 9u
+                    : (ceiling >= 7u ? 7u : ceiling);
+                if (level < uiTarget) {
+                    __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
+                    target = uiTarget;
                     stepCooldownNs = 0;
                 }
             } else if (fenceMissDelta >= 1u) {
@@ -795,37 +808,38 @@ static void padGovernA750()
                 stepCooldownNs = 0;
             }
             quiet = 0;
-        } else if (displayBound && over8Delta >= 1u && gpuLoadedForBoost && level < ceiling) {
-            // A >8 ms GPU job just completed while display is actively loaded: only jump
-            // all the way to ceiling when genuinely saturated (>= 62% avg busy); for light
-            // 42..61% loading-screen frames step to efficient 578 MHz (lvl 6) so loading
-            // never pre-heats the GPU die +10 C before Frame 1.
-            const unsigned over8Target = (avgPct >= 62u) ? ceiling : (ceiling >= 6u ? 6u : ceiling);
+        } else if (displayBound && over8Delta >= 1u && (gpuLoadedForBoost || highRateAnim) && level < ceiling) {
+            // A >8 ms GPU job just completed while display is actively loaded or running a 120 Hz
+            // animation: jump to ceiling when saturated (>= 62% avg busy), 629 MHz (lvl 7) for
+            // 120 Hz UI animations, or 578 MHz (lvl 6) for 42..61% frames.
+            const unsigned over8Target = (avgPct >= 62u)
+                ? ceiling
+                : (highRateAnim ? (ceiling >= 7u ? 7u : ceiling) : (ceiling >= 6u ? 6u : ceiling));
             if (level < over8Target) {
                 __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                 target = over8Target;
                 stepCooldownNs = 0;
             }
             quiet = 0;
-        } else if (displayBound && beforeMissDelta >= 1u && avgPct >= 38u && level < 6u && ceiling >= 6u) {
-            // CPU-side VSync miss (BeforeFenceQuery): GPU is not the direct stall; only ensure
-            // GPU is out of low idle clocks (>= 578 MHz) when GPU is genuinely loaded.
+        } else if (displayBound && beforeMissDelta >= 1u && (avgPct >= 38u || (highRateAnim && avgPct >= 8u)) && level < 6u && ceiling >= 6u) {
+            // CPU-side VSync miss (BeforeFenceQuery): lift GPU out of 231-422 MHz idle clocks
+            // (>= 578 MHz) during active 120 Hz UI animations so late-arriving frames finish fast.
             __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
             target = 6u;
             stepCooldownNs = 0;
             quiet = 0;
         } else if (submitWake != 0 && extended && observed && level < 6u && ceiling >= 6u &&
-                   (gpuLoadedForBoost || (highRateAnim && avgPct >= 28u))) {
-            // Cold-start interactive burst waking from 231..500 MHz idle: keep light 18..37%
-            // loading screens at Android-like 366 MHz (lvl 3) and lift heavy bursts to 578 MHz.
-            const unsigned wakeLvl = (avgPct >= 38u) ? 6u : 3u;
+                   (gpuLoadedForBoost || (highRateAnim && avgPct >= 8u))) {
+            // Cold-start interactive burst waking from 231..500 MHz idle: lift 120 Hz UI animations
+            // directly to 578 MHz (lvl 6) while keeping light low-Hz loading screens at 366 MHz.
+            const unsigned wakeLvl = (avgPct >= 38u || highRateAnim) ? 6u : 3u;
             if (level < wakeLvl) {
                 __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
                 target = wakeLvl;
                 stepCooldownNs = 0;
             }
             quiet = 0;
-        } else if (displayBound && level < 6u && ceiling >= 6u && avgPct >= 38u) {
+        } else if (displayBound && level < 6u && ceiling >= 6u && (avgPct >= 38u || (highRateAnim && avgPct >= 10u))) {
             // Cold-start 120 Hz animation burst waking from idle: step directly to efficient
             // 578 MHz (lvl 6); heavier load ramps smoothly to 680-903 MHz via busy thresholds.
             __atomic_add_fetch(&padDisplayBoosts, 1u, __ATOMIC_RELAXED);
@@ -885,8 +899,10 @@ static void padGovernA750()
             // 500-680 MHz efficiency band proportional to actual load rather than pinning
             // 770-903 MHz during light desktop scrolling.
             const unsigned uiFloor = uiAnimBoostActive
-                ? ((avgPct >= 45u && ceiling >= 10u) ? 10u : (ceiling >= 8u ? 8u : ceiling))
-                : ((highRateAnim && avgPct >= 38u && ceiling >= 6u)
+                ? ((avgPct >= 45u && ceiling >= 10u)
+                    ? 10u
+                    : ((avgPct >= 30u && ceiling >= 8u) ? 8u : (ceiling >= 6u ? 6u : ceiling)))
+                : ((highRateAnim && avgPct >= 10u && ceiling >= 6u)
                     ? 6u
                     : ((sumOver8 >= 1u && avgPct >= 38u && ceiling >= 6u)
                         ? 6u

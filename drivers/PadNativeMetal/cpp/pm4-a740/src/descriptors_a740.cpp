@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Adreno 740 (0x43050a01) 64-byte Bindless Descriptor Packer.
 // Cross-checked word-for-word against golden `05_ycbcr_video__pid661__sub1.txt:2610-2645`
 // and Mesa 85fda3b36405 `fd6_view.cc` + `tu_sampler.cc`.
@@ -702,7 +702,7 @@ NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     tex_format_block_dims(pixel_format, bw, bh);
     const uint32_t cpp = tex_format_block_bytes(pixel_format);
     if (cpp == 0) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+        return NM_EMIT_FAIL(NM_EMIT_ERR_UNSUPPORTED_FEATURE);
     }
     std::memset(out_layout, 0, sizeof(*out_layout));
 

@@ -1,7 +1,39 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 //! Contracts 2 & 4: Arena-buffered `CommandPlan` encoding (zero per-draw FFI),
 //! frozen `CommandBatch` serialization, and completion-driven `BatchLifecycleManager`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::OnceLock;
+
+#[inline]
+fn disable_indirect_clean_only() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_INDIRECT_CLEAN_ONLY")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn disable_cs_tex_membarrier() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_CS_TEX_MEMBARRIER")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
+
+#[inline]
+fn disable_useresource_sp_stages() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_DISABLE_USERESOURCE_SP_STAGES")
+            .map(|v| !v.is_empty() && v != "0")
+            .unwrap_or(false)
+    })
+}
 
 std::thread_local! {
     static LAST_REJECT_DETAIL: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -177,6 +209,7 @@ struct PlannedRenderPipeline {
     fill_mode: u32,
     sds_va: u64,
     sds_dwords: u32,
+    bin_sds_dwords: u32,
     sds_bo: Option<NmResourceToken>,
 }
 
@@ -510,12 +543,19 @@ enum PlannedOp {
     },
     FenceSync {
         is_signal: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
     },
     ExplicitBarrier {
         flush_cache: bool,
         invalidate_cache: bool,
         fb_fetch_only: bool,
         cs_scope_hint: u8,
+        cs_tex_scope: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
     },
     WriteTimestamp {
         dst: NmResourceToken,
@@ -614,14 +654,33 @@ fn compute_barrier_res_hints(registry: RegistryView<'_>, tok: NmResourceToken) -
 fn merge_barrier_res_hints(prev_hints: u64, new_hints: u64) -> u64 {
     let prev_pure_tex = (prev_hints & 32u64) != 0;
     let new_pure_tex = (new_hints & 32u64) != 0;
+    let prev_indirect = (prev_hints & 64u64) != 0;
+    let new_indirect = (new_hints & 64u64) != 0;
     let mut merged = prev_hints | new_hints;
     if (merged & 3u64) != 0 {
         merged &= !4u64;
     }
-    if !(prev_pure_tex && new_pure_tex) {
+    if !(prev_pure_tex && new_pure_tex) || (merged & 128u64) != 0 {
         merged &= !32u64;
     }
+    // Bit 6 (64u = INDIRECT_READ) skips CACHE_INVALIDATE7 / CCU_INVALIDATE; keep it only when
+    // every merged barrier is strictly an indirect-read barrier. Bit 7 (128u = is_explicit_untracked)
+    // is conservatively preserved via OR above.
+    if !(prev_indirect && new_indirect) {
+        merged &= !64u64;
+    }
     merged
+}
+
+#[inline]
+fn can_merge_barrier_stages(prev_src: u64, prev_dst: u64, new_src: u64, new_dst: u64) -> bool {
+    const CCU_STAGES: u64 = (stage_mask::COLOR_OUTPUT | stage_mask::DEPTH_STENCIL) as u64;
+    let prev_ccu_only = (prev_src & !CCU_STAGES) == 0 && (prev_dst & !CCU_STAGES) == 0;
+    let new_ccu_only = (new_src & !CCU_STAGES) == 0 && (new_dst & !CCU_STAGES) == 0;
+    if prev_ccu_only && new_ccu_only && (prev_src != new_src || prev_dst != new_dst) {
+        return false;
+    }
+    true
 }
 
 impl CommandPlan {
@@ -680,6 +739,22 @@ impl CommandPlan {
             chip_id: native_metal_schema::ADRENO740_CHIP_ID,
             committed: false,
         }
+    }
+
+    /// Zero-allocation placeholder plan alias matching upstream `new_empty_shell`.
+    #[inline]
+    pub fn new_empty_shell(
+        batch_id: u64,
+        backend_kind: BackendKind,
+        feature_bits: u64,
+        batch_flags: u32,
+    ) -> Self {
+        Self::empty_for_retired(batch_id, backend_kind, feature_bits, batch_flags)
+    }
+
+    #[inline]
+    pub fn ops_capacity(&self) -> usize {
+        self.ops.capacity()
     }
 
     /// Readies a used (frozen or abandoned) plan for the next command buffer, keeping the
@@ -911,6 +986,10 @@ impl CommandPlan {
                 invalidate_cache: true,
                 fb_fetch_only: false,
                 cs_scope_hint: 0,
+                cs_tex_scope: false,
+                src_stages: 0,
+                dst_stages: 0,
+                res_hints: 0,
             });
         }
 
@@ -1144,6 +1223,17 @@ impl CommandPlan {
                 Err(e)
             }
         }
+    }
+
+    /// Returns true when the plan carries no recorded ops, explicit leases, pending UBO patches,
+    /// or open render pass.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+            && self.explicit_leases.is_empty()
+            && self.ubo_patch_entries.is_empty()
+            && self.active_pass_id == 0
+            && self.active_pass_desc.is_none()
     }
 
     /// Rule 3: Explicit `useResource` / `useHeap` residency declaration.
@@ -1638,6 +1728,35 @@ impl CommandPlan {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn bind_render_pipeline_sds_slice_with_bin(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        ext2_bos: &[NmResourceToken],
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        bin_sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_sds_binning_slice_with_bin(
+            pso,
+            mrt_ext,
+            linkage_ext,
+            ext2,
+            None,
+            ext2_bos,
+            fill_mode,
+            sds_va,
+            sds_dwords,
+            bin_sds_dwords,
+            sds_bo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_render_pipeline_sds_binning_slice(
         &mut self,
         pso: RenderPipelineState,
@@ -1651,12 +1770,45 @@ impl CommandPlan {
         sds_dwords: u32,
         sds_bo: Option<NmResourceToken>,
     ) -> Result<(), PlanError> {
+        self.bind_render_pipeline_sds_binning_slice_with_bin(
+            pso,
+            mrt_ext,
+            linkage_ext,
+            ext2,
+            binning_ext,
+            ext2_bos,
+            fill_mode,
+            sds_va,
+            sds_dwords,
+            0,
+            sds_bo,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_render_pipeline_sds_binning_slice_with_bin(
+        &mut self,
+        pso: RenderPipelineState,
+        mrt_ext: Option<RenderPipelineMrtExt>,
+        linkage_ext: Option<NmRenderPipelineLinkageExtPayload>,
+        ext2: Option<NmRenderPipelineExt2Payload>,
+        binning_ext: Option<NmRenderPipelineBinningExtPayload>,
+        ext2_bos: &[NmResourceToken],
+        fill_mode: u32,
+        sds_va: u64,
+        sds_dwords: u32,
+        bin_sds_dwords: u32,
+        sds_bo: Option<NmResourceToken>,
+    ) -> Result<(), PlanError> {
         if self.active_pass_id == 0 {
             return Err(PlanError::PassNotOpen);
         }
         if (sds_va != 0 || sds_dwords != 0)
             && (sds_va == 0 || (sds_va & 0xF) != 0 || sds_dwords == 0 || sds_dwords > 0xFFFF)
         {
+            return Err(EmitStatus::InvalidArgument.into());
+        }
+        if bin_sds_dwords > 0xFFFF || (bin_sds_dwords != 0 && sds_va == 0) {
             return Err(EmitStatus::InvalidArgument.into());
         }
         self.explicit_leases.add(pso.vs_shader, ACCESS_EXEC);
@@ -1683,6 +1835,7 @@ impl CommandPlan {
             fill_mode,
             sds_va,
             sds_dwords,
+            bin_sds_dwords,
             sds_bo,
         });
         self.ops.push(PlannedOp::BindRenderPipeline { pipeline });
@@ -3036,7 +3189,22 @@ impl CommandPlan {
     /// Phase 3 Layer 7: Encode `MTLFence` `updateFence:` (`is_signal=true`) or `waitForFence:` (`is_signal=false`),
     /// legal both inside and outside a render pass.
     pub fn fence_sync(&mut self, is_signal: bool) {
-        self.ops.push(PlannedOp::FenceSync { is_signal });
+        self.fence_sync_scoped(is_signal, 0, 0, 0);
+    }
+
+    pub fn fence_sync_scoped(
+        &mut self,
+        is_signal: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
+    ) {
+        self.ops.push(PlannedOp::FenceSync {
+            is_signal,
+            src_stages,
+            dst_stages,
+            res_hints,
+        });
     }
 
     pub fn explicit_barrier(&mut self, flush_cache: bool, invalidate_cache: bool) {
@@ -3067,6 +3235,46 @@ impl CommandPlan {
         );
     }
 
+    pub fn explicit_barrier_scoped_ex(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        fb_fetch_only: bool,
+        cs_buf_only: bool,
+        cs_tex_scope: bool,
+    ) {
+        self.ops.push(PlannedOp::ExplicitBarrier {
+            flush_cache,
+            invalidate_cache,
+            fb_fetch_only,
+            cs_scope_hint: if cs_buf_only { 1 } else { 0 },
+            cs_tex_scope,
+            src_stages: 0,
+            dst_stages: 0,
+            res_hints: 0,
+        });
+    }
+
+    pub fn explicit_barrier_stages(
+        &mut self,
+        flush_cache: bool,
+        invalidate_cache: bool,
+        src_stages: u32,
+        dst_stages: u32,
+        res_hints: u32,
+    ) {
+        self.ops.push(PlannedOp::ExplicitBarrier {
+            flush_cache,
+            invalidate_cache,
+            fb_fetch_only: false,
+            cs_scope_hint: 0,
+            cs_tex_scope: false,
+            src_stages,
+            dst_stages,
+            res_hints,
+        });
+    }
+
     pub fn explicit_barrier_scoped_hint(
         &mut self,
         flush_cache: bool,
@@ -3079,6 +3287,10 @@ impl CommandPlan {
             invalidate_cache,
             fb_fetch_only,
             cs_scope_hint,
+            cs_tex_scope: false,
+            src_stages: 0,
+            dst_stages: 0,
+            res_hints: 0,
         });
     }
 
@@ -3397,6 +3609,7 @@ impl CommandPlan {
                 required_cache_actions: prep.required_cache_actions,
                 command_count: prep.commands.len(),
                 telemetry: prep.telemetry,
+                ubwc_flags_initialized: prep.ubwc_flags_initialized,
             })
         }
     }
@@ -3564,6 +3777,7 @@ impl CommandPlan {
                         && prev.inline_args[1] != 0
                         && new_src != 0
                         && new_dst != 0
+                        && can_merge_barrier_stages(prev.inline_args[0], prev.inline_args[1], new_src, new_dst)
                     {
                         prev.flags |= flg;
                         prev.inline_args[0] |= new_src;
@@ -4246,6 +4460,7 @@ impl CommandPlan {
                         && prev.inline_args[1] != 0
                         && new_src != 0
                         && new_dst != 0
+                        && can_merge_barrier_stages(prev.inline_args[0], prev.inline_args[1], new_src, new_dst)
                     {
                         prev.flags |= flg;
                         prev.inline_args[0] |= new_src;
@@ -4273,6 +4488,123 @@ impl CommandPlan {
                 pending.push((tok, acc));
             }
         };
+        let mut ubwc_flags_initialized: Vec<u64> = Vec::new();
+        let ensure_ubwc_flag_init =
+            |tok: NmResourceToken,
+             full_surface_clear_covers: bool,
+             full_surface_write_covers: bool,
+             hazards: &mut HazardTracker,
+             commands: &mut Vec<NmCommandRecord>,
+             resources: &mut Vec<NmResourceDescriptor>,
+             res_index_by_id: &mut crate::FxHashMap<(u64, u32), u32>,
+             relocs: &mut Vec<NmRelocEntry>,
+             ubwc_inited: &mut Vec<u64>|
+             -> Result<bool, PlanError> {
+                if tok.id == 0 || !registry.has_pending_ubwc_flag_inits() {
+                    return Ok(false);
+                }
+                let Some(tgt) = registry.ubwc_flag_init_target(tok.id) else {
+                    return Ok(false);
+                };
+                if ubwc_inited.contains(&tgt.owner_token.id) {
+                    return Ok(false);
+                }
+                ubwc_inited.push(tgt.owner_token.id);
+                // Fast path (0 extra GPU commands): a full-surface, UBWC-block-aligned RenderPass
+                // LoadAction::Clear on the owner itself overwrites every UBWC flag byte & pixel.
+                if full_surface_clear_covers && tgt.owner_token == tok {
+                    return Ok(false);
+                }
+                let owner_key = (tgt.owner_token.id, tgt.owner_token.generation);
+                let owner_idx = if let Some(&i) =
+                    snap_index_opt.unwrap_or(res_index_by_id).get(&owner_key)
+                {
+                    i
+                } else {
+                    ensure_res_miss(
+                        registry_opt,
+                        tgt.owner_token,
+                        owner_key,
+                        resources,
+                        res_index_by_id,
+                    )?
+                };
+                let owner_desc = resources[owner_idx as usize];
+                let flag_off = tgt.flag_va.saturating_sub(owner_desc.gpu_addr.va);
+                if flag_off
+                    .checked_add(tgt.flag_bytes)
+                    .is_none_or(|end| end > owner_desc.gpu_addr.size_bytes)
+                {
+                    return Ok(false);
+                }
+                emit_barrier_if_needed(
+                    hazards,
+                    commands,
+                    0,
+                    false,
+                    tgt.owner_token,
+                    stage_mask::BLIT,
+                    ACCESS_WRITE,
+                );
+                let fill_cmd_idx = commands.len() as u32;
+                commands.push(NmCommandRecord {
+                    opcode: CommandOpcode::BlitFillBuffer as u16,
+                    flags: command_flags::SAFE_SPLIT_POINT,
+                    pass_id: 0,
+                    resource_start: owner_idx,
+                    resource_count: 1,
+                    payload_offset: 0,
+                    payload_bytes: 0,
+                    inline_args: [tgt.flag_va, tgt.flag_bytes, 0xFFFF_FFFFu64, 0, 0],
+                });
+                relocs.push(NmRelocEntry {
+                    command_index: fill_cmd_idx,
+                    resource_index: owner_idx,
+                    offset_in_resource: flag_off,
+                    expected_va: tgt.flag_va,
+                    access_flags: ACCESS_WRITE,
+                    reserved: 0,
+                });
+                if tgt.can_clear_color && !full_surface_write_covers {
+                    emit_barrier_if_needed(
+                        hazards,
+                        commands,
+                        0,
+                        false,
+                        tgt.owner_token,
+                        stage_mask::BLIT,
+                        ACCESS_READ | ACCESS_WRITE,
+                    );
+                    let clr_cmd_idx = commands.len() as u32;
+                    commands.push(NmCommandRecord {
+                        opcode: CommandOpcode::BlitClearTexture as u16,
+                        flags: command_flags::SAFE_SPLIT_POINT,
+                        pass_id: 0,
+                        resource_start: owner_idx,
+                        resource_count: 1,
+                        payload_offset: 0,
+                        payload_bytes: 0,
+                        inline_args: [
+                            owner_desc.gpu_addr.va,
+                            u64::from(owner_desc.width) | (u64::from(owner_desc.height) << 32),
+                            u64::from(owner_desc.stride_bytes)
+                                | (u64::from(owner_desc.pixel_format) << 32)
+                                | (u64::from(owner_desc.layout) << 48),
+                            0,
+                            0,
+                        ],
+                    });
+                    relocs.push(NmRelocEntry {
+                        command_index: clr_cmd_idx,
+                        resource_index: owner_idx,
+                        offset_in_resource: 0,
+                        expected_va: owner_desc.gpu_addr.va,
+                        access_flags: ACCESS_WRITE,
+                        reserved: 0,
+                    });
+                }
+                Ok(true)
+            };
 
         for (op_idx, &op) in self.ops.iter().enumerate() {
             if in_concurrent_compute
@@ -4390,6 +4722,216 @@ impl CommandPlan {
                             };
                             s_store != StoreAction::Store as u32
                         });
+                        // v417: Lazy GPU-timeline UBWC flag-plane (+ optional color) initialization
+                        // for newly allocated aliased MTLHeap UBWC_4 textures before BeginRenderPass.
+                        // Runs before `if !hazards.is_empty()` so any emitted pre-pass blit seeds
+                        // `hazards` and automatically triggers the pre-pass hoist barrier below.
+                        if registry.has_pending_ubwc_flag_inits() {
+                            for att in &rp.color_attachments {
+                                if att.texture.id != 0 {
+                                    let (full_clear_fast, full_write_covers) =
+                                        if let Ok(rdesc) = registry.get_descriptor(att.texture) {
+                                            let rw = if rp.render_width != 0 {
+                                                rp.render_width
+                                            } else {
+                                                rdesc.width
+                                            };
+                                            let rh = if rp.render_height != 0 {
+                                                rp.render_height
+                                            } else {
+                                                rdesc.height
+                                            };
+                                            let is_aliased_ubwc = rdesc.layout
+                                                == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                                && (rdesc.visibility.capability_flags
+                                                    & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
+                                                    != 0;
+                                            let will_clear = att.load_action == LoadAction::Clear
+                                                || (samples == 1
+                                                    && is_aliased_ubwc
+                                                    && att.load_action == LoadAction::DontCare);
+                                            let full_rect = rw == rdesc.width && rh == rdesc.height;
+                                            let block_aligned = full_rect
+                                                && crate::layout::compute_ubwc4_layout(
+                                                    rdesc.width,
+                                                    rdesc.height,
+                                                    rdesc.pixel_format,
+                                                    samples,
+                                                    1,
+                                                    1,
+                                                )
+                                                .is_some_and(|u| {
+                                                    u.block_width > 0
+                                                        && u.block_height > 0
+                                                        && (rdesc.width % u.block_width) == 0
+                                                        && (rdesc.height % u.block_height) == 0
+                                                });
+                                            (
+                                                samples == 1
+                                                    && will_clear
+                                                    && block_aligned
+                                                    && registry.explicit_ubwc(rdesc.token.id).is_none(),
+                                                samples == 1 && will_clear && full_rect,
+                                            )
+                                        } else {
+                                            (false, false)
+                                        };
+                                    ensure_ubwc_flag_init(
+                                        att.texture,
+                                        full_clear_fast,
+                                        full_write_covers,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                                if let Some(res_tok) = att.resolve_texture {
+                                    if res_tok.id != 0 {
+                                        ensure_ubwc_flag_init(
+                                            res_tok,
+                                            false,
+                                            false,
+                                            hazards,
+                                            &mut commands,
+                                            &mut resources,
+                                            res_index_by_id,
+                                            &mut relocs,
+                                            &mut ubwc_flags_initialized,
+                                        )?;
+                                    }
+                                }
+                            }
+                            if let Some(ds) = rp.depth_stencil_attachment {
+                                if ds.texture.id != 0 {
+                                    let (full_clear_fast, full_write_covers) =
+                                        if let Ok(rdesc) = registry.get_descriptor(ds.texture) {
+                                            let is_s8_only = rdesc.pixel_format
+                                                == native_metal_schema::PixelFormat::Stencil8 as u16;
+                                            let rw = if rp.render_width != 0 {
+                                                rp.render_width
+                                            } else {
+                                                rdesc.width
+                                            };
+                                            let rh = if rp.render_height != 0 {
+                                                rp.render_height
+                                            } else {
+                                                rdesc.height
+                                            };
+                                            let is_aliased_ubwc = rdesc.layout
+                                                == native_metal_schema::ImageLayout::Ubwc4 as u16
+                                                && (rdesc.visibility.capability_flags
+                                                    & native_metal_schema::visibility_flags::ALIASED_IN_HEAP)
+                                                    != 0;
+                                            let will_clear = !is_s8_only
+                                                && (ds.load_action == LoadAction::Clear
+                                                    || (samples == 1
+                                                        && is_aliased_ubwc
+                                                        && ds.load_action == LoadAction::DontCare));
+                                            let full_rect = rw == rdesc.width && rh == rdesc.height;
+                                            let block_aligned = full_rect
+                                                && crate::layout::compute_ubwc4_layout(
+                                                    rdesc.width,
+                                                    rdesc.height,
+                                                    rdesc.pixel_format,
+                                                    samples,
+                                                    1,
+                                                    1,
+                                                )
+                                                .is_some_and(|u| {
+                                                    u.block_width > 0
+                                                        && u.block_height > 0
+                                                        && (rdesc.width % u.block_width) == 0
+                                                        && (rdesc.height % u.block_height) == 0
+                                                });
+                                            let ds_has_ubwc_slice = (rp.stencil_flags
+                                                & native_metal_schema::attachment_flags::HAS_UBWC_SLICE)
+                                                != 0;
+                                            (
+                                                samples == 1
+                                                    && will_clear
+                                                    && block_aligned
+                                                    && !ds_has_ubwc_slice
+                                                    && registry.explicit_ubwc(rdesc.token.id).is_none(),
+                                                samples == 1 && will_clear && full_rect,
+                                            )
+                                        } else {
+                                            (false, false)
+                                        };
+                                    ensure_ubwc_flag_init(
+                                        ds.texture,
+                                        full_clear_fast,
+                                        full_write_covers,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                            if let Some(st) = sep_stencil_entry {
+                                if st.texture.id != 0 {
+                                    ensure_ubwc_flag_init(
+                                        st.texture,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                            if let Some(used) = self.pass_use_resources.get(&pass_id) {
+                                for &(utok, _) in used {
+                                    ensure_ubwc_flag_init(
+                                        utok,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                            for inner in &self.ops[op_idx + 1..] {
+                                match inner {
+                                    PlannedOp::EndPass { .. } | PlannedOp::BeginPass { .. } => {
+                                        break;
+                                    }
+                                    PlannedOp::SetGraphicsBindless {
+                                        referenced_resources,
+                                        ..
+                                    } => {
+                                        for &(tok, _) in
+                                            referenced_resources.of(&arenas.resource_refs)
+                                        {
+                                            ensure_ubwc_flag_init(
+                                                tok,
+                                                false,
+                                                false,
+                                                hazards,
+                                                &mut commands,
+                                                &mut resources,
+                                                res_index_by_id,
+                                                &mut relocs,
+                                                &mut ubwc_flags_initialized,
+                                            )?;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         // Deduplicated 2-pass pre-pass hazard hoisting:
                         // Scan `pass_use_resources` + this pass's ops ONCE, deduplicating by
                         // token (accumulating read_stages and write_stages separately so
@@ -5753,6 +6295,7 @@ impl CommandPlan {
                         fill_mode,
                         sds_va,
                         sds_dwords,
+                        bin_sds_dwords,
                         sds_bo,
                     } = arenas.render_pipelines[pipeline as usize];
                     let ext2_bos = ext2_bos.of(&arenas.tokens);
@@ -5767,7 +6310,11 @@ impl CommandPlan {
                     }
                     let mut sds_reloc: Option<(u32, u64, u64)> = None;
                     if sds_va != 0 {
-                        let sds_bytes = u64::from(sds_dwords) * 4;
+                        let sds_bytes = if bin_sds_dwords > 0 {
+                            u64::from((sds_dwords + 3) & !3) * 4 + u64::from(bin_sds_dwords) * 4
+                        } else {
+                            u64::from(sds_dwords) * 4
+                        };
                         let Some(tok) = sds_bo.filter(|t| t.id != 0) else {
                             return Err(EmitStatus::InvalidArgument.into());
                         };
@@ -5884,7 +6431,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: pay_off,
                         payload_bytes: pay_len,
-                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), 0],
+                        inline_args: [vs_va, fs_va, sds_va, u64::from(sds_dwords), u64::from(bin_sds_dwords)],
                     });
                     relocs.push(NmRelocEntry {
                         command_index: cmd_idx,
@@ -6942,6 +7489,31 @@ impl CommandPlan {
                 } => {
                     let bound_resources = bound_resources.of(&arenas.resource_refs);
                     let push_constants = push_constants.of(&arenas.bytes);
+                    if registry.has_pending_ubwc_flag_inits() {
+                        for &(tok, _) in bound_resources {
+                            if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
+                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                    if in_concurrent_compute {
+                                        flush_concurrent_compute(
+                                            hazards,
+                                            pending_concurrent_compute,
+                                        );
+                                    }
+                                    ensure_ubwc_flag_init(
+                                        tok,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
@@ -7038,6 +7610,31 @@ impl CommandPlan {
                 } => {
                     let bound_resources = bound_resources.of(&arenas.resource_refs);
                     let push_constants = push_constants.of(&arenas.bytes);
+                    if registry.has_pending_ubwc_flag_inits() {
+                        for &(tok, _) in bound_resources {
+                            if let Some(tgt) = registry.ubwc_flag_init_target(tok.id) {
+                                if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                    if in_concurrent_compute {
+                                        flush_concurrent_compute(
+                                            hazards,
+                                            pending_concurrent_compute,
+                                        );
+                                    }
+                                    ensure_ubwc_flag_init(
+                                        tok,
+                                        false,
+                                        false,
+                                        hazards,
+                                        &mut commands,
+                                        &mut resources,
+                                        res_index_by_id,
+                                        &mut relocs,
+                                        &mut ubwc_flags_initialized,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
                     let ind_idx = ensure_res(indirect_buffer, &mut resources, res_index_by_id)?;
                     let ind_desc = resources[ind_idx as usize];
                     if (indirect_offset & 3) != 0 {
@@ -7083,8 +7680,14 @@ impl CommandPlan {
                         .checked_add(indirect_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
                     // CP_EXEC_CS_INDIRECT reads indirect_buffer via CP PFP/ME directly from DDR
-                    // (bypassing L2 UCHE), so require ALL_COMMANDS rather than COMPUTE to ensure
-                    // CACHE_CLEAN flushes any prior compute writes out of UCHE!
+                    // (Mesa TU_ACCESS_SYSMEM_READ: tu_cmd_buffer.cc:6097,6225). Tag TOP_OF_PIPE +
+                    // res_hints bit 6 (64u = INDIRECT_READ) so pm4-a740 emits CACHE_CLEAN (0x31)
+                    // + WFI without CACHE_INVALIDATE7 (keeping L2 UCHE hot across CS_IND).
+                    // Only tag when a brand-new barrier was emitted (not merged into a prior
+                    // non-indirect barrier); subsequent merges with non-indirect barriers clear
+                    // bit 6 inside `merge_barrier_res_hints`.
+                    let disable_ind_clean = disable_indirect_clean_only();
+                    let before_ind_bar = commands.len();
                     emit_compute_barrier_or_defer(
                         hazards,
                         &mut commands,
@@ -7093,9 +7696,16 @@ impl CommandPlan {
                         cur_pass_id,
                         cur_pass_unsplittable,
                         indirect_buffer,
-                        stage_mask::ALL_COMMANDS,
+                        if disable_ind_clean {
+                            stage_mask::ALL_COMMANDS
+                        } else {
+                            stage_mask::TOP_OF_PIPE
+                        },
                         ACCESS_READ,
                     );
+                    if !disable_ind_clean && commands.len() > before_ind_bar {
+                        commands[before_ind_bar].inline_args[2] |= 64u64;
+                    }
                     let mut bindless_va = 0u64;
                     let mut bindless_ridx = None;
                     if let Some(pool) = bindless_pool {
@@ -7332,6 +7942,19 @@ impl CommandPlan {
                     let dst_idx = ensure_res(dst, &mut resources, res_index_by_id)?;
                     let desc = resources[dst_idx as usize];
                     validate_ubwc_usage(&desc, 1)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            dst,
+                            false,
+                            true,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -7394,6 +8017,30 @@ impl CommandPlan {
                             dst_desc.layout, dst_desc.width, dst_desc.height, dst_desc.pixel_format
                         ));
                         return Err(PlanError::Emit(EmitStatus::UnsupportedFeature));
+                    }
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            src,
+                            false,
+                            false,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                        ensure_ubwc_flag_init(
+                            dst,
+                            false,
+                            width == dst_desc.width && height == dst_desc.height,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
                     }
                     emit_barrier_if_needed(
                         hazards,
@@ -7527,9 +8174,26 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
+                    let is_bc = bw > 1 || bh > 1;
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let end_x_blocks = (u64::from(origin_x)
+                        + u64::from(copy_width)
+                        + u64::from(bw - 1))
+                        / u64::from(bw);
+                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
+                    if u64::from(src_bytes_per_row) < row_bytes
+                        || eff_stride == 0
+                        || u64::from(eff_stride) < min_tex_row
+                    {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(src_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -7551,6 +8215,23 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
+                    if is_bc && dst_desc.layout == ImageLayout::Linear as u16 {
+                        let end_y_blocks = (u64::from(origin_y)
+                            + u64::from(copy_height)
+                            + u64::from(bh - 1))
+                            / u64::from(bh);
+                        let tex_span = end_y_blocks
+                            .saturating_sub(1)
+                            .checked_mul(u64::from(eff_stride))
+                            .and_then(|v| v.checked_add(min_tex_row))
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        if dst_tex_byte_offset
+                            .checked_add(tex_span)
+                            .is_none_or(|e| e > dst_desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
+                    }
                     if dst_desc.layout == ImageLayout::Ubwc4 as u16 && dst_tex_byte_offset != 0 {
                         note_reject_detail(format!(
                             "BlitCopyBufferToTexture ubwc off={} fmt={} {}x{} eff={}x{} copy={}x{}",
@@ -7569,6 +8250,24 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_tex_byte_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        let full_b2t = dst_tex_byte_offset == 0
+                            && origin_x == 0
+                            && origin_y == 0
+                            && copy_width == eff_w
+                            && copy_height == eff_h;
+                        ensure_ubwc_flag_init(
+                            dst_tex,
+                            false,
+                            full_b2t,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -7699,9 +8398,26 @@ impl CommandPlan {
                         );
                         return Err(EmitStatus::BoundsOverflow.into());
                     }
+                    let is_bc = bw > 1 || bh > 1;
+                    // Origin on a block edge; a size that is not whole blocks covers the blocks it
+                    // touches (Apple driver behaviour), which stay inside the texture's block grid.
+                    if is_bc && ((origin_x % bw) != 0 || (origin_y % bh) != 0) {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let copy_bx = (copy_width + bw - 1) / bw;
                     let copy_by = (copy_height + bh - 1) / bh;
                     let row_bytes = u64::from(copy_bx).saturating_mul(u64::from(bpp));
+                    let end_x_blocks = (u64::from(origin_x)
+                        + u64::from(copy_width)
+                        + u64::from(bw - 1))
+                        / u64::from(bw);
+                    let min_tex_row = end_x_blocks.saturating_mul(u64::from(bpp));
+                    if u64::from(dst_bytes_per_row) < row_bytes
+                        || eff_stride == 0
+                        || u64::from(eff_stride) < min_tex_row
+                    {
+                        return Err(EmitStatus::InvalidArgument.into());
+                    }
                     let buf_span = u64::from(copy_by.saturating_sub(1))
                         .checked_mul(u64::from(dst_bytes_per_row))
                         .and_then(|v| v.checked_add(row_bytes))
@@ -7718,6 +8434,23 @@ impl CommandPlan {
                     }
                     if src_tex_byte_offset > src_desc.gpu_addr.size_bytes {
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    if is_bc && src_desc.layout == ImageLayout::Linear as u16 {
+                        let end_y_blocks = (u64::from(origin_y)
+                            + u64::from(copy_height)
+                            + u64::from(bh - 1))
+                            / u64::from(bh);
+                        let tex_span = end_y_blocks
+                            .saturating_sub(1)
+                            .checked_mul(u64::from(eff_stride))
+                            .and_then(|v| v.checked_add(min_tex_row))
+                            .ok_or(EmitStatus::BoundsOverflow)?;
+                        if src_tex_byte_offset
+                            .checked_add(tex_span)
+                            .is_none_or(|e| e > src_desc.gpu_addr.size_bytes)
+                        {
+                            return Err(EmitStatus::BoundsOverflow.into());
+                        }
                     }
                     if src_desc.layout == ImageLayout::Ubwc4 as u16 && src_tex_byte_offset != 0 {
                         note_reject_detail(format!(
@@ -7737,6 +8470,19 @@ impl CommandPlan {
                         .va
                         .checked_add(dst_offset)
                         .ok_or(EmitStatus::BoundsOverflow)?;
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            src_tex,
+                            false,
+                            false,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
+                    }
                     emit_barrier_if_needed(
                         hazards,
                         &mut commands,
@@ -7839,6 +8585,7 @@ impl CommandPlan {
                     let is_tiled63 = desc.layout == ImageLayout::Tiled6_3 as u16;
                     let is_ubwc = desc.layout == ImageLayout::Ubwc4 as u16;
                     if (desc.layout != ImageLayout::Linear as u16 && !is_tiled63 && !is_ubwc)
+                        || crate::layout::is_compressed_format(desc.pixel_format)
                         || desc.pixel_format == PixelFormat::Depth16Unorm as u16
                         || desc.pixel_format == PixelFormat::Depth32Float as u16
                         || desc.pixel_format == PixelFormat::Stencil8 as u16
@@ -7920,6 +8667,19 @@ impl CommandPlan {
                         };
                     if desc.gpu_addr.size_bytes < req_total_bo_bytes {
                         return Err(EmitStatus::BoundsOverflow.into());
+                    }
+                    if registry.has_pending_ubwc_flag_inits() {
+                        ensure_ubwc_flag_init(
+                            texture,
+                            false,
+                            false,
+                            hazards,
+                            &mut commands,
+                            &mut resources,
+                            res_index_by_id,
+                            &mut relocs,
+                            &mut ubwc_flags_initialized,
+                        )?;
                     }
                     emit_barrier_if_needed(
                         hazards,
@@ -8082,12 +8842,18 @@ impl CommandPlan {
                         });
                     }
                 }
-                PlannedOp::FenceSync { is_signal } => {
+                PlannedOp::FenceSync {
+                    is_signal,
+                    src_stages,
+                    dst_stages,
+                    res_hints,
+                } => {
                     let opcode = if is_signal {
                         CommandOpcode::SignalFence
                     } else {
                         CommandOpcode::WaitFence
                     };
+                    let packed_stages = u64::from(src_stages) | (u64::from(dst_stages) << 32);
                     commands.push(NmCommandRecord {
                         opcode: opcode as u16,
                         flags: base_flags,
@@ -8096,7 +8862,7 @@ impl CommandPlan {
                         resource_count: 0,
                         payload_offset: 0,
                         payload_bytes: 0,
-                        inline_args: [0, 0, 0, 0, 0],
+                        inline_args: [0, packed_stages, u64::from(res_hints), 0, 0],
                     });
                 }
                 PlannedOp::ExplicitBarrier {
@@ -8104,6 +8870,10 @@ impl CommandPlan {
                     invalidate_cache,
                     fb_fetch_only,
                     cs_scope_hint,
+                    cs_tex_scope,
+                    src_stages,
+                    dst_stages,
+                    res_hints,
                 } => {
                     if !pass_read_synced.is_empty() {
                         pass_read_synced.clear();
@@ -8115,6 +8885,7 @@ impl CommandPlan {
                     if invalidate_cache {
                         bflags |= command_flags::REQUIRES_CACHE_INVALIDATE;
                     }
+                    let disable_cs_tex_mb = disable_cs_tex_membarrier();
                     let inline_args = if cs_scope_hint == 1 && cur_pass_id == 0 {
                         [
                             u64::from(stage_mask::COMPUTE),
@@ -8128,6 +8899,25 @@ impl CommandPlan {
                             u64::from(stage_mask::COMPUTE),
                             u64::from(stage_mask::COMPUTE),
                             16u64,
+                            0,
+                            0,
+                        ]
+                    } else if cs_tex_scope && cur_pass_id == 0 && !disable_cs_tex_mb {
+                        // Compute encoder memoryBarrierWithScope/Resources including textures/heaps:
+                        // tag [COMPUTE, COMPUTE, 1|2|128] (bit 7 = untracked explicit scope so dirty
+                        // CCU still flushes conservatively, while clean-CCU A740 takes Fast Path A).
+                        [
+                            u64::from(stage_mask::COMPUTE),
+                            u64::from(stage_mask::COMPUTE),
+                            1u64 | 2u64 | 128u64,
+                            0,
+                            0,
+                        ]
+                    } else if !fb_fetch_only && src_stages != 0 && dst_stages != 0 {
+                        [
+                            u64::from(src_stages),
+                            u64::from(dst_stages),
+                            u64::from(res_hints),
                             0,
                             0,
                         ]
@@ -8293,11 +9083,37 @@ impl CommandPlan {
                     });
                 }
                 PlannedOp::UseResource { token, access_mask } => {
+                    if cur_pass_id == 0 && registry.has_pending_ubwc_flag_inits() {
+                        if let Some(tgt) = registry.ubwc_flag_init_target(token.id) {
+                            if !ubwc_flags_initialized.contains(&tgt.owner_token.id) {
+                                if in_concurrent_compute {
+                                    flush_concurrent_compute(hazards, pending_concurrent_compute);
+                                }
+                                ensure_ubwc_flag_init(
+                                    token,
+                                    false,
+                                    false,
+                                    hazards,
+                                    &mut commands,
+                                    &mut resources,
+                                    res_index_by_id,
+                                    &mut relocs,
+                                    &mut ubwc_flags_initialized,
+                                )?;
+                            }
+                        }
+                    }
+                    // Bindless/heap residency declarations outside render passes represent shader
+                    // accesses (COMPUTE|VERTEX|FRAGMENT); CCU/Blit/Indirect/Present ops emit their
+                    // own non-shader stage barriers explicitly. Avoid poisoning hazards with
+                    // ALL_COMMANDS (0xFF) which breaks L2 UCHE FastSync on shader-to-shader work.
                     let acc = access_mask & 0xFFFF;
                     let stg = if (access_mask & USE_RESOURCE_STAGE_COMPUTE) != 0 {
                         stage_mask::COMPUTE
-                    } else {
+                    } else if disable_useresource_sp_stages() {
                         stage_mask::COMPUTE | stage_mask::ALL_COMMANDS
+                    } else {
+                        stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT
                     };
                     emit_compute_barrier_or_defer(
                         hazards,
@@ -8400,6 +9216,7 @@ impl CommandPlan {
             required_cache_actions: cache_actions,
             pending_cache_prep,
             telemetry,
+            ubwc_flags_initialized,
         })
     }
 }
@@ -8421,6 +9238,7 @@ pub struct PreparedInProcessBatch {
     pub required_cache_actions: Vec<CacheAction>,
     pub pending_cache_prep: Vec<(NmResourceDescriptor, u32)>,
     pub telemetry: BatchTelemetryStats,
+    pub ubwc_flags_initialized: Vec<u64>,
 }
 
 const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
@@ -8770,6 +9588,7 @@ impl PreparedInProcessBatch {
                 required_cache_actions: self.required_cache_actions,
                 command_count,
                 telemetry: self.telemetry,
+                ubwc_flags_initialized: self.ubwc_flags_initialized,
             },
             vecs,
         ))
@@ -8937,12 +9756,14 @@ fn single_draw_load_store_prefers_sysmem(
         && tiles <= 12
         && draw_count >= 2
         && draw_count <= 32;
-    let is_linear_multi_tile_ui = chip_id == ADRENO750_CHIP_ID
-        && c0_layout == ImageLayout::Linear as u16
+    let is_linear_multi_tile_ui = c0_layout == ImageLayout::Linear as u16
         && tiles > 1
         && draw_count >= 1
-        && draw_count <= 96
-        && !is_linear_heavy_fb_candidate;
+        && if chip_id == ADRENO750_CHIP_ID {
+            draw_count <= 96 && !is_linear_heavy_fb_candidate
+        } else {
+            draw_count <= 16 && !has_fb_fetch_barrier
+        };
     if !is_linear_multi_tile_ui && (draw_count != 1 || has_fb_fetch_barrier) {
         return false;
     }
@@ -10341,6 +11162,7 @@ pub struct FrozenBatch {
     pub required_cache_actions: Vec<CacheAction>,
     pub command_count: usize,
     pub telemetry: BatchTelemetryStats,
+    pub ubwc_flags_initialized: Vec<u64>,
 }
 
 #[derive(Debug)]
@@ -10368,6 +11190,10 @@ pub struct PreparedSubmit {
 impl PreparedSubmit {
     pub fn leases(&self) -> &ResourceLeaseSet {
         &self.leases
+    }
+
+    pub fn into_leases(self) -> ResourceLeaseSet {
+        self.leases
     }
 }
 
@@ -11810,5 +12636,288 @@ mod occlusion_query_tests {
             has_pre_bar,
             "BLIT -> COLOR_OUTPUT barrier with invalidate must fire for Accumulate"
         );
+    }
+
+    #[test]
+    fn cd88bs_use_resource_sp_stages_cs_tex_barrier_and_indirect_clean_only() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let buf = reg_buf(&mut reg, 10, 4096);
+        let ind = reg_buf(&mut reg, 11, 4096);
+        let cs_pso = reg_buf(&mut reg, 12, 4096);
+
+        let mut plan = CommandPlan::new(77, BackendKind::XnuAdreno, 0, 0);
+        // 1. Write buf via UseResource, then read buf via UseResource -> SP stages (NOT ALL_COMMANDS).
+        plan.use_resource(buf, ACCESS_READ | ACCESS_WRITE);
+        plan.use_resource(buf, ACCESS_READ);
+        // 2. Explicit compute texture-scope memory barrier -> [COMPUTE, COMPUTE, 1|2|128].
+        plan.explicit_barrier_scoped_ex(true, true, false, false, true);
+        // 3. Write ind via UseResource, then DispatchComputeIndirect -> TOP_OF_PIPE + bit 6 (64u).
+        plan.use_resource(ind, ACCESS_WRITE);
+        plan.bind_compute_pipeline(cs_pso, 0, 8, 8, 1, 1);
+        plan.dispatch_compute_indirect(ind, 0, [8, 8, 1], 0, None, Vec::new(), Vec::new())
+            .unwrap();
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = plan.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+
+        let sp_stages = stage_mask::COMPUTE | stage_mask::VERTEX | stage_mask::FRAGMENT;
+        let has_use_sp_bar = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == sp_stages
+                && c.inline_args[1] as u32 == sp_stages
+                && c.inline_args[2] == 4
+        });
+        assert!(has_use_sp_bar, "UseResource RAW must use SP stages without ALL_COMMANDS");
+
+        let has_cs_tex_mb = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::COMPUTE
+                && c.inline_args[1] as u32 == stage_mask::COMPUTE
+                && c.inline_args[2] == (1 | 2 | 128)
+        });
+        assert!(has_cs_tex_mb, "cs_tex_scope ExplicitBarrier must emit [COMPUTE, COMPUTE, 1|2|128]");
+
+        let has_ind_clean = cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[1] as u32 == stage_mask::TOP_OF_PIPE
+                && (c.inline_args[2] & 64) != 0
+        });
+        assert!(has_ind_clean, "DispatchComputeIndirect must tag TOP_OF_PIPE + INDIRECT_READ (64u)");
+
+        // 4. Verify merge_barrier_res_hints preserves bit 7 (128u) and clears bit 6 (64u) on non-indirect merge.
+        assert_eq!(merge_barrier_res_hints(4 | 64, 4), 4);
+        assert_eq!(merge_barrier_res_hints(4, 4 | 64), 4);
+        assert_eq!(merge_barrier_res_hints(4 | 64, 4 | 64), 4 | 64);
+        assert_eq!(merge_barrier_res_hints(1 | 2 | 128, 4), 1 | 2 | 128);
+        assert_eq!(merge_barrier_res_hints(1 | 32, 1 | 2 | 128), 1 | 2 | 128);
+    }
+
+    #[test]
+    fn cd88bu_empty_plan_scoped_fence_and_render_barrier() {
+        let reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut empty = CommandPlan::new(88, BackendKind::XnuAdreno, 0, 0);
+        assert!(empty.is_empty());
+
+        empty.fence_sync_scoped(true, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 128);
+        assert!(!empty.is_empty());
+        empty.fence_sync_scoped(false, stage_mask::COMPUTE, stage_mask::COMPUTE, 1 | 2 | 128);
+        empty.explicit_barrier_stages(true, true, stage_mask::VERTEX, stage_mask::FRAGMENT, 4);
+
+        let mut cache = CacheOwnershipTracker::default();
+        let frozen = empty.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds, _) = decode_batch(&frozen.batch_bytes);
+
+        let packed_cs = u64::from(stage_mask::COMPUTE) | (u64::from(stage_mask::COMPUTE) << 32);
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::SignalFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 128)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::WaitFence as u16
+                && c.inline_args[0] == 0
+                && c.inline_args[1] == packed_cs
+                && c.inline_args[2] == (1 | 2 | 128)
+        }));
+        assert!(cmds.iter().any(|c| {
+            c.opcode == CommandOpcode::Barrier as u16
+                && c.inline_args[0] as u32 == stage_mask::VERTEX
+                && c.inline_args[1] as u32 == stage_mask::FRAGMENT
+                && c.inline_args[2] == 4
+        }));
+    }
+
+    #[test]
+    fn v417_lazy_gpu_ubwc_flag_init_for_aliased_heap_textures() {
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let u128 = crate::layout::compute_ubwc4_layout(
+            128,
+            128,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let u_odd = crate::layout::compute_ubwc4_layout(
+            130,
+            103,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+            1,
+        )
+        .unwrap();
+        let heap_tok = NmResourceToken {
+            id: 500,
+            generation: 1,
+            kind: ResourceKind::Heap as u16,
+            flags: 0,
+        };
+        let mut vis = ResourceRegistry::default_visibility_for(CoherencyMode::OwnedCoherent, false);
+        vis.capability_flags |=
+            visibility_flags::UBWC_APPROVED_BY_BACKEND | visibility_flags::GMEM_APPROVED_BY_BACKEND;
+        let heap_desc = NmResourceDescriptor {
+            token: heap_tok,
+            gpu_addr: NmGpuAddress {
+                va: ADRENO740_VA_START + 0x200_0000,
+                address_space_generation: 1,
+                size_bytes: 1024 * 1024,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: vis,
+            pixel_format: 0,
+            layout: ImageLayout::Linear as u16,
+            width: 0,
+            height: 0,
+            stride_bytes: 0,
+        };
+        reg.register_resource(heap_desc, None, None).unwrap();
+
+        let mk_sub = |reg: &mut ResourceRegistry, id: u64, w: u32, h: u32, u: crate::layout::Ubwc4Layout| {
+            let tok = NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            };
+            reg.create_heap_subresource(
+                heap_tok,
+                tok,
+                0,
+                u.total_bo_bytes,
+                4096,
+                ImageLayout::Ubwc4,
+                PixelFormat::Bgra8Unorm as u16,
+                w,
+                h,
+                u.pixel_pitch,
+            )
+            .unwrap();
+            tok
+        };
+
+        // Case 1: Partial-rect render pass (96x103 inside 128x128) on uninitialized aliased UBWC_4
+        // must emit BOTH BlitFillBuffer(0xFFFFFFFF) AND BlitClearTexture(0) before BeginPass.
+        let t_partial = mk_sub(&mut reg, 501, 128, 128, u128);
+        let mut p1 = CommandPlan::new(
+            901,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_UBWC | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let rp1 = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: t_partial,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: None,
+            render_width: 96,
+            render_height: 103,
+            sample_count: 1,
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        p1.begin_render_pass_with_desc(rp1, true).unwrap();
+        p1.end_render_pass().unwrap();
+        let mut cache = CacheOwnershipTracker::default();
+        let f1 = p1.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds1, _) = decode_batch(&f1.batch_bytes);
+        let fill_pos = cmds1.iter().position(|c| {
+            c.opcode == CommandOpcode::BlitFillBuffer as u16
+                && c.inline_args[1] == u128.flag_total_bytes
+                && c.inline_args[2] == 0xFFFF_FFFF
+        });
+        let clr_pos = cmds1
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BlitClearTexture as u16);
+        let rp_pos = cmds1
+            .iter()
+            .position(|c| c.opcode == CommandOpcode::BeginPass as u16);
+        assert!(fill_pos.is_some() && clr_pos.is_some() && rp_pos.is_some());
+        assert!(fill_pos.unwrap() < clr_pos.unwrap() && clr_pos.unwrap() < rp_pos.unwrap());
+        assert_eq!(f1.ubwc_flags_initialized, vec![t_partial.id]);
+        reg.clear_needs_ubwc_flag_init(t_partial.id);
+
+        // Case 2: Full-surface block-aligned Clear (128x128) takes the 0-extra-command fast path.
+        let t_full = mk_sub(&mut reg, 502, 128, 128, u128);
+        let mut p2 = CommandPlan::new(
+            902,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_UBWC | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let rp2 = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: t_full,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: None,
+            render_width: 128,
+            render_height: 128,
+            sample_count: 1,
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        p2.begin_render_pass_with_desc(rp2, true).unwrap();
+        p2.end_render_pass().unwrap();
+        let f2 = p2.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds2, _) = decode_batch(&f2.batch_bytes);
+        assert!(!cmds2.iter().any(|c| {
+            c.opcode == CommandOpcode::BlitFillBuffer as u16
+                || c.opcode == CommandOpcode::BlitClearTexture as u16
+        }));
+        assert_eq!(f2.ubwc_flags_initialized, vec![t_full.id]);
+        reg.clear_needs_ubwc_flag_init(t_full.id);
+
+        // Case 3: Odd-sized (130x103, non-16x4-aligned) full-surface Clear emits BlitFillBuffer(0xFF)
+        // for edge UBWC blocks without redundant BlitClearTexture.
+        let t_odd = mk_sub(&mut reg, 503, 130, 103, u_odd);
+        let mut p3 = CommandPlan::new(
+            903,
+            BackendKind::XnuAdreno,
+            0,
+            batch_flags::ALLOW_UBWC | batch_flags::ALLOW_GMEM_BINNING,
+        );
+        let rp3 = RenderPassDescriptor {
+            color_attachments: vec![RenderPassAttachment {
+                texture: t_odd,
+                load_action: LoadAction::Clear,
+                store_action: StoreAction::Store,
+                clear_value: [0; 4],
+                resolve_texture: None,
+            }],
+            depth_stencil_attachment: None,
+            render_width: 130,
+            render_height: 103,
+            sample_count: 1,
+            render_mode: RenderMode::Sysmem,
+            stencil_clear_value: 0,
+            stencil_flags: 0,
+        };
+        p3.begin_render_pass_with_desc(rp3, true).unwrap();
+        p3.end_render_pass().unwrap();
+        let f3 = p3.freeze_to_batch_inprocess(&reg, &mut cache, 1).unwrap();
+        let (cmds3, _) = decode_batch(&f3.batch_bytes);
+        assert!(cmds3.iter().any(|c| {
+            c.opcode == CommandOpcode::BlitFillBuffer as u16
+                && c.inline_args[1] == u_odd.flag_total_bytes
+                && c.inline_args[2] == 0xFFFF_FFFF
+        }));
+        assert!(!cmds3
+            .iter()
+            .any(|c| c.opcode == CommandOpcode::BlitClearTexture as u16));
+        assert_eq!(f3.ubwc_flags_initialized, vec![t_odd.id]);
     }
 }

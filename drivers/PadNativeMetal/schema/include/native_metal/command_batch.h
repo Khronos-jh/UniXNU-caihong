@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Generated/frozen from schema/command_batch.schema (ABI v1.0). */
 #ifndef NATIVE_METAL_COMMAND_BATCH_H
 #define NATIVE_METAL_COMMAND_BATCH_H
@@ -259,8 +259,8 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_EXPLICIT_UBWC_LAYSZ_MASK  0xFFFFu
 
 /* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
-#define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN       (1u << 0)
-#define NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE      (1u << 1)
+#define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
+#define NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE (1u << 1)
 #define NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE       (1u << 2)
 #define NM_DEPTH_BIAS_CULL_SHIFT                3u
 #define NM_DEPTH_BIAS_CULL_MASK                 0x3u
@@ -522,9 +522,9 @@ typedef struct NmRenderPipelineMrtState {
 #define NM_LINK_FLAG_DUAL_SRC_BLEND      (1u << 6)
 #define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
 #define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
-#define NM_LINK_FLAG_FS_HAS_KILL          (1u << 9)
-#define NM_LINK_FLAG_FS_NO_SIDE_EFFECTS   (1u << 10)
-#define NM_LINK_FLAG_FS_EMPTY             (1u << 11)
+#define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9)
+#define NM_LINK_FLAG_FS_NO_SIDE_EFFECTS  (1u << 10)
+#define NM_LINK_FLAG_FS_EMPTY            (1u << 11)
 
 /* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
 #define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
@@ -664,6 +664,13 @@ NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_pvtmem_size_per_item) 
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32, "ext2.vs_driver_param_offset_vec4");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.clip_mask");
 NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
+NM_STATIC_ASSERT(sizeof(NmRenderPipelineBinningExtPayload) == 56, "NmRenderPipelineBinningExtPayload must be 56 bytes");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0, "binning.binning_sds_va");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8, "binning.binning_sds_dwords");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12, "binning.binning_vs_dp_offset");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16, "binning.binning_vs_dp_dwords");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20, "binning.binning_vfd_attr_count");
+NM_STATIC_ASSERT(offsetof(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24, "binning.binning_vfd_dst_regid");
 NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
 NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
 

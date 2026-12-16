@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/air_to_nir.hpp"
 #include "air_to_nir/bitcode_reader.hpp"
@@ -33,6 +33,30 @@ bool preamble_consts_disabled() {
         return e && e[0] != '\0' && e[0] != '0';
     }();
     return sDisabled;
+}
+
+bool early_preamble_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("NM_AIR_DISABLE_EARLY_PREAMBLE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
+bool a740_early_preamble_enabled() {
+    static const bool sEnabled = []() {
+        const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sEnabled;
+}
+
+bool a740_preamble_consts_enabled() {
+    static const bool sEnabled = []() {
+        const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sEnabled;
 }
 
 bool legacy_v34_revision() {
@@ -264,21 +288,31 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         ctx->dev_info.props.has_alias_rt = false;
     }
     if (chip_id == NM_AIR_CHIP_ADRENO_750) {
-        ctx->dev_info.props.has_early_preamble = true;
+        // Adreno 750 (a7xx_gen3) keeps early preambles enabled by default; allow opt-out via
+        // NM_AIR_DISABLE_EARLY_PREAMBLE=1 for A/B debugging.
+        ctx->dev_info.props.has_early_preamble = !early_preamble_disabled();
+    } else if (chip_id == NM_AIR_CHIP_ADRENO_740 &&
+               (!a740_early_preamble_enabled() || early_preamble_disabled())) {
+        // On Adreno 740 (a7xx_gen2), keep standard wave-0 preambles (`has_early_preamble = false`)
+        // unless opted in via NM_AIR_A740_EARLY_PREAMBLE=1 (HW-VSC culled draws trigger the A740
+        // early-preamble HW erratum). Both dev_info and dev_info_gfx inherit this setting.
+        ctx->dev_info.props.has_early_preamble = false;
     }
     ctx->dev_info_gfx = ctx->dev_info;
-    ctx->dev_info_gfx.props.has_early_preamble = (chip_id == NM_AIR_CHIP_ADRENO_750);
     // Single-thread (1,1,1) compute workgroups have zero sibling lanes to share SALU registers
     // with; leaving has_scalar_alu=true forces loop accumulators into the 32-slot r48..r55 file
     // which cannot execute cat3 mad.f32 and thrashes with mov/xor swaps + (ss) stalls (e.g. SNL
     // GatherDiffuseShs). Keep a dedicated has_scalar_alu=false compiler for 1x1x1 compute shaders.
     ctx->dev_info_nosalu = ctx->dev_info;
     ctx->dev_info_nosalu.props.has_scalar_alu = false;
-    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true:
-    // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the wave-0 shader preamble
+    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true
+    // by default; Adreno 740 supports opt-in A/B via NM_AIR_ENABLE_A740_PREAMBLE_CONSTS=1 (P2-2).
+    // ir3_imm_const_to_preamble() lowers 100% of VS/FS shader immediates into the shader preamble
     // (mov + stsc), eliminating both CP_LOAD_STATE6(ST6_CONSTANTS, SS6_DIRECT) and SS6_INDIRECT for VS/FS
     // immediates while leaving VS driver params unchanged (ir3_nir_lower_driver_params_to_ubo.c:88).
-    if (chip_id == NM_AIR_CHIP_ADRENO_750 && !preamble_consts_disabled()) {
+    if (!preamble_consts_disabled() &&
+        (chip_id == NM_AIR_CHIP_ADRENO_750 ||
+         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
         ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
     }
     struct ir3_compiler_options opts{};
@@ -547,7 +581,7 @@ const char *nm_air_compiler_revision(void) {
         const char *no_txfinc_env = std::getenv("NM_AIR_NO_TXF_FLOOR_INC_OPT");
         const bool no_txfinc = (no_txfinc_env && no_txfinc_env[0] != '\0' && no_txfinc_env[0] != '0');
         // Keep default revision tag compact (< 180 bytes) so air_cache files stay well under limits.
-        std::string tag = "air-to-nir-v114-tpcap" + std::to_string(fstpcap) +
+        std::string tag = "air-to-nir-v115-tpcap" + std::to_string(fstpcap) +
                           "-w128r" + std::to_string(w128_cap) + "mw" + std::to_string(w128_minw) +
                           "w4i" + std::to_string(w128_w4i);
         if (no_w8occ) tag += "-now8occ";
@@ -604,6 +638,9 @@ const char *nm_air_compiler_revision(void) {
         if (nodirubo) tag += "-nodirubo";
         if (nofsdynubo) tag += "-nofsdynubo";
         if (ssbodynfold) tag += "-ssbodynfold";
+        if (early_preamble_disabled()) tag += "-noep";
+        if (a740_early_preamble_enabled() && !early_preamble_disabled()) tag += "-a740ep";
+        if (a740_preamble_consts_enabled() && !no_pre) tag += "-a740pre";
         const size_t pos = base.find("-a750r3");
         return (pos != std::string::npos) ? (tag + base.substr(pos)) : (tag + "-" + base);
     }();

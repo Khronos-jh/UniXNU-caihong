@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 use core::mem::{align_of, offset_of, size_of};
 
 use crate::crc32_update;
@@ -838,6 +839,16 @@ const _: () = {
     assert!(offset_of!(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32);
     assert!(offset_of!(NmRenderPipelineExt2Payload, clip_mask) == 40);
     assert!(offset_of!(NmRenderPipelineExt2Payload, ext2_flags) == 52);
+    assert!(
+        size_of::<NmRenderPipelineBinningExtPayload>() == 56
+            && align_of::<NmRenderPipelineBinningExtPayload>() == 8
+    );
+    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_sds_va) == 0);
+    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_sds_dwords) == 8);
+    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vs_dp_offset) == 12);
+    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vs_dp_dwords) == 16);
+    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vfd_attr_count) == 20);
+    assert!(offset_of!(NmRenderPipelineBinningExtPayload, binning_vfd_dst_regid) == 24);
     assert!(size_of::<NmMipmapGenPayload>() == 48 && align_of::<NmMipmapGenPayload>() == 8);
     assert!(size_of::<NmBufferTextureCopyPayload>() == 64 && align_of::<NmBufferTextureCopyPayload>() == 8);
 };

@@ -75,7 +75,7 @@ void setTime(uint64_t seconds)
 {
     if (__atomic_test_and_set(&busy, __ATOMIC_ACQUIRE)) return;
     uint32_t raw = 0, corrected = 0;
-    if (seconds >= uint64_t(PAD_RTC_REFERENCE) + PAD_RTC_OFFSET && !readCounter(&raw) &&
+    if (seconds >= BC_EARLIEST && !readCounter(&raw) &&
         !bc_offset(seconds, raw, &corrected)) {
         reference = raw;
         offset = corrected;
@@ -96,9 +96,10 @@ extern "C" int opd2404_read_monotonic_rtc(uint64_t sample[2])
     const uint64_t sampledAt = mach_absolute_time();
     __atomic_clear(&busy, __ATOMIC_RELEASE);
     if (rc) return EIO;
-    if (raw < PAD_RTC_REFERENCE) return ERANGE;
-    // The PMIC register advances in whole seconds. The UTC correction
-    // belongs exclusively to the calendar clock.
+    // The PMIC register advances in whole seconds from its last PMIC reset.
+    // The UTC correction belongs exclusively to the calendar clock, so any
+    // running hardware counter (including after a PMIC hard reset to 0) is a
+    // valid monotonic PMU RTC sample.
     sample[0] = uint64_t(raw) * 1000000;
     sample[1] = sampledAt;
     return 0;

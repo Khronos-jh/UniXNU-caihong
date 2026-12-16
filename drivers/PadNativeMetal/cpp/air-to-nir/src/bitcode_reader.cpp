@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/bitcode_reader.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
 
@@ -853,14 +853,52 @@ private:
                     case CST_INLINEASM_OLD2:
                     case CST_INLINEASM_OLD3:
                     case CST_INLINEASM: {
-                        // ANGLE/Chromium MSL emits empty `__asm__("")` compiler barriers inside loops
-                        // -> `tail call void asm sideeffect "", ""()`. Record whether asm_str is empty.
+                        // CST_INLINEASM_OLD/OLD2/OLD3: [flags, asm_len, asm_chars..., constr_len, constr_chars...]
+                        // CST_INLINEASM (30):          [fnty, flags, asm_len, asm_chars..., constr_len, constr_chars...]
+                        const bool has_fnty = (rec.code == CST_INLINEASM);
+                        const size_t min_vals = has_fnty ? 4u : 3u;
+                        if (rec.vals.size() < min_vals) {
+                            e = "CST_INLINEASM malformed";
+                            return false;
+                        }
+                        size_t idx = 0;
+                        uint32_t explicit_fnty = UINT32_MAX;
+                        if (has_fnty) {
+                            const uint64_t fnty = rec.vals[idx++];
+                            if (fnty >= mod_.types.size()) {
+                                e = "CST_INLINEASM invalid function type ID";
+                                return false;
+                            }
+                            explicit_fnty = static_cast<uint32_t>(fnty);
+                        }
+                        const uint64_t flags = rec.vals[idx++];
+                        const uint64_t asm_len = rec.vals[idx++];
+                        if (asm_len > rec.vals.size() - idx) {
+                            e = "CST_INLINEASM asm string out of bounds";
+                            return false;
+                        }
                         AirConstant c;
                         c.kind = ValueKind::ConstInlineAsm;
-                        c.opcode = rec.code;
-                        const size_t asm_len_idx = (rec.code == CST_INLINEASM) ? 2u : 1u;
-                        c.is_empty_inline_asm =
-                            (rec.vals.size() > asm_len_idx && rec.vals[asm_len_idx] == 0u);
+                        c.int_val = flags;
+                        c.opcode = explicit_fnty;
+                        c.has_explicit_fnty = has_fnty;
+                        c.inline_asm.reserve(static_cast<size_t>(asm_len));
+                        for (uint64_t i = 0; i < asm_len; ++i) {
+                            c.inline_asm.push_back(static_cast<char>(rec.vals[idx++] & 0xFFu));
+                        }
+                        if (idx >= rec.vals.size()) {
+                            e = "CST_INLINEASM missing constraint string length";
+                            return false;
+                        }
+                        const uint64_t constr_len = rec.vals[idx++];
+                        if (constr_len > rec.vals.size() - idx) {
+                            e = "CST_INLINEASM constraint string out of bounds";
+                            return false;
+                        }
+                        c.inline_asm_constraints.reserve(static_cast<size_t>(constr_len));
+                        for (uint64_t i = 0; i < constr_len; ++i) {
+                            c.inline_asm_constraints.push_back(static_cast<char>(rec.vals[idx++] & 0xFFu));
+                        }
                         push_const(std::move(c));
                         return true;
                     }
@@ -946,15 +984,27 @@ private:
                         // LLVM 3.x (Metal 1.x/2.0 e.g. libSDL3.dylib) metadata nodes store
                         // pairs of (type_id, value_id): Metadata type -> 0-based MD slot (+1),
                         // Void type -> null (0), other IR types -> inline ValueAsMetadata.
+                        if ((rec.vals.size() & 1u) != 0u) {
+                            e = "MD_OLD_NODE odd operand count";
+                            return false;
+                        }
                         AirMetadata md;
                         md.kind = MdKind::Node;
                         const uint32_t node_idx = static_cast<uint32_t>(mod_.metadata.size());
+                        md.operands.reserve(rec.vals.size() / 2u);
                         for (size_t i = 0; i + 1 < rec.vals.size(); i += 2) {
-                            const uint32_t tid = static_cast<uint32_t>(rec.vals[i]);
-                            const uint32_t vid = static_cast<uint32_t>(rec.vals[i + 1]);
-                            if (tid < mod_.types.size() && mod_.types[tid].kind == TypeKind::Void) {
+                            const uint64_t raw_tid = rec.vals[i];
+                            const uint64_t raw_vid = rec.vals[i + 1];
+                            if (raw_tid >= mod_.types.size()) {
+                                e = "MD_OLD_NODE invalid type ID";
+                                return false;
+                            }
+                            const uint32_t tid = static_cast<uint32_t>(raw_tid);
+                            const uint32_t vid = static_cast<uint32_t>(raw_vid);
+                            const TypeKind tk = mod_.types[tid].kind;
+                            if (tk == TypeKind::Void) {
                                 md.operands.push_back(0u);
-                            } else if (tid < mod_.types.size() && mod_.types[tid].kind == TypeKind::Metadata) {
+                            } else if (tk == TypeKind::Metadata) {
                                 md.operands.push_back(vid + 1u);
                             } else {
                                 const uint32_t slot = static_cast<uint32_t>(md.operands.size());
@@ -1466,10 +1516,18 @@ private:
                         }
                         uint32_t ftid = explicit_ftid;
                         if (ftid == 0 && callee_tid < mod_.types.size()) {
-                            if (mod_.types[callee_tid].kind == TypeKind::Pointer)
+                            if (mod_.types[callee_tid].kind == TypeKind::Pointer && !mod_.types[callee_tid].is_opaque_ptr)
                                 ftid = mod_.types[callee_tid].elem_type;
-                            else
+                            else if (mod_.types[callee_tid].kind == TypeKind::Function)
                                 ftid = callee_tid;
+                        }
+                        if (ftid == 0) {
+                            if (const AirConstant *cc = mod_.lookup_constant(fn, callee);
+                                cc && cc->kind == ValueKind::ConstInlineAsm && cc->has_explicit_fnty &&
+                                cc->opcode < mod_.types.size() &&
+                                mod_.types[cc->opcode].kind == TypeKind::Function) {
+                                ftid = cc->opcode;
+                            }
                         }
                         const AirType *ft = (ftid < mod_.types.size() && mod_.types[ftid].kind == TypeKind::Function)
                                                 ? &mod_.types[ftid]

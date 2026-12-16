@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Explicit single-sample compute imageblocks share the workgroup's local
 // memory. Dispatch constants give them a disjoint range after static and
 // dynamically-sized threadgroup allocations.

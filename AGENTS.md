@@ -105,12 +105,24 @@ Always use a single monotonically incrementing `vXXX` numeric version series
 (e.g. `v227`, `v228`, `v229`, ...) for all staged builds, verification
 directories, logs, and screenshots (`out/power-caihong/vXXX`,
 `out/vXXX-verify/`). Never reset numbering or create parallel sub-series such as
-`full-adapt-v*`. The latest full 6-item acceptance-verified build is `v405`, and
-the latest staged/CP2077-A/B-verified build is `v413` (`v406` diagnostic +
-`v407`..`v409` Metal submit/lock & DCVS yield + `v410`..`v413` GPU UBO staging,
-fused/unlocked prepare, `-O3` PM4, and fixed-priority `48R` submit executor;
-full 6-item acceptance pending explicit user request). The next build MUST be
-`v414`.
+`full-adapt-v*`. The latest full 6-item acceptance-verified build is `v415`
+(`v406` diagnostic + `v407`..`v409` Metal submit/lock & DCVS yield +
+`v410`..`v413` GPU UBO staging, fused/unlocked prepare, `-O3` PM4, and
+fixed-priority `48R` submit executor + `v414` selective upstream `NativeMetal`
+PR #73 Batch 1+2 port + `v415` full dual-chip A740/A750 upstream PR alignment &
+PR #72/`BSD-2-Clause-Patent` + PR #73 parity synced byte-for-byte back to
+`drivers/PadNativeMetal/`), and the latest staged/verified build is `v420`
+(`v416`..`v417` monotonic PMU RTC `ERANGE` kernel + GPU-timeline lazy `MTLHeap` `UBWC_4`
+flag/pixel initialization & A750 partial-rect `BLIT_EVENT_CLEAR` alignment fix,
+eliminating Finder focus-transition `NSScrollEdgeEffect`/sidebar UBWC corruption
+to 0/234 frames; `v418`..`v420` 120 Hz desktop animation root fixes: `PadA750Dcvs.inc`
+`highRateAnim` boost/IFPC pause, `PadCpuFreq.cpp` 1st-tick instantaneous P/Prime
+boost, `nm_v2_resource_alloc_in_heap` `heap_root_idle` fast-path + batched
+`view_root_mirror` cleanup, and zero-race `WindowServer` `commit`/`commitAndWaitUntilSubmitted`
+offload to PRI 79R `_rtSubmitExecutor` synchronized at `CAWindowServerDisplay`
+`finishExternalUpdate:withFlags:debugInfo:`, lifting 120 Hz cadence to 79.7% MC /
+77.4% Genie / 91.9% Settings while cutting WindowServer Thread 0 CPU by 44–67%).
+The next build MUST be `v421`.
 
 ## Git / GitHub policy
 
