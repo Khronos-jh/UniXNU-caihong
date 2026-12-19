@@ -123,6 +123,10 @@ def main() -> None:
     ap.add_argument("--coverd", type=Path,
                     default=ROOT / "out/power-caihong/coverd")
     ap.add_argument("--audio-hal", type=Path, default=None)
+    ap.add_argument("--corefp-helper", type=Path, default=None,
+                    help="Optional directory containing pure-arm64 unixnu-corefp-helper and report.json")
+    ap.add_argument("--music-bridge", type=Path, default=None,
+                    help="Optional directory containing arm64e libunixnu_music_bridge.dylib and report.json")
     ap.add_argument("--gpu-bundle", type=Path, default=None,
                     help="Optional directory containing staging/NativeAdrenoMetal.bundle and plugin-build.json")
     ap.add_argument("--bt-encoding", type=int, default=3, choices=(1, 3),
@@ -131,6 +135,12 @@ def main() -> None:
                     help="Optional extra kernel boot-args appended to unixnu.toml")
     ap.add_argument("--remove-boot-arg", action="append", default=[],
                     help="Optional exact token(s) to remove from kernel_args in unixnu.toml")
+    ap.add_argument("--root-policies", type=Path, default=None,
+                    help="Optional VROOTB01 root-policies.bin to replace kernel.macho.vroot")
+    ap.add_argument("--ipsw-trust", type=Path, nargs=3, default=None,
+                    help="Optional 3 IPSW IM4P trustcaches (Static, SystemOS, App) replacing base modules 0..2")
+    ap.add_argument("--os-uuid", type=str, default=None,
+                    help="Optional new OS volume UUID replacing boot-uuid / apfs-preboot-uuid / root-matching in ADT")
     ap.add_argument("--output", type=Path,
                     default=ROOT / "out/power-caihong/hid-standard-dualmode")
     args = ap.parse_args()
@@ -229,6 +239,24 @@ def main() -> None:
                 mode = 0o755 if "/MacOS/" in rel else 0o644
                 files[rel] = (mode, src_file.read_bytes())
             extra_cdhashes.append(audio_hal_report["cdhash"])
+        if args.corefp_helper:
+            corefp_report = read(args.corefp_helper / "report.json")
+            for rel, expected_sha in corefp_report["files"].items():
+                src_file = args.corefp_helper / rel
+                if sha(src_file) != expected_sha:
+                    raise ValueError(f"corefp-helper file sha256 mismatch: {rel}")
+                mode = 0o755 if rel.startswith("bin/") else 0o644
+                files[rel] = (mode, src_file.read_bytes())
+            extra_cdhashes.append(corefp_report["cdhash"])
+        if args.music_bridge:
+            music_report = read(args.music_bridge / "report.json")
+            for rel, expected_sha in music_report["files"].items():
+                src_file = args.music_bridge / rel
+                if sha(src_file) != expected_sha:
+                    raise ValueError(f"music-bridge file sha256 mismatch: {rel}")
+                mode = 0o755 if rel.startswith("lib/") else 0o644
+                files[rel] = (mode, src_file.read_bytes())
+            extra_cdhashes.append(music_report["cdhash"])
         if args.gpu_bundle:
             gpu_meta = read(args.gpu_bundle / "plugin-build.json")
             gpu_src = args.gpu_bundle / "staging/NativeAdrenoMetal.bundle"
@@ -259,7 +287,29 @@ def main() -> None:
         new_trust = out / "owner-trust.bundle"
         cdhash = coverd_report["cdhash"]
         orig_modules = trust_modules(trust_path)
-        base_modules = orig_modules[:3]
+        if args.ipsw_trust:
+            def _unwrap_im4p_tc(p: Path) -> bytes:
+                raw_tc = p.read_bytes()
+                if raw_tc[:1] == b"\x30":
+                    def _der(buf, at):
+                        t, sz = buf[at], buf[at + 1]; at += 2
+                        if sz & 128:
+                            n = sz & 127; sz = int.from_bytes(buf[at:at + n], "big"); at += n
+                        return t, buf[at:at + sz], at + sz
+                    _, seq, _ = _der(raw_tc, 0)
+                    fields, at = [], 0
+                    while at < len(seq):
+                        k, v, at = _der(seq, at); fields.append((k, v))
+                    if fields[0][1] != b"IM4P" or fields[3][0] != 4:
+                        raise ValueError(f"{p}: not an IM4P trustcache")
+                    raw_tc = fields[3][1]
+                ver_tc, cnt_tc = struct.unpack_from("<I", raw_tc, 0)[0], struct.unpack_from("<I", raw_tc, 20)[0]
+                if ver_tc != 2 or len(raw_tc) != 24 + cnt_tc * 24:
+                    raise ValueError(f"{p}: invalid v2 trustcache module")
+                return raw_tc
+            base_modules = [_unwrap_im4p_tc(p) for p in args.ipsw_trust]
+        else:
+            base_modules = orig_modules[:3]
         eng_entries = {}
         for mod in orig_modules[3:]:
             ver, n_entries = struct.unpack_from("<I", mod, 0)[0], struct.unpack_from("<I", mod, 20)[0]
@@ -345,7 +395,30 @@ def main() -> None:
                 encoding=args.bt_encoding,
                 use_stock_address=build.get("bluetooth_stock_address", False),
             )
+        if args.os_uuid:
+            new_uuid = str(uuid.UUID(args.os_uuid)).upper().encode("ascii")
+            nodes = {}
+            if _walk_adt(adt_data, 0, (), nodes)[0] != len(adt_data):
+                raise ValueError("Invalid ADT before OS UUID update")
+            _, _, _, chosen_props = nodes[("chosen",)]
+            old_bu_off, old_bu_len = chosen_props["boot-uuid"]
+            old_uuid = bytes(adt_data[old_bu_off : old_bu_off + old_bu_len]).rstrip(b"\x00")
+            if len(old_uuid) != 36 or len(new_uuid) != 36:
+                raise ValueError(f"Unexpected OS UUID lengths: {old_uuid!r} -> {new_uuid!r}")
+            if old_uuid != new_uuid:
+                hits = adt_data.count(old_uuid)
+                if hits != 3:
+                    raise ValueError(f"Expected 3 OS UUID occurrences in ADT, found {hits}")
+                adt_data = bytearray(bytes(adt_data).replace(old_uuid, new_uuid))
+                if _walk_adt(adt_data, 0)[0] != len(adt_data):
+                    raise ValueError("Invalid ADT after OS UUID update")
         adt_path.write_bytes(adt_data)
+        vroot_name = PAYLOAD + ".vroot"
+        if args.root_policies:
+            rp_bytes = args.root_policies.read_bytes()
+            if rp_bytes[:8] != b"VROOTB01" or int.from_bytes(rp_bytes[24:32], "little") != len(rp_bytes):
+                raise ValueError(f"Invalid VROOTB01 bundle: {args.root_policies}")
+            (tree / vroot_name).write_bytes(rp_bytes)
 
         config_name = "EFI/UniXNU/unixnu.toml"
         config = tree / config_name
@@ -354,13 +427,15 @@ def main() -> None:
         entry_args = [e["args"] for e in tomllib.loads(raw)["entry"] if e["id"] == "xnu"]
         if entry_args != [old_args] or raw.count(old_args) != 1:
             raise ValueError("Boot loader and manifest disagree on XNU arguments")
-        if args.extra_boot_args.strip() or args.remove_boot_arg:
+        extra_tokens = args.extra_boot_args.strip().split() if args.extra_boot_args.strip() else []
+        if args.music_bridge and "music-bridge=1" not in extra_tokens:
+            extra_tokens.append("music-bridge=1")
+        if extra_tokens or args.remove_boot_arg:
             tokens = old_args.split()
             if args.remove_boot_arg:
                 drop = set(args.remove_boot_arg)
                 tokens = [t for t in tokens if t not in drop]
-            if args.extra_boot_args.strip():
-                extra_tokens = args.extra_boot_args.strip().split()
+            if extra_tokens:
                 for t in extra_tokens:
                     if t not in tokens:
                         tokens.append(t)
@@ -379,6 +454,8 @@ def main() -> None:
 
         after = inventory(tree)
         allowed = {PAYLOAD, adt_name, addon_name, trust_name, config_name}
+        if args.root_policies:
+            allowed.add(vroot_name)
         changed = {k for k in before.keys() & after.keys() if before[k] != after[k]}
         if before.keys() != after.keys() or not changed <= allowed:
             raise ValueError(f"Unexpected FAT diff: {changed}")

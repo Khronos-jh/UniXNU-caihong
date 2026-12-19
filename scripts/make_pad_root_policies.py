@@ -39,8 +39,9 @@ def prepare_host(host, kit):
 
 def main():
     inputs = json.loads((ROOT / "evidence/macos-root-images.json").read_text())
+    ipsw_build = inputs.get("ipsw_build", "26C5035r")
     work = ROOT / "out/build/opd2404/macos-27.3-26C5035r/opd2404_macos/tree"
-    arguments = ["--tree", str(work), "--output", str(work / "build/verified-root-26C5035r")]
+    arguments = ["--tree", str(work), "--output", str(work / f"build/verified-root-{ipsw_build}")]
     for name in ("OS", "SystemOS", "App"):
         image = inputs["images"][name]
         arguments += ["--window", f"{name}={ROOT / image['image']}:{image['volume_uuid']}"]

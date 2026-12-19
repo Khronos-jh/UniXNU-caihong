@@ -35,7 +35,37 @@ constexpr uint32_t kMinNits = 2u;
 constexpr uint32_t kMidNits = 140u;
 constexpr uint32_t kMaxNits = 500u;
 constexpr uint32_t kMaxLevel = 2047u;
+constexpr uint32_t kAndroidMaxManualLevel = 1798u; // sys.oplus.multibrightness (600.2 nits)
 constexpr uint32_t kStepMs = 16u;
+
+// Calibrated 1:1 mapping between macOS corebrightnessd brightness-nits (16.16 fixed-point,
+// observed with Lmin=2 / Lmid=140 / Lmax=500 across DisplayServices slider 0.00..1.00) and
+// OPD2404 stock Android logical bl_lvl (min=2 -> 2.33 nits, normal max=1798 -> 600.22 nits,
+// HBM max=2047 -> 846.09 nits) fed into PadBacklight.cpp's KTZ8866 backlight_map[2048].
+struct BrightnessKnot {
+    uint32_t macNits16;
+    uint32_t blLevel;
+    uint32_t realMilliNits; // CSOT-NT36532 factory LUT (display_brightness_config_csot-novatek.xml)
+};
+
+static constexpr BrightnessKnot kBrightnessCurve[] = {
+    { 0x0000000u,    0u,      0u }, // slider 0.00 -> backlight OFF
+    { 0x0020000u,    2u,   2330u }, // slider 0.05..0.0625 -> Android min (2.33 nits, ktz=135)
+    { 0x002e0ebu,  182u,  23760u }, // slider 0.10 -> Android 10% (23.76 nits, ktz=850)
+    { 0x004ad89u,  271u,  32210u }, // slider 0.15 -> Android 15% (32.21 nits, ktz=949)
+    { 0x0079a11u,  361u,  41950u }, // slider 0.20 -> Android 20% (41.95 nits, ktz=1036)
+    { 0x00c5a78u,  451u,  54430u }, // slider 0.25 -> Android 25% (54.43 nits, ktz=1113)
+    { 0x0141330u,  541u,  67350u }, // slider 0.30 -> Android 30% (67.35 nits, ktz=1183)
+    { 0x035039bu,  720u,  99720u }, // slider 0.40 -> Android 40% (99.72 nits, ktz=1310)
+    { 0x08c0000u,  900u, 142560u }, // slider 0.50 -> Android 50% (142.56 nits, ktz=1425)
+    { 0x0a950dbu, 1080u, 195210u }, // slider 0.60 -> Android 60% (195.21 nits, ktz=1533)
+    { 0x0cf21a1u, 1259u, 266890u }, // slider 0.70 -> Android 70% (266.89 nits, ktz=1634)
+    { 0x0ffe93cu, 1439u, 352650u }, // slider 0.80 -> Android 80% (352.65 nits, ktz=1732)
+    { 0x13ed570u, 1618u, 468440u }, // slider 0.90 -> Android 90% (468.44 nits, ktz=1826)
+    { 0x1900000u, 1798u, 600224u }, // slider 1.00 -> Android 100% (600.22 nits, ktz=1919)
+    { 0x1f40000u, 2047u, 846095u }, // EDR/outdoor boost (500 nits) -> Android HBM max (846.09 nits, ktz=2047)
+};
+constexpr unsigned kCurveCount = sizeof(kBrightnessCurve) / sizeof(kBrightnessCurve[0]);
 
 volatile uint64_t gRequest = 0;
 
@@ -43,9 +73,59 @@ uint64_t nowAbs() { return mach_absolute_time(); }
 
 uint32_t levelForNits(int32_t fixed) {
     if (fixed <= 0) return 0u;
-    const uint64_t scale = static_cast<uint64_t>(kMaxNits) << 16;
-    const uint64_t scaled = (static_cast<uint64_t>(fixed) * kMaxLevel + scale / 2u) / scale;
-    return scaled < 1u ? 1u : (scaled > kMaxLevel ? kMaxLevel : static_cast<uint32_t>(scaled));
+    const uint32_t raw = static_cast<uint32_t>(fixed);
+    if (raw <= kBrightnessCurve[1].macNits16) {
+        // Gentle sub-minimum dim while keeping backlight on (>0 -> at least 1).
+        const uint64_t v = (static_cast<uint64_t>(raw) * kBrightnessCurve[1].blLevel +
+                            kBrightnessCurve[1].macNits16 / 2u) / kBrightnessCurve[1].macNits16;
+        return v < 1u ? 1u : static_cast<uint32_t>(v);
+    }
+    if (raw >= kBrightnessCurve[kCurveCount - 1u].macNits16) {
+        return kMaxLevel;
+    }
+    for (unsigned i = 1u; i + 1u < kCurveCount; ++i) {
+        const auto &a = kBrightnessCurve[i];
+        const auto &b = kBrightnessCurve[i + 1u];
+        if (raw <= b.macNits16) {
+            const uint64_t span = b.macNits16 - a.macNits16;
+            const uint64_t pos = raw - a.macNits16;
+            const uint64_t delta = b.blLevel - a.blLevel;
+            return static_cast<uint32_t>(a.blLevel + (pos * delta + span / 2u) / span);
+        }
+    }
+    return kAndroidMaxManualLevel;
+}
+
+uint32_t nitsForLevel(uint32_t lvl) {
+    if (lvl == 0u) return 0u;
+    if (lvl >= kMaxLevel) return kBrightnessCurve[kCurveCount - 1u].macNits16;
+    for (unsigned i = 0u; i + 1u < kCurveCount; ++i) {
+        const auto &a = kBrightnessCurve[i];
+        const auto &b = kBrightnessCurve[i + 1u];
+        if (lvl <= b.blLevel) {
+            const uint64_t span = b.blLevel - a.blLevel;
+            const uint64_t pos = lvl - a.blLevel;
+            const uint64_t delta = b.macNits16 - a.macNits16;
+            return static_cast<uint32_t>(a.macNits16 + (pos * delta + span / 2u) / span);
+        }
+    }
+    return kBrightnessCurve[kCurveCount - 1u].macNits16;
+}
+
+uint32_t realMilliNitsForLevel(uint32_t lvl) {
+    if (lvl == 0u) return 0u;
+    if (lvl >= kMaxLevel) return kBrightnessCurve[kCurveCount - 1u].realMilliNits;
+    for (unsigned i = 0u; i + 1u < kCurveCount; ++i) {
+        const auto &a = kBrightnessCurve[i];
+        const auto &b = kBrightnessCurve[i + 1u];
+        if (lvl <= b.blLevel) {
+            const uint64_t span = b.blLevel - a.blLevel;
+            const uint64_t pos = lvl - a.blLevel;
+            const uint64_t delta = b.realMilliNits - a.realMilliNits;
+            return static_cast<uint32_t>(a.realMilliNits + (pos * delta + span / 2u) / span);
+        }
+    }
+    return kBrightnessCurve[kCurveCount - 1u].realMilliNits;
 }
 } // namespace
 
@@ -83,10 +163,10 @@ class PadBacklightService : public IOService {
         OSNumber *min = OSNumber::withNumber(0ULL, 32);
         OSNumber *max = OSNumber::withNumber(static_cast<uint64_t>(kMaxLevel), 32);
         OSNumber *cur = OSNumber::withNumber(static_cast<uint64_t>(value), 32);
-        OSNumber *minMilli = OSNumber::withNumber(static_cast<uint64_t>(kMinNits) * 1000ULL, 32);
-        OSNumber *maxMilli = OSNumber::withNumber(static_cast<uint64_t>(kMaxNits) * 1000ULL, 32);
-        OSNumber *curMilli = OSNumber::withNumber(static_cast<uint64_t>(value) * kMaxNits * 1000ULL / kMaxLevel, 32);
-        const uint32_t curNits16 = static_cast<uint32_t>((static_cast<uint64_t>(value) * (static_cast<uint64_t>(kMaxNits) << 16) + kMaxLevel / 2u) / kMaxLevel);
+        OSNumber *minMilli = OSNumber::withNumber(2330ULL, 32);
+        OSNumber *maxMilli = OSNumber::withNumber(600224ULL, 32);
+        OSNumber *curMilli = OSNumber::withNumber(static_cast<uint64_t>(realMilliNitsForLevel(value)), 32);
+        const uint32_t curNits16 = nitsForLevel(value);
         if (OSNumber *nitsNum = OSNumber::withNumber(static_cast<uint64_t>(curNits16), 32)) {
             setProperty("brightness-nits", nitsNum);
             nitsNum->release();

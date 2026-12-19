@@ -6,6 +6,7 @@
 #include <IOKit/IOLocks.h>
 #include <libkern/c++/OSSharedPtr.h>
 #include "GeniI2c.h"
+#include "PadBacklightMap.inc"
 
 extern "C" volatile int32_t opd2404_backlight_service_stats[8] __attribute__((weak_import));
 
@@ -115,6 +116,54 @@ struct Levels { uint8_t value[3][2]; };
 Levels awake;
 bool awakeKnown = false;
 bool restoreNeeded = false;
+bool icConfigured = false;
+uint32_t lastLogicalLevel = 0;
+bool lastLogicalValid = false;
+
+uint32_t mapLogicalToHw(uint32_t level) {
+    if (level > 2047u) level = 2047u;
+    return kKtz8866BacklightMap[level];
+}
+
+uint32_t mapHwToLogical(uint32_t hwReg) {
+    if (hwReg == 0u) return 0u;
+    if (hwReg >= kKtz8866BacklightMap[2047]) return 2047u;
+    if (lastLogicalValid && kKtz8866BacklightMap[lastLogicalLevel] == hwReg) {
+        return lastLogicalLevel;
+    }
+    uint32_t lo = 1u, hi = 2047u;
+    while (lo < hi) {
+        const uint32_t mid = lo + (hi - lo) / 2u;
+        if (kKtz8866BacklightMap[mid] < hwReg) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo > 1u && (kKtz8866BacklightMap[lo] - hwReg) > (hwReg - kKtz8866BacklightMap[lo - 1u])) {
+        return lo - 1u;
+    }
+    return lo;
+}
+
+bool ensureKtz8866Config(Bus (&buses)[2], bool force) {
+    if (icConfigured && !force) return true;
+    // Match stock Android OPD2404 leds_ktz8866.c bl_ic_ktz8866_enable():
+    // 0x02=0xD3 (OVP 34V, exponential dimming, PWM disabled),
+    // 0x11=0x37 (4.7uH, 2.5A limit), 0x14=0x44 (ramp), 0x15=0xF8 (30.0mA/CH).
+    static constexpr struct { uint8_t reg, val; } kInitRegs[] = {
+        {0x02, 0xD3},
+        {0x11, 0x37},
+        {0x14, 0x44},
+        {0x15, 0xF8},
+    };
+    bool ok = true;
+    for (const auto &cfg : kInitRegs) {
+        for (unsigned i = 0; i < 2; ++i) {
+            uint8_t v = cfg.val;
+            ok &= transfer(buses[i], cfg.reg, v, true);
+        }
+    }
+    if (ok) icConfigured = true;
+    return ok;
+}
 
 uint32_t unpackLevel(const Levels &levels, unsigned i) {
     return (uint32_t(levels.value[1][i]) << 3) | (uint32_t(levels.value[0][i]) & 7u);
@@ -151,7 +200,7 @@ bool program(Bus (&buses)[2], const Levels &desired, bool waking, bool writeEnab
     Levels after{};
     if (!readLevels(buses, after)) return false;
     for (unsigned i = 0; i < 2; ++i) state.engine[i].level = packed(after, i);
-    state.currentLevel = unpackLevel(after, 0);
+    state.currentLevel = mapHwToLogical(unpackLevel(after, 0));
     return ok && memcmp(&after, &desired, sizeof(after)) == 0;
 }
 
@@ -224,17 +273,20 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                     result = -6;
                 } else {
                     for (unsigned i = 0; i < 2; ++i) state.engine[i].level = packed(current, i);
-                    state.currentLevel = unpackLevel(current, 0);
+                    const uint32_t initHw = unpackLevel(current, 0);
+                    state.currentLevel = mapHwToLogical(initHw);
                     if (current.value[0][0] <= 7 && current.value[0][1] <= 7 &&
                         (current.value[0][0] | current.value[1][0]) &&
                         current.value[2][0] == 0x4f && current.value[2][1] == 0x4f) {
                         awake = current;
                         awakeKnown = true;
+                        lastLogicalLevel = state.currentLevel;
+                        lastLogicalValid = true;
                     } else if (op == kOpPowerOff || op == kOpPowerOn) {
                         // Fall back to safe default awake state instead of failing power PM
                         // if brightness was adjusted before the first display sleep cycle.
-                        const uint32_t lvl = state.currentLevel ? state.currentLevel : 1024u;
-                        fillLevel(awake, lvl > 2047u ? 2047u : lvl, 0x4fu);
+                        const uint32_t lvl = state.currentLevel ? state.currentLevel : 913u;
+                        fillLevel(awake, mapLogicalToHw(lvl), 0x4fu);
                         awakeKnown = true;
                     }
                 }
@@ -247,26 +299,31 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                         result = -6;
                     } else {
                         for (unsigned i = 0; i < 2; ++i) state.engine[i].level = packed(cur, i);
-                        state.currentLevel = unpackLevel(cur, 0);
+                        state.currentLevel = mapHwToLogical(unpackLevel(cur, 0));
                         if (outLevel) *outLevel = static_cast<int32_t>(state.currentLevel);
                     }
                 } else if (op == kOpSetLevel) {
                     const uint32_t clamped = requestedLevel > 2047u ? 2047u : requestedLevel;
+                    const uint32_t hwReg = mapLogicalToHw(clamped);
                     const uint8_t enReg = awakeKnown ? awake.value[2][0] : 0x4fu;
                     Levels desired{};
-                    fillLevel(desired, clamped, enReg);
+                    fillLevel(desired, hwReg, enReg);
                     if (clamped > 0) {
                         awake = desired;
                         awakeKnown = true;
                     }
+                    lastLogicalLevel = clamped;
+                    lastLogicalValid = true;
                     if (!panelOff) {
                         const bool needWake = (clamped > 0) && restoreNeeded;
                         const bool writeEnable = needWake || (clamped == 0);
+                        if (clamped > 0) (void)ensureKtz8866Config(buses, needWake);
                         if (program(buses, desired, needWake, writeEnable, state)) {
                             if (clamped > 0) restoreNeeded = false;
-                            else restoreNeeded = true;
+                            else { restoreNeeded = true; icConfigured = false; }
+                            state.currentLevel = clamped;
                             ++levelSets;
-                            if (outLevel) *outLevel = static_cast<int32_t>(state.currentLevel);
+                            if (outLevel) *outLevel = static_cast<int32_t>(clamped);
                         } else {
                             result = -121;
                         }
@@ -276,17 +333,20 @@ int executeOp(Handoff &state, OpKind op, uint32_t requestedLevel, int32_t *outLe
                 } else if (op == kOpPowerOff) {
                     restoreNeeded = true;
                     panelOff = true;
+                    icConfigured = false;
                     Levels dark{};
                     if (program(buses, dark, false, true, state)) {
                         ++sleeps;
                         result = 0;
                     } else {
+                        (void)ensureKtz8866Config(buses, true);
                         bool restored = program(buses, awake, true, true, state);
                         if (restored) { restoreNeeded = false; panelOff = false; }
                         result = restored ? -5 : -121;
                     }
                 } else if (op == kOpPowerOn) {
                     panelOff = false;
+                    (void)ensureKtz8866Config(buses, true);
                     bool restored = program(buses, awake, true, true, state);
                     if (restored) {
                         restoreNeeded = false;
@@ -378,10 +438,10 @@ extern "C" int opd2404_backlight_step(int32_t direction) {
         __atomic_load_n(&opd2404_backlight_service_stats[0], __ATOMIC_ACQUIRE) >= 4) {
         return 0;
     }
-    // 16 perceptual steps across KTZ8866 11-bit range (32..2047)
+    // 16 Android-aligned perceptual steps across logical bl_lvl range (2..1798)
     static const uint16_t kSteps[] = {
-        32, 64, 112, 176, 256, 352, 480, 624,
-        784, 960, 1152, 1360, 1584, 1808, 1936, 2047
+        2, 122, 242, 361, 481, 601, 720, 840,
+        960, 1080, 1199, 1319, 1439, 1558, 1678, 1798
     };
     constexpr unsigned kCount = sizeof(kSteps) / sizeof(kSteps[0]);
     int32_t cur = 0;

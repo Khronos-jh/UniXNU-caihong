@@ -1,0 +1,86 @@
+Evaluate NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER independently of
+NECP_KERNEL_CONDITION_APP_ID in necp_socket_check_policy(), and include
+NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER in necp_kernel_socket_policy_is_unnecessary().
+
+macOS 27.3 (26C62) nesessionmanager (NESMPathControllerSession) installs
+standalone signingIdentifier-only SKIP policies at order 18070 (skipping to
+18080, past per-app Local Network ALLOW rules at order 18075 into the default
+Local Network DROP at order 18090) whenever a DenyMulticast path rule has
+zero UUIDs in the UUID cache (e.g. an uninstalled helper or an app whose
+cached UUIDs were just invalidated during an update).
+
+In xnu-12377, the NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER check was nested
+inside `if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_APP_ID)`,
+causing signingIdentifier-only policies without APP_ID to skip the signing
+identifier check entirely and unconditionally match every process on the
+system, breaking Local Network access for explicitly allowed apps such as
+Windows App (com.microsoft.rdc.macos).
+
+--- a/bsd/net/necp.c
++++ b/bsd/net/necp.c
+@@ -5529,6 +5529,12 @@ necp_kernel_socket_policy_is_unnecessary(struct necp_kernel_socket_policy *polic
+ 			continue;
+ 		}
+ 
++		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER &&
++		    (compared_policy->cond_signing_identifier == NULL || policy->cond_signing_identifier == NULL ||
++		    strcmp(compared_policy->cond_signing_identifier, policy->cond_signing_identifier) != 0)) {
++			continue;
++		}
++
+ 		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_PID &&
+ 		    (compared_policy->cond_pid != policy->cond_pid || compared_policy->cond_pid_version != policy->cond_pid_version)) {
+ 			continue;
+@@ -9203,32 +9209,31 @@ necp_socket_check_policy(struct necp_kernel_socket_policy *kernel_policy,
+ 				return FALSE;
+ 			}
+ 		}
++	}
+ 
+-		// Check signing identifier only after APP ID matched
+-		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
+-		    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-			u_int8_t matched = necp_boolean_state_false;
+-			const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
+-			NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
+-			    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
+-			    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
+-			    signing_id ? signing_id : "<n/a>");
+-			if (signing_id != NULL) {
+-				if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
+-					matched = necp_boolean_state_true;
+-				}
++	if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
++	    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++		u_int8_t matched = necp_boolean_state_false;
++		const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
++		NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
++		    "NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER",
++		    kernel_policy->cond_signing_identifier ? kernel_policy->cond_signing_identifier : "<n/a>",
++		    signing_id ? signing_id : "<n/a>");
++		if (signing_id != NULL && kernel_policy->cond_signing_identifier != NULL) {
++			if (strcmp(signing_id, kernel_policy->cond_signing_identifier) == 0) {
++				matched = necp_boolean_state_true;
+ 			}
++		}
+ 
+-			if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
+-				if (matched == necp_boolean_state_true) {
+-					return FALSE;
+-				}
+-			} else {
+-				if (matched != necp_boolean_state_true) {
+-					return FALSE;
+-				}
++		if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++			if (matched == necp_boolean_state_true) {
++				return FALSE;
++			}
++		} else {
++			if (matched != necp_boolean_state_true) {
++				return FALSE;
+ 			}
+ 		}
+ 	}
+ 
+ 	if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID) {

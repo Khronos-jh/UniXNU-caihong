@@ -2,20 +2,29 @@
 """Build and PAC-verify the OPD2404 SM8650 DWC3 dual-role USB driver (AppleUSBXDCI + AppleUSBXHCI)."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 
 
 def build_pad_usb(device: Path, tree: Path, namespace: dict, root_image, pointers) -> list[Path]:
-    """Generate 26C5035r XDCI/XHCI ABI headers, compile PadUsbDwc3 + PadUsbProbe, and PAC-verify every slot."""
+    """Generate XDCI/XHCI ABI headers, compile PadUsbDwc3 + PadUsbProbe, and PAC-verify every slot."""
     out = tree / "build/opd2404-usb"
     out.mkdir(parents=True, exist_ok=True)
     sheng_scripts = device / "sources/UniXNU-sheng/scripts"
     sheng_dwc3 = device / "sources/UniXNU-sheng/drivers/QcomDwc3"
     shared_pkg = device / "sources/UniXNU-sheng/package"
+    build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+    abi_dir = device / f"scripts/abi-{build}"
+    xdci_path = abi_dir / f"usb-xdci-{build}.json"
+    xhci_path = abi_dir / f"usb-xhci-{build}.json"
+    if not xdci_path.is_file():
+        xdci_path = sheng_scripts / f"usb-xdci-{build}.json"
+    if not xhci_path.is_file():
+        xhci_path = sheng_scripts / f"usb-xhci-{build}.json"
 
-    xdci_abi = json.loads((sheng_scripts / "usb-xdci-26C5035r.json").read_text())
-    xhci_abi = json.loads((sheng_scripts / "usb-xhci-26C5035r.json").read_text())
+    xdci_abi = json.loads(xdci_path.read_text())
+    xhci_abi = json.loads(xhci_path.read_text())
     for kext in ("com.apple.driver.AppleUSBXDCI", "com.apple.driver.usb.AppleUSBXHCI"):
         if kext not in root_image.entries:
             raise SystemExit(f"The selected macOS kernelcache does not contain {kext}")

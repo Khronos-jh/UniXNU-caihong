@@ -39,34 +39,39 @@ def main():
     for name in args.images:
         component, key = IMAGES[name]
         expected = ctx.board["root"][key + "_image_sha256"]
-        original = source.extract(component)
-        if original.suffix == ".aea":
-            plain = original.with_suffix("")
-            captured = ROOT / ".cache/runtime-images" / name.lower() / plain.name
-            if not plain.exists() and captured.is_file() and sha(captured) == expected:
-                captured.replace(plain)
-            if not plain.exists():
-                with tempfile.TemporaryDirectory(dir=source.cache, prefix=".decrypt-") as directory:
-                    work = Path(directory)
-                    log = work / "decrypt.log"
-                    with open(log, "x", opener=lambda p, flags: os.open(p, flags, 0o600)) as output:
-                        subprocess.run([tool, "fw", "aea", original, "--output", work], check=True,
-                                       stdout=output, stderr=subprocess.STDOUT)
-                    candidate = work / plain.name
-                    if not candidate.is_file() or sha(candidate) != expected:
-                        raise SystemExit(f"{name}: decrypted image differs from the profile's plaintext SHA-256")
-                    candidate.replace(plain)
-            if sha(plain) != expected:
-                raise SystemExit(f"{plain}: existing plaintext does not match the selected profile")
-            provenance = json.loads(original.with_suffix(original.suffix + ".json").read_text())
-            plain.with_suffix(plain.suffix + ".json").write_text(json.dumps(dict(
-                member=provenance["member"], aea_sha256=provenance["sha256"],
-                sha256=expected, size=plain.stat().st_size,
-                decrypt_tool_version=tool_record["version"]), indent=2) + "\n")
+        member = source.member(component)
+        cached_plain = source.cache / Path(member).name.removesuffix(".aea")
+        if member.endswith(".aea") and cached_plain.is_file() and sha(cached_plain) == expected:
+            plain = cached_plain
         else:
-            plain = original
-            if sha(plain) != expected:
-                raise SystemExit(f"{name}: original image differs from the selected profile")
+            original = source.extract(component)
+            if original.suffix == ".aea":
+                plain = original.with_suffix("")
+                captured = ROOT / ".cache/runtime-images" / name.lower() / plain.name
+                if not plain.exists() and captured.is_file() and sha(captured) == expected:
+                    captured.replace(plain)
+                if not plain.exists():
+                    with tempfile.TemporaryDirectory(dir=source.cache, prefix=".decrypt-") as directory:
+                        work = Path(directory)
+                        log = work / "decrypt.log"
+                        with open(log, "x", opener=lambda p, flags: os.open(p, flags, 0o600)) as output:
+                            subprocess.run([tool, "fw", "aea", original, "--output", work], check=True,
+                                           stdout=output, stderr=subprocess.STDOUT)
+                        candidate = work / plain.name
+                        if not candidate.is_file() or sha(candidate) != expected:
+                            raise SystemExit(f"{name}: decrypted image differs from the profile's plaintext SHA-256")
+                        candidate.replace(plain)
+                if sha(plain) != expected:
+                    raise SystemExit(f"{plain}: existing plaintext does not match the selected profile")
+                provenance = json.loads(original.with_suffix(original.suffix + ".json").read_text())
+                plain.with_suffix(plain.suffix + ".json").write_text(json.dumps(dict(
+                    member=provenance["member"], aea_sha256=provenance["sha256"],
+                    sha256=expected, size=plain.stat().st_size,
+                    decrypt_tool_version=tool_record["version"]), indent=2) + "\n")
+            else:
+                plain = original
+                if sha(plain) != expected:
+                    raise SystemExit(f"{name}: original image differs from the selected profile")
         with plain.open("rb") as stream:
             header = stream.read(4096)
         if header[32:36] != b"NXSB":
@@ -78,7 +83,8 @@ def main():
         print(f"{name}: original APFS image matches profile SHA-256", flush=True)
     report = ROOT / "evidence/macos-root-images.json"
     previous = json.loads(report.read_text()) if report.exists() else {}
-    previous.update(os_profile="macos-27.3-26C5035r", images={**previous.get("images", {}), **records},
+    previous.update(os_profile=f"macos-27.3-{ctx.board['ipsw']['build']}", ipsw_build=ctx.board["ipsw"]["build"],
+                    images={**previous.get("images", {}), **records},
                     device_writes_performed=False, desktop_verified=False)
     report.write_text(json.dumps(previous, indent=2) + "\n")
 

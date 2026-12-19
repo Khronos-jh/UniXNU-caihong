@@ -48,11 +48,10 @@ enum {
 #define kHphDeviceUID "OPD2404ExternalHeadphones"
 #define kHphModelUID "OPD2404ExternalHeadphonesModel"
 static const Float64 kRate = SHENG_AUDIO_RATE;
-static const UInt32 kZeroPeriod = SHENG_AUDIO_RING_FRAMES;
+static const UInt32 kZeroPeriod = PAD_AUDIO_ZTS_PERIOD_FRAMES;
 
-static uint64_t gZeroOrigin, gZeroSeed;
-static uint64_t gDpZeroOrigin, gDpZeroSeed;
-static uint64_t gHphZeroOrigin, gHphZeroSeed;
+static uint64_t gZeroSeed, gDpZeroSeed, gHphZeroSeed;
+static uint64_t gLocalAnchor[PadAudioClkCount];
 
 static AudioServerPlugInHostRef gHost;
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
@@ -61,6 +60,7 @@ static io_connect_t gConnect;
 static ShengAudioControl *gControl;
 static PadAudioDpState *gDpCtl;
 static PadAudioHphState *gHphCtl;
+static PadAudioClockEntry *gClk;
 static int16_t *gOut, *gIn, *gDpOut, *gHphOut;
 static UInt32 gIoUsers, gDpIoUsers, gHphIoUsers;
 static Float32 gVolume = 1.0f;
@@ -118,6 +118,7 @@ static int connectService(void) {
     gControl = c;
     gDpCtl = (PadAudioDpState *)((uint8_t *)c + PAD_AUDIO_DP_OFFSET);
     gHphCtl = (PadAudioHphState *)((uint8_t *)c + PAD_AUDIO_HPH_OFFSET);
+    gClk = (PadAudioClockEntry *)((uint8_t *)c + PAD_AUDIO_CLK_OFFSET);
     gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     atomic_store(&gDpAdvertised, (gDpOut && (c->state & PadAudioDpAvailable)) ? 1 : 0);
     atomic_store(&gHphAdvertised, (gHphOut && (c->state & PadAudioHphAvailable)) ? 1 : 0);
@@ -184,7 +185,12 @@ static AudioStreamBasicDescription format(UInt32 channels) {
 
 #define REPLY(type, value) do { if (inDataSize < sizeof(type)) return kAudioHardwareBadPropertySizeError; *(type *)outData = (value); *outDataSize = sizeof(type); return 0; } while (0)
 #define REPLY_STR(text) REPLY(CFStringRef, CFSTR(text))
-static UInt32 latencyFrames(void) { return gControl ? gControl->lead_frames : 2 * SHENG_AUDIO_PERIOD_FRAMES; }
+static UInt32 latencyFrames(AudioObjectPropertyScope scope) {
+    if (scope == kAudioObjectPropertyScopeInput) {
+        return 2u * SHENG_AUDIO_PERIOD_FRAMES;
+    }
+    return PAD_AUDIO_OUT_LATENCY_FRAMES;
+}
 
 static HRESULT QueryInterface(void *self, REFIID uuid, LPVOID *out);
 static ULONG AddRef(void *self) { (void)self; return atomic_fetch_add(&gRefs, 1) + 1; }
@@ -463,8 +469,8 @@ static OSStatus propertyData(AudioObjectID o, const AudioObjectPropertyAddress *
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
             if (isOutOnly && a->mScope == kAudioObjectPropertyScopeInput) REPLY(UInt32, 0);
             REPLY(UInt32, 1);
-        case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames());
-        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, latencyFrames() + 2 * SHENG_AUDIO_PERIOD_FRAMES);
+        case kAudioDevicePropertyLatency: REPLY(UInt32, latencyFrames(a->mScope));
+        case kAudioDevicePropertySafetyOffset: REPLY(UInt32, PAD_AUDIO_SAFETY_OFFSET_FRAMES);
         case kAudioDevicePropertyNominalSampleRate: REPLY(Float64, kRate);
         case kAudioDevicePropertyAvailableNominalSampleRates: REPLY(AudioValueRange, ((AudioValueRange){kRate, kRate}));
         case kAudioDevicePropertyIsHidden: REPLY(UInt32, 0);
@@ -593,8 +599,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             else if (call(ShengAudioStartOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
             else {
                 call(ShengAudioStartInput);
-                const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
-                gZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+                gLocalAnchor[PadAudioClkSpeaker] = mach_absolute_time();
                 gZeroSeed++;
             }
         }
@@ -604,8 +609,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             if (connectService() || !gControl || !gDpOut || !dpAvailable()) r = kAudioHardwareNotRunningError;
             else if (call(PadAudioStartDpOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
             else {
-                const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
-                gDpZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+                gLocalAnchor[PadAudioClkDp] = mach_absolute_time();
                 gDpZeroSeed++;
             }
         }
@@ -615,8 +619,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
             if (connectService() || !gControl || !gHphOut || !hphAvailable()) r = kAudioHardwareNotRunningError;
             else if (call(PadAudioStartHphOutput) != KERN_SUCCESS) r = kAudioHardwareNotRunningError;
             else {
-                const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
-                gHphZeroOrigin = host > anchor ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
+                gLocalAnchor[PadAudioClkHph] = mach_absolute_time();
                 gHphZeroSeed++;
             }
         }
@@ -641,21 +644,66 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
     return 0;
 }
 
+static inline uint64_t slewTargetHwFrames(uint64_t wrap) {
+    return wrap * (uint64_t)kZeroPeriod;
+}
+
 static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 client, Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
-    if (!gControl) return kAudioHardwareNotRunningError;
-    uint32_t seq;
-    uint64_t anchor;
-    do { seq = gControl->out_seq; anchor = gControl->out_anchor_host; } while ((seq & 1) || seq != gControl->out_seq);
+    if (!gControl || !gClk) return kAudioHardwareNotRunningError;
+    const unsigned idx = (o == kDpDevice) ? PadAudioClkDp : (o == kHphDevice) ? PadAudioClkHph : PadAudioClkSpeaker;
+    const PadAudioClockEntry *ce = &gClk[idx];
+    uint32_t seq, active;
+    uint64_t kSeed, anchor, st, ht, wraps;
+    for (unsigned tries = 0; tries < 64u; ++tries) {
+        seq = __atomic_load_n(&ce->seq, __ATOMIC_ACQUIRE);
+        if (seq & 1u) continue;
+        active = ce->active;
+        kSeed = ce->seed;
+        anchor = ce->anchor_host;
+        st = ce->sample_time;
+        ht = ce->host_time;
+        wraps = ce->wrap_count;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (seq == __atomic_load_n(&ce->seq, __ATOMIC_RELAXED)) break;
+    }
     const uint64_t now = mach_absolute_time();
-    const Float64 period = gHostTicksPerFrame * kZeroPeriod;
-    const uint64_t zOrigin = (o == kDpDevice) ? gDpZeroOrigin : (o == kHphDevice) ? gHphZeroOrigin : gZeroOrigin;
-    const uint64_t zSeed = (o == kDpDevice) ? gDpZeroSeed : (o == kHphDevice) ? gHphZeroSeed : gZeroSeed;
-    const uint64_t origin = anchor + (uint64_t)((Float64)zOrigin * gHostTicksPerFrame);
-    const uint64_t wraps = now > origin ? (uint64_t)((Float64)(now - origin) / period) : 0;
-    *sampleTime = (Float64)(zOrigin + wraps * kZeroPeriod);
-    *hostTime = origin + (uint64_t)((Float64)wraps * period);
-    *seed = 1 + seq / 2 + zSeed;
+    const uint64_t localSeed = (o == kDpDevice) ? gDpZeroSeed : (o == kHphDevice) ? gHphZeroSeed : gZeroSeed;
+    if (!anchor) anchor = gLocalAnchor[idx] ? gLocalAnchor[idx] : gControl->out_anchor_host;
+    const uint64_t outSeed = (kSeed ? kSeed : 1u) + localSeed;
+    const uint64_t periodTicks = (uint64_t)(gHostTicksPerFrame * (Float64)kZeroPeriod);
+
+    /* When kernel ADSP DMA has stamped at least one recent wrap, return it directly so
+     * CoreAudio HALS_IORawClock locks 1:1 to the ADSP LPASS oscillator (zero drift/resync). */
+    if (active && ht > 0 && now >= ht && (now - ht) < 2u * periodTicks) {
+        *sampleTime = (Float64)st;
+        *hostTime = ht;
+        *seed = outSeed;
+        return 0;
+    }
+
+    /* Startup (before Wrap 1) or fallback if DMA wraps haven't arrived yet: compute the exact
+     * same 3-wrap slewed ZTS from anchor_host (or continue cleanly from the last DMA wrap). */
+    if (active && ht > 0 && now > ht) {
+        const uint64_t extraWraps = (now - ht) / (periodTicks ? periodTicks : 1u);
+        *sampleTime = (Float64)(st + extraWraps * (uint64_t)kZeroPeriod);
+        *hostTime = ht + extraWraps * periodTicks;
+        *seed = outSeed;
+        return 0;
+    }
+
+    const uint64_t elapsedFrames = (now > anchor) ? (uint64_t)((Float64)(now - anchor) / gHostTicksPerFrame) : 0u;
+    uint64_t w = wraps;
+    while (elapsedFrames >= slewTargetHwFrames(w + 1u)) {
+        ++w;
+    }
+    const uint64_t targetHw = slewTargetHwFrames(w);
+    uint64_t targetHost = anchor + (uint64_t)((Float64)targetHw * gHostTicksPerFrame);
+    if (targetHost > now) targetHost = now;
+    if (w == wraps && ht > 0 && targetHost < ht) targetHost = ht;
+    *sampleTime = (Float64)(w * (uint64_t)kZeroPeriod);
+    *hostTime = targetHost;
+    *seed = outSeed;
     return 0;
 }
 
@@ -673,22 +721,54 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, 
 
 static inline int16_t toS16(Float32 v) { v *= 32767.0f; return (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : v); }
 
+/* Lock-free atomic stereo-pair saturating mix: safe across concurrent coreaudiod
+ * HALS_IOContext threads (e.g. Music + System Sound) and kernel atomic-exchange drain. */
+static inline void mixStereoAtomic(int16_t *dstPair, Float32 fl, Float32 fr) {
+    const int32_t dl = (int32_t)toS16(fl);
+    const int32_t dr = (int32_t)toS16(fr);
+    if (dl == 0 && dr == 0) return;
+    _Atomic uint32_t *slot = (_Atomic uint32_t *)(void *)dstPair;
+    uint32_t oldv = atomic_load_explicit(slot, memory_order_relaxed);
+    for (;;) {
+        int32_t l = (int32_t)(int16_t)(oldv & 0xFFFFu) + dl;
+        int32_t r = (int32_t)(int16_t)(oldv >> 16) + dr;
+        if (l > 32767) l = 32767; else if (l < -32768) l = -32768;
+        if (r > 32767) r = 32767; else if (r < -32768) r = -32768;
+        const uint32_t newv = ((uint32_t)(uint16_t)(int16_t)l) |
+                              (((uint32_t)(uint16_t)(int16_t)r) << 16);
+        if (atomic_compare_exchange_weak_explicit(slot, &oldv, newv,
+                                                  memory_order_acq_rel,
+                                                  memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+static inline void atomicMaxU64(volatile uint64_t *target, uint64_t val) {
+    uint64_t cur = __atomic_load_n(target, __ATOMIC_RELAXED);
+    while (val > cur && !__atomic_compare_exchange_n(target, &cur, val, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream, UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *main, void *secondary) {
     (void)d; (void)o; (void)client; (void)secondary;
     if (!gControl) return 0;
-    const uint64_t host = mach_absolute_time(), anchor = gControl->out_anchor_host;
+    const uint64_t host = mach_absolute_time();
+    const uint64_t anchor = (gClk && gClk[PadAudioClkSpeaker].anchor_host)
+                                ? gClk[PadAudioClkSpeaker].anchor_host
+                                : gControl->out_anchor_host;
     const int64_t nowFrames = host > anchor ? (int64_t)((Float64)(host - anchor) / gHostTicksPerFrame) : 0;
     ShengAudioDiag *diag = (ShengAudioDiag *)((uint8_t *)gControl + SHENG_AUDIO_DIAG_OFFSET);
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream) {
         const int32_t ahead = (int32_t)((int64_t)info->mOutputTime.mSampleTime - nowFrames);
         const int32_t skew = (int32_t)((int64_t)info->mCurrentTime.mSampleTime - nowFrames);
-        if (!diag->writes || skew < diag->skew_min) diag->skew_min = skew;
-        if (!diag->writes || skew > diag->skew_max) diag->skew_max = skew;
-        if (!diag->writes || ahead < diag->ahead_min) diag->ahead_min = ahead;
-        if (!diag->writes || ahead > diag->ahead_max) diag->ahead_max = ahead;
+        const uint32_t prevW = __atomic_fetch_add(&diag->writes, 1u, __ATOMIC_RELAXED);
+        if (!prevW || skew < diag->skew_min) diag->skew_min = skew;
+        if (!prevW || skew > diag->skew_max) diag->skew_max = skew;
+        if (!prevW || ahead < diag->ahead_min) diag->ahead_min = ahead;
+        if (!prevW || ahead > diag->ahead_max) diag->ahead_max = ahead;
         diag->io_frames = frames;
-        diag->writes += 1;
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
         const Float32 g = gainFor(gVolume);
@@ -697,14 +777,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
         if (p > diag->mix_peak) diag->mix_peak = p;
         for (UInt32 i = 0; i < frames; ++i, ++t) {
-            int16_t *dst = gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
-            dst[0] = toS16(dst[0] / 32767.0f + src[2 * i] * g);
-            dst[1] = toS16(dst[1] / 32767.0f + src[2 * i + 1] * g);
+            mixStereoAtomic(gOut + 2 * (t % SHENG_AUDIO_RING_FRAMES), src[2 * i] * g, src[2 * i + 1] * g);
         }
-        if (t > gControl->out_written) gControl->out_written = t;
-        gControl->out_written_host = host;
+        atomicMaxU64(&gControl->out_written, t);
+        __atomic_store_n(&gControl->out_written_host, host, __ATOMIC_RELEASE);
     } else if (op == kAudioServerPlugInIOOperationWriteMix && stream == kDpOutStream && gDpOut && gDpCtl) {
-        gDpCtl->dp_writes += 1;
+        __atomic_fetch_add(&gDpCtl->dp_writes, 1u, __ATOMIC_RELAXED);
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
         const Float32 g = gainFor(gDpVolume);
@@ -713,14 +791,12 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
         if (p > gDpCtl->dp_mix_peak) gDpCtl->dp_mix_peak = p;
         for (UInt32 i = 0; i < frames; ++i, ++t) {
-            int16_t *dst = gDpOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
-            dst[0] = toS16(dst[0] / 32767.0f + src[2 * i] * g);
-            dst[1] = toS16(dst[1] / 32767.0f + src[2 * i + 1] * g);
+            mixStereoAtomic(gDpOut + 2 * (t % SHENG_AUDIO_RING_FRAMES), src[2 * i] * g, src[2 * i + 1] * g);
         }
-        if (t > gDpCtl->dp_out_written) gDpCtl->dp_out_written = t;
-        gDpCtl->dp_out_written_host = host;
+        atomicMaxU64(&gDpCtl->dp_out_written, t);
+        __atomic_store_n(&gDpCtl->dp_out_written_host, host, __ATOMIC_RELEASE);
     } else if (op == kAudioServerPlugInIOOperationWriteMix && stream == kHphOutStream && gHphOut && gHphCtl) {
-        gHphCtl->hph_writes += 1;
+        __atomic_fetch_add(&gHphCtl->hph_writes, 1u, __ATOMIC_RELAXED);
         const Float32 *src = main;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
         const Float32 g = gainFor(gHphVolume);
@@ -729,12 +805,10 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         const UInt32 p = (UInt32)(fminf(peak, 1.0f) * 32767.0f);
         if (p > gHphCtl->hph_mix_peak) gHphCtl->hph_mix_peak = p;
         for (UInt32 i = 0; i < frames; ++i, ++t) {
-            int16_t *dst = gHphOut + 2 * (t % SHENG_AUDIO_RING_FRAMES);
-            dst[0] = toS16(dst[0] / 32767.0f + src[2 * i] * g);
-            dst[1] = toS16(dst[1] / 32767.0f + src[2 * i + 1] * g);
+            mixStereoAtomic(gHphOut + 2 * (t % SHENG_AUDIO_RING_FRAMES), src[2 * i] * g, src[2 * i + 1] * g);
         }
-        if (t > gHphCtl->hph_out_written) gHphCtl->hph_out_written = t;
-        gHphCtl->hph_out_written_host = host;
+        atomicMaxU64(&gHphCtl->hph_out_written, t);
+        __atomic_store_n(&gHphCtl->hph_out_written_host, host, __ATOMIC_RELEASE);
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream) {
         const int32_t behind = (int32_t)(nowFrames - (int64_t)info->mInputTime.mSampleTime);
         if (!diag->behind_max || behind < diag->behind_min) diag->behind_min = behind;

@@ -85,7 +85,7 @@ void monitor(IOService *display)
     bool pwrArmed = false, hidPwrDown = false;
     bool upArmed = false, downArmed = false;
     bool sentUp = false, sentDown = false;
-    unsigned keepAwake = 0;
+    unsigned keepAwake = 1;
     PE_parse_boot_argn("opd2404-keepawake", &keepAwake, sizeof(keepAwake));
     __atomic_store_n(&gKeepAwake, keepAwake ? 1 : 0, __ATOMIC_RELEASE);
     unsigned keepTicks = 0;

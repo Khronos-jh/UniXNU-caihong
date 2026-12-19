@@ -111,7 +111,7 @@ zzzzzzzzzzz-sheng-edge-matrix.patch (b0a6a49b8de73f1959e115b5e3a558006888bc62).
  		 * Look at the preferred cores first.
  		 */
 +#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
-+		int cpuid = (pset->pset_type == PSET_AMP_P && (preferred_idle_map & (1ULL << 7))) ? 7 : lsb_first(preferred_idle_map);
++		int cpuid = lsb_first(preferred_idle_map);
 +#else
  		int cpuid = lsb_next(preferred_idle_map, pset->cpu_preferred_last_chosen);
  		if (cpuid < 0) {
@@ -126,7 +126,7 @@ zzzzzzzzzzz-sheng-edge-matrix.patch (b0a6a49b8de73f1959e115b5e3a558006888bc62).
  		if (pset->perfcontrol_cpu_migration_bitmask != 0) {
  			uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
 +#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
-+			cpuid = (pset->pset_type == PSET_AMP_P && (non_avoided_idle_map & (1ULL << 7))) ? 7 : lsb_first(non_avoided_idle_map);
++			cpuid = lsb_first(non_avoided_idle_map);
 +#else
  			cpuid = lsb_next(non_avoided_idle_map, pset->cpu_preferred_last_chosen);
  			if (cpuid < 0) {
@@ -136,15 +136,93 @@ zzzzzzzzzzz-sheng-edge-matrix.patch (b0a6a49b8de73f1959e115b5e3a558006888bc62).
  			if (cpuid >= 0) {
  				processor = processor_array[cpuid];
  				pset->cpu_preferred_last_chosen = cpuid;
-@@ -5248,7 +5256,11 @@
+@@ -5248,7 +5256,12 @@
  		/*
  		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
  		 */
 +#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
-+		cpuid = (pset->pset_type == PSET_AMP_P && (idle_map & (1ULL << 7))) ? 7 : lsb_first(idle_map);
++		cpuid = (pset->pset_type == PSET_AMP_P && pset->perfcontrol_cpu_migration_bitmask == 0 &&
++		    (idle_map & (1ULL << 7))) ? 7 : lsb_first(idle_map);
 +#else
  		cpuid = lsb_first(idle_map);
 +#endif
  		if (cpuid >= 0) {
  			processor = processor_array[cpuid];
  			return processor;
+@@ -5267,6 +5280,12 @@
+ 			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
+ 		}
+ 
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++		integer_t nav_lowest_priority = MAXPRI + 1;
++		processor_t nav_lp_processor = PROCESSOR_NULL;
++		const uint64_t avoid_mask = (pset->pset_type == PSET_AMP_P && thread->sched_pri >= BASEPRI_FOREGROUND)
++		    ? pset->perfcontrol_cpu_migration_bitmask : 0ULL;
++#endif
+ 		active_map = bit_ror64(active_map, (pset->last_chosen + 1));
+ 		for (int rotid = lsb_first(active_map); rotid >= 0; rotid = lsb_next(active_map, rotid)) {
+ 			cpuid = ((rotid + pset->last_chosen + 1) & 63);
+@@ -5277,6 +5296,12 @@
+ 				lowest_priority = cpri;
+ 				lp_processor = processor;
+ 			}
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++			if (avoid_mask != 0ULL && !bit_test(avoid_mask, cpuid) && cpri < nav_lowest_priority) {
++				nav_lowest_priority = cpri;
++				nav_lp_processor = processor;
++			}
++#endif
+ 
+ 			integer_t ccount = SCHED(processor_runq_count)(processor);
+ 			if (ccount < lowest_count) {
+@@ -5290,6 +5315,12 @@
+ 		 * waking up an idle secondary.
+ 		 * The preempted thread will then find the idle secondary.
+ 		 */
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++		if (nav_lp_processor != PROCESSOR_NULL && thread->sched_pri > nav_lowest_priority) {
++			pset->last_chosen = nav_lp_processor->cpu_id;
++			return nav_lp_processor;
++		}
++#endif
+ 		if (thread->sched_pri > lowest_priority) {
+ 			pset->last_chosen = lp_processor->cpu_id;
+ 			return lp_processor;
+@@ -9984,3 +10015,37 @@
+ #endif /* !SCHED_TEST_HARNESS */
+ 
+ #endif /* DEVELOPMENT || DEBUG */
++
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++/*
++ * Board CLPC thermal-aware P-core rotation helper: updates PSET_AMP_P preferred
++ * and migration bitmasks so thermally/LMh-throttled clusters (e.g. X4 d2 at
++ * 902-1363 MHz or A720-low d1 at 960-1401 MHz) yield to full-speed A720-high d3
++ * cores (cpu2..4 at 2.38-2.75 GHz), while restoring cpu7 first when cool.
++ */
++void opd2404_sched_set_pcore_rotation(uint64_t preferred_bitmask, uint64_t migration_bitmask);
++void
++opd2404_sched_set_pcore_rotation(uint64_t preferred_bitmask, uint64_t migration_bitmask)
++{
++	if ((preferred_bitmask & migration_bitmask) != 0) {
++		migration_bitmask &= ~preferred_bitmask;
++	}
++	for (pset_node_t node = sched_boot_pset_node; node != NULL; node = node->node_list) {
++		if (node->pset_type != PSET_AMP_P) {
++			continue;
++		}
++		for (int pset_id = lsb_first(node->pset_map); pset_id >= 0; pset_id = lsb_next(node->pset_map, pset_id)) {
++			processor_set_t pset = pset_array[pset_id];
++			if (pset == PROCESSOR_SET_NULL) {
++				continue;
++			}
++			spl_t s = splsched();
++			pset_lock(pset);
++			pset->perfcontrol_cpu_preferred_bitmask = preferred_bitmask & pset->cpu_bitmask;
++			pset->perfcontrol_cpu_migration_bitmask = migration_bitmask & pset->cpu_bitmask;
++			pset_unlock(pset);
++			splx(s);
++		}
++	}
++}
++#endif /* XNU_BOARD_OPD2404 */

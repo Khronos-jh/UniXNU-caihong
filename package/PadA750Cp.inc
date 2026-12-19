@@ -188,6 +188,10 @@ static int padReadA750Cp(void *cookie, uint32_t reg, uint32_t *value)
         padA750KeepaliveSet(false);
         return rc;
     }
+    if (!padA750GxAwakeRaw()) {
+        *value = 0u;
+        return 0;
+    }
     return io.read32(io.cookie, ShengGmuGpu, reg * 4, value);
 }
 
@@ -245,6 +249,10 @@ static int padWriteA750Cp(void *cookie, uint32_t reg, uint32_t value)
         }
         padA750KeepaliveSet(false);
         return rc;
+    }
+    if (!__atomic_load_n(&padA750IfpcActive, __ATOMIC_ACQUIRE) &&
+        reg != PAD_CP_CP_RB_WPTR && !padA750GxAwakeRaw()) {
+        return 0;
     }
     const int rc = io.write32(io.cookie, ShengGmuGpu, reg * 4, value);
 #if defined(XNU_PAD_A750_GRAPHICS)

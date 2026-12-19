@@ -92,4 +92,5 @@ void padProgramVideo(unsigned i, uint32_t addr, const pad_dpu::Video &v) {
     const uint32_t ucsc = pad_dpu::ucscOpMode(tr, pad_dpu::Transfer::Sdr);
     padWrite(p+0x700u, ucsc);
     padWrite(p+0x200u, 0u);
+    opd2404_dpu_setup_pipe_qos(i, false, true, true, true);
 }

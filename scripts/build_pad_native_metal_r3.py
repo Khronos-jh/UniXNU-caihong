@@ -26,7 +26,7 @@ from build_pad_guarded_metal import seal_resources, sha, signed_plugin, write_js
 from build_pad_turnip_tiles import BUNDLE, ROOT, WORK, tool_environment
 from pad_recorded_bridge import machine_authentication
 
-DRV = ROOT / "drivers/PadNativeMetal"
+DRV = Path(os.environ.get("UNIXNU_NATIVE_METAL", str(ROOT.parent / "NativeMetal"))).resolve()
 MESA_SRC = WORK / "upstream-20261126-stage/.cache/mesa-work"
 MESA_MAC = WORK / "r3-mesa-macos27"
 STAGE = WORK / "native-metal-r3-build"
@@ -418,6 +418,7 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
         board="opd2404",
         compiler="air-to-nir-v9-a750+mesa-85fda3b36405",
         mesa_revision="85fda3b36405bcaea8bffc64aa4f2651dc90770d",
+        native_metal_source=str(DRV),
         native_metal_upstream="ed1ac63",
         binary_uuid=bin_uuid,
         cache_build=f"r3-a750-{bin_uuid[:16]}",
@@ -491,10 +492,20 @@ def link_and_audit(env: dict, rust_lib: Path, pm4_lib: Path, air_lib: Path, rust
 
 
 def main() -> None:
+    global DRV
     ap = argparse.ArgumentParser()
+    ap.add_argument("--source", type=Path, default=None,
+                    help="Path to shared NativeMetal source tree (default: UNIXNU_NATIVE_METAL or ../NativeMetal)")
     ap.add_argument("--seed-cache", type=Path, default=None,
                     help="Optional precompiled A750 Format-v3 air-cache directory to embed in Resources/air-cache")
     args = ap.parse_args()
+    if args.source is not None:
+        DRV = args.source.resolve()
+    if not (DRV / "objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm").is_file():
+        raise FileNotFoundError(
+            f"Shared NativeMetal source not found at {DRV}; set --source or UNIXNU_NATIVE_METAL"
+        )
+    print(f"Using shared NativeMetal source: {DRV}", flush=True)
     env = tool_environment()
     STAGE.mkdir(parents=True, exist_ok=True)
     rust_lib, rust_rec = build_rust_authenticated(env)

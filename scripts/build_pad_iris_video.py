@@ -10,7 +10,8 @@ from pathlib import Path
 DEVICE = Path(__file__).resolve().parent.parent
 SHENG_IRIS = DEVICE / "sources/UniXNU-sheng/drivers/QcomIris"
 LINUX_CACHE = DEVICE / ".cache/pad-qcom-iris-linux"
-ARM_SMMU = DEVICE / "sources/UniXNU/kits/ArmSmmu4K"
+_SMMU_PR6 = DEVICE / ".cache/pad-metal-linux/opd2404-smmu4k-pr6"
+ARM_SMMU = _SMMU_PR6 if (_SMMU_PR6 / "ArmSmmu4KLive.h").exists() else DEVICE / "sources/UniXNU/kits/ArmSmmu4K"
 
 
 def _ensure_linux_sources():

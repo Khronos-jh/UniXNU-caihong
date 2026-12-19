@@ -204,7 +204,7 @@ static void padA750GpuInterrupt(void *cookie)
         if (!ifpc) {
             (void)armcpu_spi_mask(kPadA750GpuSpi, true);
         } else {
-            if (__atomic_add_fetch(&padA750GpuIrqEmptyStreak, 1u, __ATOMIC_RELAXED) > 10000u) {
+            if (__atomic_add_fetch(&padA750GpuIrqEmptyStreak, 1u, __ATOMIC_RELAXED) > 64u) {
                 __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
                 (void)armcpu_spi_mask(kPadA750GpuSpi, true);
             }
@@ -214,7 +214,7 @@ static void padA750GpuInterrupt(void *cookie)
     }
     status &= PAD_CP_A750_GPU_IRQ_MASK;
     if (!status) {
-        if (__atomic_add_fetch(&padA750GpuIrqEmptyStreak, 1u, __ATOMIC_RELAXED) > 10000u) {
+        if (__atomic_add_fetch(&padA750GpuIrqEmptyStreak, 1u, __ATOMIC_RELAXED) > 64u) {
             __atomic_store_n(&padA750GpuIrqStormMasked, 1u, __ATOMIC_RELEASE);
             (void)padWriteA750Cp(cookie, PAD_CP_RBBM_INT_0_MASK, 0);
             (void)armcpu_spi_mask(kPadA750GpuSpi, true);

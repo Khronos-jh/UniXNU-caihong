@@ -203,11 +203,14 @@ def main():
     ctx.config = parse_config(text)
     build = ctx.tree / "build"
     build.mkdir(parents=True, exist_ok=True)
-    for name in ("verified-root-OS", "verified-root-SystemOS", "verified-root-App", "verified-root-26C5035r"):
+    ipsw_build = ctx.board["ipsw"]["build"]
+    for name in ("verified-root-OS", "verified-root-SystemOS", "verified-root-App", f"verified-root-{ipsw_build}"):
         link, source = build / name, base / "tree/build" / name
         if link.is_symlink() and link.resolve() == source.resolve():
             continue
-        if link.exists() or link.is_symlink():
+        if link.is_symlink():
+            link.unlink()
+        elif link.exists():
             raise SystemExit(f"Unexpected existing root-policy path: {link}")
         link.symlink_to(source, target_is_directory=True)
     host = build / "verified-root-host"

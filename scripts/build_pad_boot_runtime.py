@@ -13,7 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--request", type=Path, required=True)
     request = json.loads(parser.parse_args().request.read_text())
-    if request["target"] != "macos27" or request["build"] != "26C5035r" or request.get("gpu_addon_enabled"):
+    if request["target"] != "macos27" or request["build"] not in ("26C5035r", "26C62") or request.get("gpu_addon_enabled"):
         raise SystemExit("This Linux recipe requires the selected macOS profile with GPU addon disabled")
     if any(request.get(name) for name in ("wifi_tool", "bluetooth_tool", "appsync", "audio_tool")):
         raise SystemExit("Integrate the selected peripheral's Linux runtime recipe before building it")

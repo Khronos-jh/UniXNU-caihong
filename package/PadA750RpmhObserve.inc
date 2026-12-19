@@ -182,10 +182,12 @@ static void padObserveA750Clocks(void *, wait_result_t)
     unsigned activate = 0;
     unsigned smmu = 0;
     unsigned gmu = 0;
+    unsigned graphics = 0;
     const bool activateCx = PE_parse_boot_argn("opd2404-a750-cx-activate", &activate, sizeof(activate))
         && activate == 1;
-    const bool observeSmmu = PE_parse_boot_argn("opd2404-a750-smmu-observe", &smmu, sizeof(smmu))
-        && smmu == 1;
+    const bool hasSmmuArg = PE_parse_boot_argn("opd2404-a750-smmu-observe", &smmu, sizeof(smmu));
+    const bool hasGraphics = PE_parse_boot_argn("opd2404-a750-graphics", &graphics, sizeof(graphics)) && graphics == 1;
+    const bool observeSmmu = hasSmmuArg ? (smmu == 1) : hasGraphics;
     const bool startGmuClocks = PE_parse_boot_argn("opd2404-a750-gmu-clocks", &gmu, sizeof(gmu)) && gmu == 1;
     padReadA750Rpmh(activateCx, observeSmmu, startGmuClocks);
     thread_terminate(current_thread());

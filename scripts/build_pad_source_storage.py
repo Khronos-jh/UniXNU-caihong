@@ -331,9 +331,11 @@ if direct_ufs:
         wifi_module = device / "sources/UniXNU-sheng/drivers/Ath12kWifi"
         compose(device, wifi_inputs)
         flags += ["-DXNU_PAD_WIFI_STACK=1", "-I", str(wifi_package), "-I", str(wifi_module / "include")]
+    smmu_pr6 = device / ".cache/pad-metal-linux/opd2404-smmu4k-pr6"
+    smmu_dir = smmu_pr6 if (smmu_pr6 / "ArmSmmu4KLive.h").exists() else device / "sources/UniXNU/kits/ArmSmmu4K"
     if os.environ.get("UNIXNU_PAD_A750_GMU_DMA") == "1":
         upstream = device / "sources/UniXNU"
-        flags += ["-DXNU_PAD_A750_GMU_DMA=1", "-I", str(upstream / "kits/ArmSmmu4K")]
+        flags += ["-DXNU_PAD_A750_GMU_DMA=1", "-I", str(smmu_dir)]
     if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
         flags += ["-DXNU_PAD_A750_GMU_FIRMWARE=1", "-I", str(tree / "build/opd2404-a750-dma"),
                   "-I", str(os.environ.get("UNIXNU_PAD_ADRENO_SOURCE", upstream / "drivers/Adreno740")), "-I", str(upstream / "kits/AdrenoFirmware"),
@@ -401,7 +403,7 @@ if direct_ufs:
         iris = shared.parent / "drivers/QcomIris"
         flags = ["-DXNU_PAD_IRIS33=1", "-I", str(shared), "-I", str(iris_dir),
                  "-I", str(device / "package/iris33"), "-idirafter", str(iris / "shim"),
-                 "-I", str(device / "sources/UniXNU/kits/ArmSmmu4K")]
+                 "-I", str(smmu_dir)]
         source = source.replace("    flags = [", "    flags = " + repr(flags) + " + [", 1)
         source = source.replace("source.name in bsd_sources", "(source.name in bsd_sources or source.name == 'PadIrisFirmware.c')")
         touch_sources.extend([device / "package/PadIrisFirmware.c",
@@ -409,7 +411,7 @@ if direct_ufs:
                               device / "package/iris33/PadIrisClock.c",
                               shared / "QcomMdt.c"])
         if os.environ.get("UNIXNU_PAD_A750_GMU_DMA") != "1":
-            kit = device / "sources/UniXNU/kits/ArmSmmu4K"
+            kit = smmu_dir
             touch_sources.extend(kit / filename for filename in
                                  ("ArmSmmu4K.c", "ArmSmmu4KContext.c", "ArmSmmu4KMmio.c", "ArmSmmu4KProgram.c"))
     if wifi_stack:
@@ -428,6 +430,7 @@ if direct_ufs:
 module = types.ModuleType("pad_source_storage_builder")
 module.__file__ = str(path)
 exec(compile(source, str(path), "exec"), module.__dict__)
+policy_build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
 sys.argv = [str(path), "--tree", str(tree), "--device", str(view),
-            "--policy-dir", str(tree / "build/verified-root-26C5035r")]
+            "--policy-dir", str(tree / f"build/verified-root-{policy_build}")]
 module.main()

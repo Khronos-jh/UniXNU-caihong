@@ -1,9 +1,15 @@
 """Bind the board digitizer, panel pointer and detachable keyboard to the macOS HID family ABI."""
 import json
+import os
 
 
 def build_touch_hid(device, tree, reference, namespace, root_image, pointers):
-    fixture = json.loads(reference.with_name("hid-device-26C5035r.json").read_text())
+    build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+    abi_dir = device / f"scripts/abi-{build}"
+    hid_path = abi_dir / f"hid-device-{build}.json"
+    if not hid_path.is_file():
+        hid_path = reference.with_name(f"hid-device-{build}.json")
+    fixture = json.loads(hid_path.read_text())
     table = int(fixture["vtable"], 16)
     if "com.apple.iokit.IOHIDFamily" not in root_image.entries:
         raise SystemExit("The selected macOS kernelcache does not contain IOHIDFamily")
@@ -27,7 +33,10 @@ def build_touch_hid(device, tree, reference, namespace, root_image, pointers):
         if source.count(before) != 1:
             raise SystemExit(f"Review the updated HID component at {before}")
         source = source.replace(before, after)
-    es_fixture = json.loads((device / "scripts/hid-event-service-26C5035r.json").read_text())
+    es_path = abi_dir / f"hid-event-service-{build}.json"
+    if not es_path.is_file():
+        es_path = device / f"scripts/hid-event-service-{build}.json"
+    es_fixture = json.loads(es_path.read_text())
     es_table = int(es_fixture["vtable"], 16)
     es_slots = [(int(target, 16), int(diversity, 16)) for target, diversity in es_fixture["slots"]]
     for i, (target, diversity) in enumerate(es_slots):

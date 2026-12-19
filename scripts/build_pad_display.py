@@ -19,8 +19,13 @@ def main():
     sys.path.insert(0, str(TREE / "scripts"))
     sys.path.insert(0, str(TREE / "kits/XnuPrelink"))
     from kc_image import Image
-    abi = json.loads((TREE / "scripts/legacy-display-26C5035r.json").read_text())
-    cache = (DEVICE / "out/build/ipsw/26C5035r/kernelcache.decompressed").read_bytes()
+    build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+    abi_dir = DEVICE / f"scripts/abi-{build}"
+    display_abi_path = abi_dir / f"legacy-display-{build}.json"
+    if not display_abi_path.is_file():
+        display_abi_path = TREE / f"scripts/legacy-display-{build}.json"
+    abi = json.loads(display_abi_path.read_text())
+    cache = (DEVICE / f"out/build/ipsw/{build}/kernelcache.decompressed").read_bytes()
     if hashlib.sha256(cache).hexdigest() != abi["kernelcache_sha256"]:
         raise SystemExit("Original display ABI belongs to a different kernelcache")
     root = Image(cache)
@@ -46,12 +51,13 @@ def main():
     original_family = Image(cache, root.entries["com.apple.iokit.IOMobileGraphicsFamily"][1])
     # The original user client tests byte 0x8c before dispatching setAPIPowerState.
     # The donor display enables it in start_hardware after accepting scanout.
+    fam_base = int(abi["family_text"][0], 16)
     if (entry.read(0xfffffe00086c9da8, 8) != bytes.fromhex("2800805268320239")
-            or original_family.read(0xfffffe000ac19c50, 8) != bytes.fromhex("08304239e8020036")):
+            or original_family.read(fam_base + 0x7d70, 8) != bytes.fromhex("08304239e8020036")):
         raise SystemExit("Review the original macOS framebuffer API-power capability")
-    if (original_family.read(0xfffffe000ac30cec, 4) != bytes.fromhex("a8d661b9")
-            or original_family.read(0xfffffe000ac30d54, 4) != bytes.fromhex("a8da61b9")
-            or original_family.read(0xfffffe000ac27ce0, 4) != bytes.fromhex("c8d661b9")):
+    if (original_family.read(fam_base + 0x1ee0c, 4) != bytes.fromhex("a8d661b9")
+            or original_family.read(fam_base + 0x1ee74, 4) != bytes.fromhex("a8da61b9")
+            or original_family.read(fam_base + 0x15e00, 4) != bytes.fromhex("c8d661b9")):
         raise SystemExit("Review the original macOS framebuffer controller and panel power fields")
     oracle_table = next(address for address, names in entry.symbols().items()
                         if "__ZTV20AppleParavirtDisplay" in names) + 16
@@ -147,6 +153,12 @@ def main():
          'uint64_t sourceStride=padSurfaceStride(surface);'),
         ('static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}',
          'static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || (format==0x6c313072u && !planes);}'),
+        ('    bool isMainDisplay() override {return primary;}',
+         '    bool isMainDisplay() override {return primary;}\n'
+         '    // IOMobileFramebuffer::protection_bits() defaults to 0x7; advertise 0 (no Apple DCP hardware protection).\n'
+         '    uint64_t protectionBits() override {return 0;}'),
+        ('if(!consoleReleased){consoleReleased=true;PE_initialize_console(nullptr,kPEDisableScreen);}',
+         'if(!consoleReleased){consoleReleased=true;vc_progress_set(0,0);PE_initialize_console(nullptr,kPEDisableScreen);}'),
     ):
         if display_source.count(previous) != 1:
             raise SystemExit(f"Review the upstream GOP display declaration: {previous}")
@@ -766,6 +778,7 @@ def main():
             display_source = display_source.replace(old, new)
     display_view = display_out / "NativeLegacyDisplay.cpp"
     display_view.write_text('extern "C" unsigned opd2404_display_queue_events[3];\n'
+                            'extern "C" void vc_progress_set(int enable, unsigned vc_delay);\n'
                             'extern "C" void opd2404_note_gop_power_on(void *);\n'
                             'extern "C" void opd2404_note_gop_power_request(unsigned long);\n'
                             'extern "C" void opd2404_gop_set_asleep(bool);\n'
@@ -788,13 +801,22 @@ def main():
         raise SystemExit("Review the changed upstream display object recipe")
     source = source.replace(original, "llvm = Path('/usr/lib/llvm-21/bin')")
     # The component's optional trace interface contains no GPU implementation.
-    trace_headers = DEVICE / "sources/UniXNU/drivers/Adreno740"
+    trace_headers = Path(os.environ.get("UNIXNU_PAD_ADRENO_SOURCE", DEVICE / "sources/UniXNU/drivers/Adreno740"))
     previous = os.environ.get("CPLUS_INCLUDE_PATH")
     include_paths = [str(driver_dir), str(trace_headers), str(DEVICE / "package")]
     if previous:
         include_paths.append(previous)
     os.environ["CPLUS_INCLUDE_PATH"] = os.pathsep.join(include_paths)
-    namespace = dict(__file__=str(TREE / "scripts/build_pad_display.py"), __name__="pad_display_recipe")
+    abi_line = "ABI_PATH = Path(__file__).resolve().with_name(f'legacy-display-{BUILD}.json')"
+    if source.count(abi_line) != 1:
+        raise SystemExit("Review the updated display ABI path selection")
+    source = source.replace(abi_line, "ABI_PATH = display_abi_path")
+    source = source.replace(
+        "(('24A446', False), ('26C5035r', True))",
+        "(('24A446', False), ('26C5035r', True), ('26C62', True))",
+    )
+    namespace = dict(__file__=str(TREE / "scripts/build_pad_display.py"), __name__="pad_display_recipe",
+                     display_abi_path=display_abi_path)
     provider_objects = []
     try:
         exec(compile(source, str(reference), "exec"), namespace)
@@ -1041,8 +1063,11 @@ def main():
             aes_source = aes_source.replace(
                 "('-DNATIVE_AES_DARWIN26=1',)", "('-DNATIVE_AES_DARWIN26=1', '-I', str(ROOT / 'drivers/SoftwareAES'))")
             aes_source = aes_source.replace("KITS / 'SoftwareAesProbe.cpp'", "aes_probe")
+            aes_fixture_path = abi_dir / f"software-aes-{build}.json"
+            if not aes_fixture_path.is_file():
+                aes_fixture_path = reference.with_name(f"software-aes-{build}.json")
             namespace.update(board_dir=TREE / "build/opd2404-drivers", input_objects=provider_objects,
-                             aes_fixture=reference.with_name("software-aes-26C5035r.json"),
+                             aes_fixture=aes_fixture_path,
                              aes_native=DEVICE / "package/aes/NativeAES.cpp",
                              aes_probe=reference.parent.parent / "package/SoftwareAesProbe.cpp")
             exec(compile(aes_source, str(reference), "exec"), namespace)
@@ -1097,7 +1122,10 @@ def main():
                                                        text=True).strip()
             if header_revision != "bb910e2b458939f6b1f53c0fa6907f258b431ea4":
                 raise SystemExit("Original IONetworkingFamily headers differ from the pinned revision")
-            namespace.update(ethernet_fixture=reference.with_name("net-ether-26C5035r.json"),
+            eth_fixture_path = abi_dir / f"net-ether-{build}.json"
+            if not eth_fixture_path.is_file():
+                eth_fixture_path = reference.with_name(f"net-ether-{build}.json")
+            namespace.update(ethernet_fixture=eth_fixture_path,
                              ethernet_headers=ethernet_headers,
                              ethernet_probe=ethernet_probe)
             exec(compile(ethernet_source, str(reference), "exec"), namespace)
@@ -1141,7 +1169,7 @@ __attribute__((weak,visibility("hidden"))) void native_gpu_trace_record(uint32_t
     objects.append(out / "optional-gpu.o")
     subprocess.run(["xcrun", "ar", "rcs", archive, *objects], check=True)
     board_source = TREE / "kits/opd2404/PadLegacyDisplay.cpp"
-    tracked_sources = [board_source, TREE / "scripts/build_pad_display.py", TREE / "scripts/legacy-display-26C5035r.json"]
+    tracked_sources = [board_source, TREE / "scripts/build_pad_display.py", display_abi_path]
     if provider_objects:
         tracked_sources.append(ethernet_probe)
     gop_evidence = DEVICE / "evidence/direct-ufs-gop-device.json"
@@ -1155,7 +1183,7 @@ __attribute__((weak,visibility("hidden"))) void native_gpu_trace_record(uint32_t
                   board_source_sha256=hashlib.sha256(board_source.read_bytes()).hexdigest(),
                   logical_power_source_sha256=hashlib.sha256(board_power.read_bytes()).hexdigest(),
                   digital_mode_source_sha256=hashlib.sha256(board_mode.read_bytes()).hexdigest(),
-                  source_sha256={str(path.relative_to(TREE)): hashlib.sha256(path.read_bytes()).hexdigest()
+                  source_sha256={str(path.relative_to(TREE) if path.is_relative_to(TREE) else path.relative_to(DEVICE)): hashlib.sha256(path.read_bytes()).hexdigest()
                                  for path in tracked_sources},
                   archive=str(archive.relative_to(TREE)),
                   dpu_inputs_sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in

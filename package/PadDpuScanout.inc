@@ -2191,8 +2191,9 @@ PadUbwcScanInfo padQuerySlotUbwc(int slot, unsigned stride, const PadScanGeom &g
     PadUbwcScanInfo info{};
     if (slot < 0 || slot >= int(kDirectSlots) || !opd2404_dpu_ubwc_ready()) return info;
     const PadUbwcScanInfo &su = padSlotUbwc[slot];
-    if (!su.active || stride != su.pixelPitch ||
-        !pad_dpu::ubwcCovers(su.totalBytes,su.pixelOffset,stride,su.flagPitch,
+    const bool pitchOk = padSlotCompMem[slot] ? (stride <= su.pixelPitch) : (stride == su.pixelPitch);
+    if (!su.active || !pitchOk ||
+        !pad_dpu::ubwcCovers(su.totalBytes,su.pixelOffset,su.pixelPitch,su.flagPitch,
                              uint64_t(g.sx)+g.sw,uint64_t(g.sy)+g.sh))
         return info;
     return su;
@@ -2529,6 +2530,7 @@ void padProgramLayerState(const bool *active, const uint32_t *addr, const unsign
                 if (fl) padWrite(p + 0x38u, padRead(p + 0x38u) | ((fl & 1u) ? (1u << 13) : 0u) | ((fl & 2u) ? (1u << 14) : 0u));
                 padCscMask |= 1u << i;
                 if (v.transfer != 0u) padPipeCpMask |= (1u << i);
+                else padPipeCpMask &= ~(1u << i);
             } else {
                 const uint32_t flFmt = fmt ? fmt[vigLayer] : 0u;
                 const uint8_t tl = tr ? tr[vigLayer] : 0u;

@@ -81,7 +81,12 @@ _PORT_IOSVC_DECLS = [
 
 
 def build_virtual_uvc(device, tree, namespace, root_image, pointers):
-    fixture = json.loads((device / "scripts/usb-uvc-26C5035r.json").read_text())
+    import os
+    build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+    uvc_path = device / f"scripts/abi-{build}/usb-uvc-{build}.json"
+    if not uvc_path.is_file():
+        uvc_path = device / f"scripts/usb-uvc-{build}.json"
+    fixture = json.loads(uvc_path.read_text())
     if "com.apple.iokit.IOUSBHostFamily" not in root_image.entries:
         raise SystemExit("The selected macOS kernelcache does not contain IOUSBHostFamily")
 

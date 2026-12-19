@@ -43,6 +43,20 @@ embedded_components = { VirtioMmioBlock = "build_pad_source_storage.py", ShengUf
 
 [kernel.prelink]
 tool = "scripts/prelink_pad_kernel.py"
+kernelcache_sha256 = "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e"
+early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffe00098497a8"
+
+[ipsw]
+url = "https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw"
+build = "26C62"
+
+[root]
+os_volume_uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
+os_image_sha256 = "09751f838c922bc2fcd0f96263691e4e65935b12cc21255aabd0ed82421cc6db"
+systemos_volume_uuid = "43687859-CAD9-420B-B162-FBF59D0D016C"
+systemos_image_sha256 = "f256a51d353572172d90366446f569b75ea23dd31b61453a086154e588c4a97c"
+app_volume_uuid = "F6E84ED8-DAA3-4414-81E8-D96CF0DBFFBA"
+app_image_sha256 = "39d84bfdfb7ed778ee7e9b3340a20b2dbfe4bb4c9c092d47d0f5ffa9931b479e"
 
 [device_tree]
 source = "device:dts/opd2404.dts"
@@ -80,14 +94,21 @@ volume = "UNIXNUPAD"
 size_mib = 256
 loader = "firmware"
 title = "UniXNU macOS OPD2404 (16 KiB bring-up)"
-# The 8 GiB compressor reservation leaves VA for KMEM ranges with the full DDR map.
-kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edge=1", "armcpu-diagnostics=1", "opd2404-page-diag=1", "timebase-hz=19200000", "vm_compression_limit=524288"]
+# The 8 GiB compressor VA reservation leaves VA for KMEM ranges with the full DDR map;
+# kern.compressor_pool_multiplier=4 aligns uncompressed input-page capacity (~25.6 GiB)
+# with macOS desktop multitasking so swap activates instead of premature Jetsam kills.
+kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edge=1", "armcpu-diagnostics=1", "opd2404-page-diag=1", "timebase-hz=24000000", "vm_compression_limit=524288", "kern.compressor_pool_multiplier=4", "vm-swapin-io=1", "vmm-hide=corebrightnessd,Weather"]
 
 [payload.adt]
 chip_id = "6050"
 unique_chip_id = "required"
 owned_memory_size = "0x200000000"
 owned_memory_outside_ranges = 64
+root_match_volume_uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
+
+[adt.chosen.string]
+boot-uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
+apfs-preboot-uuid = "A1F403C5-3F35-493E-9265-223E2549ECF9"
 
 [adt.root.string]
 model = "OPD2404"
@@ -112,7 +133,7 @@ sleep-disabled = 1
 [payload.runtime]
 tool = "scripts/build_pad_boot_runtime.py"
 target = "macos27"
-build = "26C5035r"
+build = "26C62"
 data_seed_tool = "scripts/make-macos-data-seed.py"
 data_gib = 32
 skip_setup = false

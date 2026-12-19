@@ -18,6 +18,16 @@ enum MrMode : uint8_t { kSolo = 0, kParallel = 1, kTimeMx = 2 };
 inline bool isVig(unsigned p) { return p < 4u; }
 inline bool isDma45(unsigned p) { return p == 8u || p == 9u; }
 
+// SM8650 (pineapple) stock FDT qcom,sde-sspp-smart-dma-priority:
+//   VIG0..3 (pipes 0..3) = 7..10, DMA0..5 (pipes 4..9) = 1..6.
+// Under SPLIT_LEFT_RIGHT (src_split), when two pipes share a blend stage
+// inside a split-LM pair (LM0/LM1 or LM2/LM3), hardware requires the left
+// pipe (smaller ox0) to have strictly lower priority than the right pipe.
+inline uint8_t pipePriority(unsigned p) {
+    static constexpr uint8_t kPrio[kNumPipes] = {7, 8, 9, 10, 1, 2, 3, 4, 5, 6};
+    return p < kNumPipes ? kPrio[p] : 255u;
+}
+
 inline uint32_t ssppBase(unsigned p) {
     return p < 4u ? (0x5000u + p * 0x2000u) : (0x25000u + (p - 4u) * 0x2000u);
 }
@@ -183,19 +193,50 @@ inline bool allocate(const bool *active, const Geometry *geom, const Video *vide
         if (unsigned(pick) != s) out.borrowed = true;
     }
 
-    // Pass 2: assign unscaled RGB requirements to local VIG[s] (if free & first on slice) or local DMA[s].
+    // Pass 2: assign unscaled RGB requirements to local VIG[s] or local DMA[s].
+    // Under src_split (allowMr), keep each split-LM pair's blend stage homogeneous
+    // by preferring DMA[s] for overlay stages (>= 6) or when Pass 1 already took
+    // a local VIG on any slice of the same (stage, pair).
+    const uint32_t pass1Used = used;
     uint8_t sliceAssigned = 0u;
     for (unsigned r = 0; r < nReq; ++r) {
-        if (reqs[r].pipe >= 0) { sliceAssigned |= uint8_t(1u << reqs[r].slice); continue; }
+        if (reqs[r].pipe >= 0) sliceAssigned |= uint8_t(1u << reqs[r].slice);
+    }
+    const uint8_t pass1Slices = sliceAssigned;
+    for (unsigned r = 0; r < nReq; ++r) {
+        if (reqs[r].pipe >= 0) continue;
         const unsigned s = reqs[r].slice;
-        if (!(sliceAssigned & (1u << s)) && !(used & (1u << s))) {
-            reqs[r].pipe = int8_t(s);
-            used |= (1u << s);
-            sliceAssigned |= uint8_t(1u << s);
-        } else if (!(used & (1u << (4u + s)))) {
-            reqs[r].pipe = int8_t(4u + s);
-            used |= (1u << (4u + s));
-            sliceAssigned |= uint8_t(1u << s);
+        bool preferDma = allowMr && reqs[r].stage >= 6u;
+        if (!preferDma && allowMr) {
+            const unsigned pair = s / 2u;
+            for (unsigned o = 0; o < nReq; ++o) {
+                if (reqs[o].stage == reqs[r].stage && (reqs[o].slice / 2u) == pair &&
+                    ((pass1Slices & (1u << reqs[o].slice)) || (pass1Used & (1u << reqs[o].slice)))) {
+                    preferDma = true;
+                    break;
+                }
+            }
+        }
+        if (preferDma) {
+            if (!(used & (1u << (4u + s)))) {
+                reqs[r].pipe = int8_t(4u + s);
+                used |= (1u << (4u + s));
+                sliceAssigned |= uint8_t(1u << s);
+            } else if (!(sliceAssigned & (1u << s)) && !(used & (1u << s))) {
+                reqs[r].pipe = int8_t(s);
+                used |= (1u << s);
+                sliceAssigned |= uint8_t(1u << s);
+            }
+        } else {
+            if (!(sliceAssigned & (1u << s)) && !(used & (1u << s))) {
+                reqs[r].pipe = int8_t(s);
+                used |= (1u << s);
+                sliceAssigned |= uint8_t(1u << s);
+            } else if (!(used & (1u << (4u + s)))) {
+                reqs[r].pipe = int8_t(4u + s);
+                used |= (1u << (4u + s));
+                sliceAssigned |= uint8_t(1u << s);
+            }
         }
     }
 
@@ -216,6 +257,27 @@ inline bool allocate(const bool *active, const Geometry *geom, const Video *vide
         }
     }
 
+    // Enforce SM8650 src_split pipe-order invariant across every split-LM pair:
+    // same-stage siblings belong to the same layer (identical needVig), so
+    // swapping inverted left/right pipes is always valid.
+    if (allowMr) {
+        for (unsigned a = 0; a < nReq; ++a) {
+            if (reqs[a].pipe < 0) continue;
+            for (unsigned b = a + 1u; b < nReq; ++b) {
+                if (reqs[b].pipe < 0 || reqs[a].stage != reqs[b].stage ||
+                    (reqs[a].slice / 2u) != (reqs[b].slice / 2u)) continue;
+                const unsigned left = reqs[a].ox0 <= reqs[b].ox0 ? a : b;
+                const unsigned right = left == a ? b : a;
+                if (pipePriority(unsigned(reqs[left].pipe)) > pipePriority(unsigned(reqs[right].pipe))) {
+                    const int8_t tmp = reqs[left].pipe;
+                    reqs[left].pipe = reqs[right].pipe;
+                    reqs[right].pipe = tmp;
+                    out.borrowed = true;
+                }
+            }
+        }
+    }
+
     // Pass 4: fold remaining MR-eligible requests into REC1 of an assigned MR-eligible pipe
     // (stock smart-dma-priority prefers DMA0..5 before VIG0..3).
     static constexpr uint8_t kMrOrder[kNumPipes] = {4, 5, 6, 7, 8, 9, 0, 1, 2, 3};
@@ -228,6 +290,17 @@ inline bool allocate(const bool *active, const Geometry *geom, const Video *vide
         for (unsigned pi = 0; pi < kNumPipes && !placed; ++pi) {
             const unsigned p = kMrOrder[pi];
             if (!(used & (1u << p)) || (out.mrPipeMask & (1u << p))) continue;
+            bool orderOk = true;
+            for (unsigned k = 0; k < nReq; ++k) {
+                if (reqs[k].pipe < 0 || reqs[k].stage != reqs[r].stage ||
+                    (reqs[k].slice / 2u) != (reqs[r].slice / 2u) || unsigned(reqs[k].pipe) == p) continue;
+                const uint8_t pr = pipePriority(p), pk = pipePriority(unsigned(reqs[k].pipe));
+                if ((reqs[r].ox0 < reqs[k].ox0 && pr >= pk) || (reqs[k].ox0 < reqs[r].ox0 && pk >= pr)) {
+                    orderOk = false;
+                    break;
+                }
+            }
+            if (!orderOk) continue;
             // Find the single REC0 request currently owning pipe p.
             for (unsigned h = 0; h < nReq; ++h) {
                 if (reqs[h].pipe != int8_t(p) || reqs[h].rect != 0u) continue;
@@ -247,6 +320,19 @@ inline bool allocate(const bool *active, const Geometry *geom, const Video *vide
             }
         }
         if (!placed) return false;
+    }
+
+    if (allowMr) {
+        for (unsigned a = 0; a < nReq; ++a) {
+            for (unsigned b = a + 1u; b < nReq; ++b) {
+                if (reqs[a].stage != reqs[b].stage || (reqs[a].slice / 2u) != (reqs[b].slice / 2u) ||
+                    reqs[a].pipe == reqs[b].pipe) continue;
+                const unsigned left = reqs[a].ox0 <= reqs[b].ox0 ? a : b;
+                const unsigned right = left == a ? b : a;
+                if (pipePriority(unsigned(reqs[left].pipe)) >= pipePriority(unsigned(reqs[right].pipe)))
+                    return false;
+            }
+        }
     }
 
     out.pipeMask = used;

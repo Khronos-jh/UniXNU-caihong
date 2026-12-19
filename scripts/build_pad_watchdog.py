@@ -31,8 +31,13 @@ def main():
 
     output = TREE / "build/opd2404-watchdog"
     output.mkdir(parents=True, exist_ok=True)
-    cache = (DEVICE / "out/build/ipsw/26C5035r/kernelcache.decompressed").read_bytes()
-    if sha(cache) != "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9":
+    build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+    pinned_kc = {
+        "26C5035r": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
+        "26C62": "7e467fe71f477b9ccdb9aa6381f0531cf604d407d7df9cbdf69d4e95937b109e",
+    }.get(build)
+    cache = (DEVICE / f"out/build/ipsw/{build}/kernelcache.decompressed").read_bytes()
+    if not pinned_kc or sha(cache) != pinned_kc:
         raise SystemExit("IOWatchdog ABI requires the pinned macOS collection")
     root = Image(cache)
     image = Image(cache, root.entries["com.apple.driver.AppleARMWatchdogTimer"][1])

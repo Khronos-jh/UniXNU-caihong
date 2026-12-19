@@ -904,7 +904,9 @@ pad_sgi_probe SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_hw, OID_AUTO, opd2404_sgi_probe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, pad_sgi_probe, "A", "OPD2404 GICv3 hardware SGI1R probe and live IPI fastpath");
 
-extern uint64_t opd2404_clutch_ageout_stats[3] __attribute__((weak_import));
+uint64_t opd2404_clutch_ageout_stats[3];
+void sheng_sched_note_gpu_client_thread(void);
+void sheng_sched_note_gpu_client_thread(void) {}
 extern uint64_t opd2404_conn_tg_count __attribute__((weak_import));
 extern char opd2404_conn_tg_names[256] __attribute__((weak_import));
 extern uint32_t opd2404_display_cadence[11] __attribute__((weak_import));

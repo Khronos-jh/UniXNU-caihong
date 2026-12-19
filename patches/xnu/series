@@ -33,3 +33,6 @@ opd2404-workloop-active-eventsource.patch
 opd2404-pm-quiesce-restart.patch
 opd2404-ccidx-cache-info.patch
 opd2404-macos-library-validation.patch
+opd2404-music-bridge-inject.patch
+opd2404-launch-constraint-26c62.patch
+opd2404-necp-signing-id.patch

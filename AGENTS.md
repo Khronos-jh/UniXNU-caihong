@@ -131,8 +131,18 @@ clusters warm during `uiDeadlineBoost` — Metal changes merged upstream in
 `UniXNU/NativeMetal` PR #75; `v424` fix rare `WindowServer` GPU VM permanent-poison
 desktop freeze caused by transient `ArmSmmu4KStateMismatch` in `NativeAdrenoVm::observeCheap()`
 during concurrent `CP_SMMU_TABLE_UPDATE` via bounded retry in `ArmSmmu4KObserveOwnedContext`
-& `NativeAdrenoVm::observe*` plus `SmmuTransient*`/`MapFail1*` telemetry).
-The next build MUST be `v425`.
+& `NativeAdrenoVm::observe*` plus `SmmuTransient*`/`MapFail1*` telemetry; `v425`..`v465`
+shared `NativeMetal` migration, `26C62` ABI + CoreFP/MusicBridge/audio/backlight updates, and
+upstream `NativeMetal` PR #76/#78/#79/#80 Batch 1+2 sync; `v466`..`v468` full upstream XNU
+kernel sync (25 upstream XNU patches including dev-overhead strip, 64-bit `outside_memory`,
+`commpage` hardware crypto, `SSBS`, `pipe2`, `vmm-hide`, `bindfs` stable FSID/LS cache,
+`ArmSmmu4K` PR #6 2 MiB L2 + 64 KiB contiguous L3 PTEs, `Adreno740` PR #39 with local LLCC
+MAIR `0xFFF4` & hangcheck, `GopFramebuffer` `protectionBits=0` slot 367 + `vc_progress_set`,
+`AppleKeyStoreState` PR #4 selector 31 DER config, and `PadDpuScanout.inc` companion pitch
+relaxation — full 6-item acceptance passed in `out/v468-verify/`); `v469` upstream `NativeMetal`
+PR #82 (`cdd8369` Hunks 2-12 + `skipCopyVal` fix, `CDHash 8f6fddf5...`, full 6-item acceptance
++ `PadDisplayBench scaled` `119.66 Hz` `errors=0` passed in `out/v469-verify/`)).
+The next build MUST be `v470`.
 
 ## Git / GitHub policy
 

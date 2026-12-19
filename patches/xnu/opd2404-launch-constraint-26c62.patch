@@ -1,0 +1,89 @@
+Export the three Darwin 27.3 (26C62) launch_constraint_data accessors required
+by 26C62 AppleMobileFileIntegrity and populate the matching fields in
+mac_proc_check_launch_constraints():
+  - launch_constraint_data_get_is_exec (offset +1)
+  - launch_constraint_data_get_caller_is_platform_binary (offset +2)
+  - launch_constraint_data_get_caller_is_xpc_launcher (offset +3)
+
+--- a/osfmk/kern/cs_blobs.h
++++ b/osfmk/kern/cs_blobs.h
+@@ -311,6 +311,9 @@ __enum_decl(cs_launch_type_t, uint8_t, {
+ 
+ struct launch_constraint_data {
+ 	cs_launch_type_t launch_type;
++	uint8_t is_exec;
++	uint8_t caller_is_platform_binary;
++	uint8_t caller_is_xpc_launcher;
+ };
+ typedef struct launch_constraint_data* launch_constraint_data_t;
+ 
+--- a/bsd/sys/codesign.h
++++ b/bsd/sys/codesign.h
+@@ -104,6 +104,9 @@ int     cs_entitlements_dictionary_copy(struct proc *, void **);
+ int     cs_restricted(struct proc *);
+ uint8_t *__counted_by_or_null(CS_CDHASH_LEN) cs_get_cdhash(struct proc *);
+ cs_launch_type_t launch_constraint_data_get_launch_type(launch_constraint_data_t lcd);
++uint8_t launch_constraint_data_get_is_exec(launch_constraint_data_t lcd);
++uint8_t launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd);
++uint8_t launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd);
+ 
+ struct cs_blob * csproc_get_blob(struct proc *);
+ struct cs_blob * csvnode_get_blob(struct vnode *, off_t);
+--- a/bsd/kern/kern_cs.c
++++ b/bsd/kern/kern_cs.c
+@@ -1987,3 +1987,21 @@ launch_constraint_data_get_launch_type(launch_constraint_data_t lcd)
+ {
+ 	return lcd->launch_type;
+ }
++
++uint8_t
++launch_constraint_data_get_is_exec(launch_constraint_data_t lcd)
++{
++	return (uint8_t)(lcd->is_exec & 1u);
++}
++
++uint8_t
++launch_constraint_data_get_caller_is_platform_binary(launch_constraint_data_t lcd)
++{
++	return (uint8_t)(lcd->caller_is_platform_binary & 1u);
++}
++
++uint8_t
++launch_constraint_data_get_caller_is_xpc_launcher(launch_constraint_data_t lcd)
++{
++	return (uint8_t)(lcd->caller_is_xpc_launcher & 1u);
++}
+--- a/config/Private.exports
++++ b/config/Private.exports
+@@ -1470,5 +1470,8 @@ __ZN9os_detail19GetOSValueObjectKTVEv
+ _gIOTrackingLeakScanCallback
+ _launch_constraint_data_get_launch_type
++_launch_constraint_data_get_is_exec
++_launch_constraint_data_get_caller_is_platform_binary
++_launch_constraint_data_get_caller_is_xpc_launcher
+ 
+ __ZNK8OSNumber10floatValueEv
+ __ZN8OSNumber9withFloatEf
+--- a/security/mac_process.c
++++ b/security/mac_process.c
+@@ -73,6 +73,7 @@
+ #include <sys/proc_internal.h>
+ #include <sys/kauth.h>
+ #include <sys/imgact.h>
++#include <sys/codesign.h>
+ #include <sys/reason.h>
+ #include <sys/vnode_internal.h>
+ #include <mach/mach_types.h>
+@@ -957,7 +958,11 @@ mac_proc_check_launch_constraints(proc_t curp, struct image_params *imgp, os_rea
+ 		size_t spawnattrlen = 0;
+ 		void *spawnattr = exec_spawnattr_getmacpolicyinfo(&imgp->ip_px_smpx, mpc->mpc_name, &spawnattrlen);
+ 		struct _posix_spawnattr *psa = (struct _posix_spawnattr *) imgp->ip_px_sa;
++		proc_t caller = current_proc();
+ 		struct launch_constraint_data lcd;
+ 		lcd.launch_type = CS_LAUNCH_TYPE_NONE;
++		lcd.is_exec = ((imgp->ip_flags & IMGPF_SPAWN) == 0);
++		lcd.caller_is_platform_binary = (caller != NULL && csproc_get_platform_binary(caller) != 0);
++		lcd.caller_is_xpc_launcher = (caller != NULL && proc_getpid(caller) == 1);
+ 
+ 		/* Check to see if psa_launch_type was initalized */
+ 		if (psa != (struct _posix_spawnattr*)NULL) {
