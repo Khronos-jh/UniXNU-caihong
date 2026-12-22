@@ -432,6 +432,42 @@ extern "C" bool opd2404_is_dpu_scanout_surface(uint64_t physical)
     return false;
 }
 
+extern "C" bool opd2404_dpu_ubwc_ready(void) __attribute__((weak_import));
+
+// Strong overrides for upstream NativeAdrenoUserClient.cpp weak UBWC/DPUQ hooks.
+extern "C" bool native_adreno_dpu_ubwc_ready(void)
+{
+    return opd2404_dpu_ubwc_ready && opd2404_dpu_ubwc_ready();
+}
+
+extern "C" bool native_adreno_is_dpu_scanout_surface(uint64_t first_pa)
+{
+    return opd2404_is_dpu_scanout_surface(first_pa);
+}
+
+extern "C" bool native_adreno_note_ubwc_surface(uint64_t first_pa, uint32_t bytes,
+                                                uint32_t m0, uint32_t m1, uint32_t m2)
+{
+    return opd2404_note_ubwc_surface(first_pa, bytes, m0, m1, m2);
+}
+
+extern "C" bool native_adreno_note_ubwc_companion(uint64_t anchor_pa, void *companion_desc,
+                                                  uint32_t bytes, uint32_t m0, uint32_t m1, uint32_t m2)
+{
+    return opd2404_note_ubwc_companion(anchor_pa, static_cast<IOMemoryDescriptor *>(companion_desc),
+                                       bytes, m0, m1, m2);
+}
+
+extern "C" void native_adreno_clear_ubwc_surface(uint64_t first_pa)
+{
+    opd2404_clear_ubwc_surface(first_pa);
+}
+
+extern "C" void native_adreno_clear_ubwc_by_companion(void *companion_desc)
+{
+    opd2404_clear_ubwc_by_companion(static_cast<IOMemoryDescriptor *>(companion_desc));
+}
+
 IOReturn padMaintainGpuRanges(const NativeAdrenoPhysicalSpan *spans, size_t count, size_t offset,
                               size_t bytes, NativeAdrenoCacheOperation op, bool submitRead)
 {

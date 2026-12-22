@@ -56,12 +56,86 @@ if direct_ufs:
     root_commands = ufs_source / "RootCommands.h"
     commands_source = root_commands.read_text()
     commands_changes = {
+        "struct HardwareTransferPort {":
+            'extern "C" bool padMcqActive (void);\n'
+            'extern "C" bool padMcqSlotBusy (unsigned slotIdx);\n'
+            'extern "C" uint32_t padMcqSlotOcs (unsigned slotIdx);\n'
+            'extern "C" uint32_t padMcqPollSlot (unsigned slotIdx);\n'
+            'extern "C" void padMcqSubmit (unsigned slotIdx, const uint32_t words[8]);\n'
+            'extern "C" void padIceApplyUtrd (unsigned slotIdx, uint32_t words[8]);\n'
+            "struct HardwareTransferPort {",
+        "  uint32_t doorbell () { seen = hostCompletionCount (slot.index); return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }":
+            '  uint32_t doorbell () { seen = hostCompletionCount (slot.index); return padMcqActive () ? padMcqPollSlot (slot.index) : ((read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U); }',
+        "  uint32_t completedOcs () {\n"
+        "    if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);\n"
+        "    return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;\n"
+        "  }":
+            "  uint32_t completedOcs () {\n"
+            "    if (padMcqActive ()) return padMcqSlotOcs (slot.index);\n"
+            "    if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);\n"
+            "    return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;\n"
+            "  }",
         "static IOReturn hostIssue (":
             "static const int kUfsExternalCacheTag = 0;\n"
             "static const void *const kUfsExternalCache = &kUfsExternalCacheTag;\n"
             "static IOReturn hostIssue (",
+        "  if (read32 (gHost.hc, 0x58) & slot.bit) {\n"
+        "    gHost.poisoned = true;\n"
+        "    gHost.ready = false;\n"
+        "    return recordTransport (kIOReturnBusy, *ocs);\n"
+        "  }":
+            "  if (padMcqActive () ? padMcqSlotBusy (slot.index) : ((read32 (gHost.hc, 0x58) & slot.bit) != 0U)) {\n"
+            "    gHost.poisoned = true;\n"
+            "    gHost.ready = false;\n"
+            "    return recordTransport (kIOReturnBusy, *ocs);\n"
+            "  }",
+        "  uint8_t *utrd = slot.utrd;\n"
+        "  uint64_t ucdPhys = slot.ucdPhys;\n"
+        "  uint32_t *words = reinterpret_cast<uint32_t *> (utrd);\n"
+        "  for (unsigned index = 0; index < 8; index++) {\n"
+        "    words[index] = 0;\n"
+        "  }\n"
+        "  // I (bit 24): the completion sets IS.UTRCS and raises the interrupt (UFSHCI UTRD dword 0; Linux ufshcd UTP_REQ_DESC_INT_CMD).\n"
+        "  words[0] = 0x10000000U | (direction << 25) | (hostInterruptMode () ? 1U << 24 : 0U);\n"
+        "  words[2] = 0x0fU;\n"
+        "  words[4] = static_cast<uint32_t> (ucdPhys);\n"
+        "  words[5] = static_cast<uint32_t> (ucdPhys >> 32);\n"
+        "  words[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);\n"
+        "  const unsigned entries = dataBytes ? (prds ? prds : 1U) : 0U;\n"
+        "  words[7] = entries | ((kPrdtOffset >> 2) << 16);":
+            "  uint64_t ucdPhys = slot.ucdPhys;\n"
+            "  uint32_t w[8] = {};\n"
+            "  // I (bit 24): the completion sets IS.UTRCS / CQIS and raises the interrupt.\n"
+            "  w[0] = 0x10000000U | (direction << 25) | (hostInterruptMode () ? 1U << 24 : 0U);\n"
+            "  w[2] = 0x0fU;\n"
+            "  w[4] = static_cast<uint32_t> (ucdPhys);\n"
+            "  w[5] = static_cast<uint32_t> (ucdPhys >> 32);\n"
+            "  w[6] = (512U >> 2) | ((kRspOffset >> 2) << 16);\n"
+            "  const unsigned entries = dataBytes ? (prds ? prds : 1U) : 0U;\n"
+            "  w[7] = entries | ((kPrdtOffset >> 2) << 16);\n"
+            "  padIceApplyUtrd (slot.index, w);\n"
+            "  if (!padMcqActive ()) {\n"
+            "    uint32_t *words = reinterpret_cast<uint32_t *> (slot.utrd);\n"
+            "    for (unsigned index = 0; index < 8; index++) words[index] = w[index];\n"
+            "  }",
+        "  if (!gListUncached) cacheCivac (slot.utrd, 32);":
+            "  if (!padMcqActive () && !gListUncached) cacheCivac (slot.utrd, 32);",
         "  if (dataBytes) cacheCivac (prds ? buffer : slot.data, dataBytes);":
             "  if (dataBytes && buffer != kUfsExternalCache) cacheCivac (prds ? buffer : slot.data, dataBytes);",
+        "  hostWrite (0x58, slot.bit);":
+            "  if (padMcqActive ()) padMcqSubmit (slot.index, w); else hostWrite (0x58, slot.bit);",
+        "  if (read32 (gHost.hc, 0x58) & slot.bit) {\n"
+        "    gHost.poisoned = true;\n"
+        "    gHost.ready = false;\n"
+        "    recordTransport (kIOReturnBusy, 15);\n"
+        "    return false;\n"
+        "  }":
+            "  if (padMcqActive () ? padMcqSlotBusy (slot.index) : ((read32 (gHost.hc, 0x58) & slot.bit) != 0U)) {\n"
+            "    gHost.poisoned = true;\n"
+            "    gHost.ready = false;\n"
+            "    recordTransport (kIOReturnBusy, 15);\n"
+            "    return false;\n"
+            "  }",
         "  if (dataBytes && direction != 1) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);":
             "  if (dataBytes && direction != 1 && buffer != kUfsExternalCache) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);",
         "status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, 1000000, &scsi, prds ? prd : nullptr, prds, prds ? dst : nullptr);":
@@ -89,6 +163,12 @@ if direct_ufs:
     shutil.copyfile(device / "sources/UniXNU-sheng/package/QcomRpmh.h", ufs_source / "QcomRpmh.h")
     shutil.copyfile(device / "sources/UniXNU-sheng/package/GpuPowerBoard.h", ufs_source / "GpuPowerBoard.h")
     changes = {
+        "#include <IOKit/storage/IOStorageProtocolCharacteristics.h>":
+            "#include <IOKit/storage/IOStorageProtocolCharacteristics.h>\n"
+            "#include <IOKit/storage/IOStorageControllerCharacteristics.h>\n"
+            "#include <libkern/crypto/aesxts.h>\n"
+            '#include "PadQualcommScm.h"\n'
+            'extern "C" bool padUfsIceReady (void);',
         "constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;":
             "constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 20, kDpuSlotBytes = 64U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;\n"
             "static constexpr size_t kDpuL3Base = 3U * 512U;\n"
@@ -260,17 +340,58 @@ if direct_ufs:
             '    setProperty ("IOMaximumSegmentByteCountRead", 256ULL * 1024ULL, 64);\n'
             '    setProperty ("IOMaximumSegmentByteCountWrite", 256ULL * 1024ULL, 64);\n'
             '    setProperty ("IOMinimumSegmentAlignmentByteCount", 4096ULL, 64);\n'
+            "    OSDictionary *features = OSDictionary::withCapacity (2);\n"
+            "    if (features &&\n"
+            "        features->setObject (kIOStorageFeatureUnmap, kOSBooleanTrue) &&\n"
+            "        features->setObject (kIOStorageFeatureForceUnitAccess, kOSBooleanTrue)) {\n"
+            "      setProperty (kIOStorageFeaturesKey, features);\n"
+            "    }\n"
+            "    OSSafeReleaseNULL (features);\n"
+            "    if (padUfsIceReady ()) {\n"
+            "      uint32_t advIce = 0;\n"
+            '      PE_parse_boot_argn ("opd2404-ufs-ice-advertise", &advIce, sizeof (advIce));\n'
+            "      if (advIce) {\n"
+            "        OSDictionary *ctrl = OSDictionary::withCapacity (1);\n"
+            "        OSString *encType = OSString::withCString (kIOPropertyAESXTSKey);\n"
+            "        if (ctrl && encType && ctrl->setObject (kIOPropertyEncryptionTypeKey, encType)) {\n"
+            "          setProperty (kIOPropertyControllerCharacteristicsKey, ctrl);\n"
+            "        }\n"
+            "        OSSafeReleaseNULL (encType);\n"
+            "        OSSafeReleaseNULL (ctrl);\n"
+            "      }\n"
+            "    }\n"
             "  }\n"
             "  online = true;\n  registerService ();",
+        "static void hostInterrupt (void *)\n{":
+            'extern "C" bool padMcqInterrupt (void);\n'
+            'extern "C" bool padUfsAsyncIrqClaim (unsigned slotIdx, uint32_t entryBit);\n'
+            'extern "C" void padUfsAsyncIrqFlushWake (void);\n'
+            "static void hostInterrupt (void *)\n{\n"
+            "  if (padMcqInterrupt ()) return;",
+        "    if (slot < 0) continue;\n"
+        "    uint64_t clear = 0;\n"
+        "    __atomic_compare_exchange_n (&gSlotDoneAt[slot], &clear, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);\n"
+        "    __atomic_add_fetch (&gSlotGen[slot], 1, __ATOMIC_RELEASE);\n"
+        "    thread_wakeup ((event_t) (uintptr_t) &gSlotGen[slot]);\n"
+        "  }":
+            "    if (slot < 0) continue;\n"
+            "    if (padUfsAsyncIrqClaim (static_cast<unsigned> (slot), 1U << entry)) continue;\n"
+            "    uint64_t clear = 0;\n"
+            "    __atomic_compare_exchange_n (&gSlotDoneAt[slot], &clear, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);\n"
+            "    __atomic_add_fetch (&gSlotGen[slot], 1, __ATOMIC_RELEASE);\n"
+            "    thread_wakeup ((event_t) (uintptr_t) &gSlotGen[slot]);\n"
+            "  }\n"
+            "  padUfsAsyncIrqFlushWake ();",
         "  gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * bank);":
             "  gRootDiagnostic.cba2r = read32 (smmu, 0x1800 + 4 * bank);\n"
             "  if (inherited && (smr != plan.smr || s2cr != plan.s2cr ||\n"
             "      !padUfsIdentityContext (cbar, gRootDiagnostic.cba2r, sctlr)))\n"
             '    failure = "firmware UFS stream changed during handoff";',
-        "  uint64_t absolute = 0;": "  bool dataPartition = false;\n  IOReturn dataIo (IOMemoryDescriptor *, UInt64, UInt64, IOStorageCompletion *);\n  uint64_t absolute = 0;",
+        "  uint64_t absolute = 0;": "  bool dataPartition = false;\n  IOReturn dataIo (IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *);\n  uint64_t absolute = 0;",
         "  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size);":
             "  bool configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool data = false);\n"
-            "  bool isDataPartition () const { return dataPartition; }",
+            "  bool isDataPartition () const { return dataPartition; }\n"
+            "  IOReturn doUnmap (IOBlockStorageDeviceExtent *, UInt32, IOStorageUnmapOptions = 0) override;",
         "*value = 512; return kIOReturnSuccess;": "*value = dataPartition ? 4096 : 512; return kIOReturnSuccess;",
         "*value = bytes / 512 - 1;": "*value = bytes / (dataPartition ? 4096 : 512) - 1;",
         'const_cast<char *> ("UFS LUN 0 userdata window, read-only")':
@@ -284,8 +405,12 @@ if direct_ufs:
             "bool NativeUfsBlock::configure (const char *name, uint64_t absoluteOffset, uint64_t size, bool data)",
         "  strlcpy (label, name, sizeof (label));": "  dataPartition = data;\n  strlcpy (label, name, sizeof (label));",
         "  return configureVerification ();": "  return dataPartition || configureVerification ();",
+        "IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,\n"
+        "                                           IOStorageAttributes *, IOStorageCompletion *completion)":
+            "IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 block, UInt64 count,\n"
+            "                                           IOStorageAttributes *attributes, IOStorageCompletion *completion)",
         "  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||":
-            "  if (dataPartition) return dataIo (buffer, block, count, completion);\n  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||",
+            "  if (dataPartition) return dataIo (buffer, block, count, attributes, completion);\n  if (!buffer || !completion || !completion->action || !count || block >= bytes / 512 ||",
         "StoreGeometry gStoreGeometry;": "StoreGeometry gStoreGeometry;\nuint64_t gPadDataFirst, gPadDataLast, gPadBootFirst, gPadBootLast;",
         "  gRootObjects = layout->objects;":
             "  gPadDataFirst = layout->dataFirst;\n  gPadDataLast = layout->dataLast;\n"
@@ -298,7 +423,7 @@ if direct_ufs:
             raise SystemExit(f"Review the changed UFS block adapter at {old}")
         driver_source = driver_source.replace(old, new)
     additions = [device / "package" / name for name in
-                 ("PadDpuWbMap.inc", "DirectUfsData.inc", "PadA750ClockObserve.inc", "PadA750SmmuObserve.inc",
+                 ("PadDpuWbMap.inc", "PadUfsMcq.inc", "PadUfsIce.inc", "DirectUfsData.inc", "PadA750ClockObserve.inc", "PadA750SmmuObserve.inc",
                   "PadA750GmuClocks.inc", "PadA750GmuDma.inc", "PadA750GmuFirmware.inc",
                   "PadA750GpuDma.inc", "PadA750Scm.inc", "PadA750Cp.inc", "PadA750Zap.inc", "PadA750Bo.inc",
                   "PadA750ClientVm.inc", "PadA750Graphics.inc",

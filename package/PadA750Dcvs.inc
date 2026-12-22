@@ -36,6 +36,8 @@ extern "C" volatile uint32_t native_adreno_job_time[8];
 extern volatile int32_t opd2404_thermal_now[8] __attribute__((weak_import));
 extern "C" uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
 extern "C" uint32_t opd2404_direct_latches __attribute__((weak_import));
+extern "C" int opd2404_panel_active_hz __attribute__((weak_import));
+extern "C" void opd2404_display_input_activity(uint32_t sourceMask) __attribute__((weak_import));
 extern "C" volatile uint64_t native_adreno_fence_wake[8];
 extern "C" volatile uint32_t native_adreno_vm_fail[4];
 extern "C" volatile uint32_t opd2404_smmu_observe_diag[15];
@@ -59,6 +61,7 @@ static void padSignalDisplayWait()
 // clocks (<= level 5 / 500 MHz). Zero overhead once GPU is already >= level 6 (578+ MHz).
 static void padNotifyGpuSubmit()
 {
+    if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 2);
     if (!__atomic_load_n(&padA750GraphicsReady, __ATOMIC_RELAXED)) return;
     if (__atomic_load_n(&native_gpu_dcvs[1], __ATOMIC_RELAXED) > 5u) return;
     const uint64_t now = mach_absolute_time();
@@ -104,8 +107,10 @@ static bool padWaitForDisplayDemand(bool eligible, unsigned intervalMs, uint64_t
 
 static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
 {
-    OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(48), OSNoRetain);
+    OSSharedPtr<OSDictionary> sample(OSDictionary::withCapacity(64), OSNoRetain);
     if (!sample) return false;
+    uint32_t pst[26]{};
+    const bool pstValid = native_adreno_preempt_stats(pst);
     const struct { const char *name; uint64_t value; } fields[] = {
         {"DisplayWakeEnabled", uint64_t(__atomic_load_n(&opd2404_gpu_display_wake, __ATOMIC_RELAXED))},
         {"EarlyWakes", __atomic_load_n(&padGovernorEarlyWakes, __ATOMIC_RELAXED)},
@@ -156,7 +161,22 @@ static bool padSerializeGovernor(void *, void *, OSSerialize *serializer)
         {"RbbmLastLevel", __atomic_load_n(&padRbbmLastLevel, __ATOMIC_RELAXED)},
         {"RbbmLastBusyPct", __atomic_load_n(&padRbbmLastBusyPct, __ATOMIC_RELAXED)},
         {"BclState", __atomic_load_n(&padDcvsBcl, __ATOMIC_RELAXED)},
-        {"RbbmActiveSamples", __atomic_load_n(&padRbbmActiveSamples, __ATOMIC_RELAXED)}
+        {"RbbmActiveSamples", __atomic_load_n(&padRbbmActiveSamples, __ATOMIC_RELAXED)},
+        {"PreemptWanted", uint64_t(padA750PreemptWanted ? 1u : 0u)},
+        {"PreemptMode", uint64_t(padA750PreemptMode)},
+        {"PreemptSetupStatus", uint64_t(padA750PreemptSetupStatus)},
+        {"PreemptIrqs", uint64_t(__atomic_load_n(&padA750PreemptIrqs, __ATOMIC_RELAXED))},
+        {"PreemptTriggers", uint64_t(pstValid ? pst[0] : 0u)},
+        {"PreemptCompleted", uint64_t(pstValid ? pst[1] : 0u)},
+        {"PreemptSkipped", uint64_t(pstValid ? pst[2] : 0u)},
+        {"PreemptFaulted", uint64_t(pstValid ? pst[3] : 0u)},
+        {"PreemptDisjointSkips", uint64_t(pstValid ? pst[4] : 0u)},
+        {"PreemptRestoredWptr", uint64_t(pstValid ? pst[5] : 0u)},
+        {"PreemptLastUS", uint64_t(pstValid ? pst[6] : 0u)},
+        {"PreemptLoadedRing", uint64_t(pstValid ? pst[7] : 0u)},
+        {"PreemptInFlight", uint64_t(pstValid ? pst[8] : 0u)},
+        {"PreemptDeadReason", uint64_t(pstValid ? pst[16] : 0u)},
+        {"PreemptRescues", uint64_t(pstValid ? pst[17] : 0u)}
     };
     for (const auto &field : fields) {
         OSSharedPtr<OSNumber> value(OSNumber::withNumber(field.value, 64), OSNoRetain);
@@ -425,7 +445,7 @@ static void padGovernA750()
     uint32_t prevLatches = &opd2404_direct_latches
         ? __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) : 0u;
     uint64_t lastSwapAbs = 0, uiAnimHoldUntil = 0, uiAnimHoldAbs = 0;
-    nanoseconds_to_absolutetime(250000000ull, &uiAnimHoldAbs);
+    nanoseconds_to_absolutetime(400000000ull, &uiAnimHoldAbs);
     unsigned ringIdx = 0;
     uint64_t residency[padTopLevel + 1] = {};
     uint32_t previousCycles = 0;
@@ -648,20 +668,23 @@ static void padGovernA750()
         }
         if (!padReadA750HfiCore(kPadGmuRegGfxPwrClkStatus, curPwrClk))
             __atomic_store_n(&padA750GfxPwrClkStatus, curPwrClk, __ATOMIC_RELAXED);
+        const int activePanelHz = &opd2404_panel_active_hz
+            ? __atomic_load_n(&opd2404_panel_active_hz, __ATOMIC_RELAXED) : 120;
+        const bool highRefreshPanel = activePanelHz >= 90;
         // Active-load IFPC suppression: hold GMU keepalive whenever the GPU is under sustained
         // 3D/compute load or high-rate 120 Hz UI animation to avoid GX power-collapse +
         // AHB fence stalls (200-400 us each), releasing back to full IFPC after 200 ms of low
         // load so loading screens (15-22% busy, <60 Hz) and idle desktop stay cool like Android.
         const bool ifpcWantPause = observed &&
             (avgPct >= 35u || percent >= 50u ||
-             (sumLatches >= 4u && (avgPct >= 6u || percent >= 12u)) ||
-             (now < uiAnimHoldUntil && sumLatches >= 2u) ||
-             (submitWake != 0 && (level <= 2u || avgPct >= 25u || sumLatches >= 2u)));
+             (highRefreshPanel && sumLatches >= 4u && (avgPct >= 6u || percent >= 12u)) ||
+             (highRefreshPanel && now < uiAnimHoldUntil && (sumLatches >= 1u || latchDelta >= 1u)) ||
+             (submitWake != 0 && (level <= 2u || avgPct >= 25u || (highRefreshPanel && sumLatches >= 2u))));
         if (ifpcWantPause) {
             autoIfpcPause = true;
             ifpcIdleNs = 0;
         } else if (autoIfpcPause) {
-            if (!observed || (sumLatches < 4u && !(now < uiAnimHoldUntil && sumLatches >= 2u) &&
+            if (!observed || (sumLatches < 4u && !(now < uiAnimHoldUntil && sumLatches >= 1u) &&
                               avgPct < 22u && percent < 28u)) {
                 ifpcIdleNs += ns;
                 if (ifpcIdleNs >= 200000000ull) {
@@ -754,15 +777,15 @@ static void padGovernA750()
         // Sheet, SmoothScroll) never lose displayBound and sawtooth down to 231-578 MHz.
         const unsigned instantPct = percent > avgPct ? percent : avgPct;
         const bool activeDisplaySwaps = (swapAgeNs <= 300000000ull) && (sumLatches >= 2u || latchDelta >= 1u);
-        const bool highRateAnim = activeDisplaySwaps && (sumLatches >= 4u);
+        const bool highRateAnim = highRefreshPanel && activeDisplaySwaps && (sumLatches >= 4u);
         const bool displayBound = extended && ceiling == padTopLevel && observed &&
             (avgPct >= 3 || percent >= 12 || fenceMissDelta >= 1u || beforeMissDelta >= 1u) &&
             (ageNs <= 300000000ull || activeDisplaySwaps);
         const bool gpuLoadedForBoost = (avgPct >= 42u);
         const bool uiAnimNeedsBoost = highRateAnim && (avgPct >= 6u || percent >= 10u);
         if (displayBound &&
-            (((gpuLoadedForBoost || uiAnimNeedsBoost || activeDisplaySwaps) &&
-              (fenceMissDelta >= 1u || over8Delta >= 1u)) ||
+            (((gpuLoadedForBoost || uiAnimNeedsBoost || (highRefreshPanel && activeDisplaySwaps)) &&
+              (fenceMissDelta >= 1u || (highRefreshPanel && (over8Delta >= 1u || beforeMissDelta >= 1u)))) ||
              (highRateAnim && beforeMissDelta >= 1u && (avgPct >= 6u || percent >= 10u)))) {
             uiAnimHoldUntil = now + uiAnimHoldAbs;
         }
@@ -821,7 +844,8 @@ static void padGovernA750()
                 stepCooldownNs = 0;
             }
             quiet = 0;
-        } else if (displayBound && over8Delta >= 1u && (gpuLoadedForBoost || activeDisplaySwaps) && level < ceiling) {
+        } else if (displayBound && over8Delta >= 1u &&
+                   (gpuLoadedForBoost || (highRefreshPanel && activeDisplaySwaps)) && level < ceiling) {
             // A >8 ms GPU job just completed while display is actively animating or loaded:
             // jump to ceiling (903 MHz) on sustained >8 ms frames or >=62% busy, or 770 MHz (lvl 10)
             // on the first >8 ms 3000x2120 UI animation frame (e.g. Finder Zoom / Mission Control).
@@ -937,7 +961,7 @@ static void padGovernA750()
                             : (((avgPct >= 24u || percent >= 40u) && ceiling >= 3u) ? 3u : lightFloor))));
             const unsigned floorLvl = displayBound ? uiFloor : 1u;
             const uint64_t downHoldNs = displayBound
-                ? (uiAnimBoostActive
+                ? ((uiAnimBoostActive || highRateAnim)
                     ? 180000000ull
                     : ((avgPct < 32u && level >= 6u) ? 60000000ull : ((level >= 7u) ? 180000000ull : 120000000ull)))
                 : 100000000ull;

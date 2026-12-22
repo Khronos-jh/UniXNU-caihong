@@ -28,3 +28,8 @@ upstream-switch-memorystatus-clean-warn.patch
 upstream-macos-locationd-state-deadlock.patch
 upstream-macos-jetsam-swap-policy.patch
 upstream-macos-bt-h4-prestop-pac-guard.patch
+opd2404-armv9-specres-and-pmuv3.patch
+opd2404-cpu-deep-idle.patch
+opd2404-platform-sleep.patch
+upstream-macos-owner-volume-group.patch
+upstream-macos-materialize-library-apple.patch

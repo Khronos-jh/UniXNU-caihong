@@ -85,6 +85,19 @@ if os.environ.get("UNIXNU_PAD_A750_GMU_FIRMWARE") == "1":
     pm4 = upstream / "kits/AdrenoPM4"
     adreno = Path(os.environ.get("UNIXNU_PAD_ADRENO_SOURCE", upstream / "drivers/Adreno740"))
     includes += [out, platform, firmware_kit, pm4, sheng, adreno, device / "package"]
+    # Adreno 750 (gen7_9_0/gen7_9_1) SQE firmware (gen70900_sqe.fw) requires a 4208 KiB
+    # preemption context record (4192 KiB + 16 KiB AQE slice, matching stock OnePlus KGSL
+    # adreno-gpulist.h ctxt_record_size = 4208 * SZ_1K) and 0x15000 bytes for SQE microcode.
+    # Place Ring 1's preemption record at 2 MiB-aligned 0x10600000 so Ring 0 [0x10000000,
+    # 0x1041c000) never overlaps Ring 1 and ArmSmmu4K PR#6 can map both with large blocks.
+    compile_source_view(adreno / "NativeAdrenoGpuContext.h", {
+        "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10000000+0x418000,":
+            "GpuPreemptRecordIova=0x10000000, GpuPreemptRecord1Iova=0x10600000,",
+        "GpuSqeBytes=0x13000,":
+            "GpuSqeBytes=0x15000,",
+        "GpuPreemptRecordBytes=4192*1024,":
+            "GpuPreemptRecordBytes=4208*1024,",
+    })
     smmu_live = compile_source_view(smmu / "ArmSmmu4KLive.c", {
         "++r->l2_blocks_mapped;":
             "++r->l2_blocks_mapped;__atomic_fetch_add(&pad_smmu_large_stats[0],1u,__ATOMIC_RELAXED);",
@@ -248,6 +261,22 @@ void fenceCall(""",
             publish.write_text(publish.read_text() + "\n" + (device / "package/PadDpuFence.inc").read_text())
         user_client = compile_source_view(adreno / "NativeAdrenoUserClient.cpp", {
             **alias_stats,
+            "        native_adreno_import_rw_coherent=on?1u:0u;":
+                "        native_adreno_import_rw_coherent=on;",
+            "        (importRwCoherentAllowed()?NativeAdrenoParamsImportRwCoherent:0u)|\n        NativeAdrenoParamsImportUncachedProbe;":
+                "        // Keep client ExternalIoSurface RW imports on explicit NC-OS + dc cvac/civac\n"
+                "        // maintenance: both WB-IS client IOSurface RW (ImportRwCoherent) and skipping\n"
+                "        // userspace cache maintenance on WCOMB-tagged CA Whippet Drawables\n"
+                "        // (ImportUncachedProbe for non-compositor clients) leave 16px/128B stale\n"
+                "        // stripes in Proxifier tables/logs. Compositor (stats_slot_==0) keeps\n"
+                "        // ImportUncachedProbe for zero-clean scanout, and non-IOSurface\n"
+                "        // ResourceKind::Buffer (newBufferWithBytesNoCopy:) keeps WB-IS.\n"
+                "        ((importRwCoherentAllowed() && native_adreno_import_rw_coherent>=2u)?NativeAdrenoParamsImportRwCoherent:0u)|\n"
+                "        (stats_slot_==0u?NativeAdrenoParamsImportUncachedProbe:0u);",
+            "        if(!importRwCoherentAllowed() || entry->memory.ownerUncached() || request->shareability!=3u)":
+                "        if(!(importRwCoherentAllowed() ||\n"
+                "             padGpuSnoopsRwHostImport(&entry->memory, permissions, request->writeback, request->shareability)) ||\n"
+                "           entry->memory.ownerUncached() || request->shareability!=3u)",
             "const bool coherent=(entry->memory.imported() && native_adreno_io_coherent && !(permissions&2u)) || (!entry->memory.imported() && ownedCoherent());":
                 "const bool wantPrivateNonCoh = !entry->memory.imported() && ownedCoherent() &&\n"
                 "        entry->memory.system() && !entry->memory.writeCombined() &&\n"

@@ -64,6 +64,40 @@ struct PadA750ZapObservation {
     uint32_t issued, completed;
 };
 
+static IOReturn padStartA750PreemptInit()
+{
+#if defined(XNU_PAD_A750_CLIENT_VM) && defined(XNU_PAD_A750_GRAPHICS)
+    if (!padA750PreemptWanted || !padA750CpRing.preemption())
+        return kIOReturnSuccess;
+    // Match stock OnePlus gen7_post_start() / Linux a6xx_preempt_start(): prime SQE's
+    // NON_SECURE_SAVE_ADDR pseudo-register, KMD postamble address, and initial yield
+    // on Ring 0 so the very first switch away from Ring 0 has a valid save target.
+    uint32_t words[13 + 4 + 5]{};
+    const uint64_t rec = padA750CpRing.recordIova();
+    const uint64_t amble = padA750CpRing.fenceIova() + 64u;
+    if (AdrenoPM4Type7(0x56, 12, &words[0]) != AdrenoPM4Success ||
+        AdrenoPM4Type7(0x55, 3, &words[13]) != AdrenoPM4Success ||
+        AdrenoPM4Type7(0x6b, 4, &words[17]) != AdrenoPM4Success)
+        return kIOReturnBadArgument;
+    // CP_SET_PSEUDO_REG (SMMU_INFO=0, NON_SECURE_SAVE=rec, NON_PRIV_SAVE=0, COUNTER=0)
+    words[1] = 0u; words[2] = 0u; words[3] = 0u;
+    words[4] = 1u; words[5] = static_cast<uint32_t>(rec); words[6] = static_cast<uint32_t>(rec >> 32);
+    words[7] = 3u; words[8] = 0u; words[9] = 0u;
+    words[10] = 4u; words[11] = 0u; words[12] = 0u;
+    // CP_SET_AMBLE (KMD postamble at fence_iova + 64, 11 dwords, type 3)
+    words[14] = static_cast<uint32_t>(amble);
+    words[15] = static_cast<uint32_t>(amble >> 32);
+    words[16] = 11u | (3u << 20);
+    // CP_CONTEXT_SWITCH_YIELD (0, 0, 1, 0)
+    words[18] = 0u; words[19] = 0u; words[20] = 1u; words[21] = 0u;
+    if (padA750CpRing.submitUnfenced(words, sizeof(words) / sizeof(words[0])))
+        return kIOReturnIOError;
+    return padA750CpRing.idle(&padA750RingClock, 20000);
+#else
+    return kIOReturnSuccess;
+#endif
+}
+
 static IOReturn padLoadA750Zap(PadA750ZapObservation &seen)
 {
     if (__atomic_load_n(&padA750SmmuGlobalFault, __ATOMIC_ACQUIRE) ||
@@ -129,6 +163,8 @@ static IOReturn padLoadA750Zap(PadA750ZapObservation &seen)
         return kIOReturnIOError;
     if (padA750CpRing.wait(seen.issued, &padA750RingClock, 20000, &seen.completed) != NativeAdrenoRingFenceComplete)
         return kIOReturnTimeout;
+    if (const IOReturn preemptInit = padStartA750PreemptInit())
+        return preemptInit;
     seen.phase = 7;
     return kIOReturnSuccess;
 }

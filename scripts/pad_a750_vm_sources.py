@@ -5,27 +5,12 @@ def native_vm_sources(adreno, compile_view):
     page_header = '#include "PadA750NativePage.h"\n'
     smmu_memory = adreno / "NativeAdrenoSmmuMemory.cpp"
     context = compile_view(adreno / "NativeAdrenoGpuContext.cpp", {
-        "#include \"AdrenoPM4.h\"":
-            '#include "AdrenoPM4.h"\n\n'
-            "// Slots 0..4: kernel SQE/ring/memptrs/pwrup/scratch. Upstream PR #39 maps its own\n"
-            "// 64 KiB read-only zero_page_ at VA 0x0..0xFFFF (null-CBV soft-fault parity).\n"
-            "static constexpr unsigned kPadGpuKernelBufferCount = 5;",
-        "static const uint64_t kIovas[GpuBufferCount]={GpuSqeIova,GpuRingIova,GpuMemptrsIova,GpuPwrupIova,GpuScratchIova,\n"
-        "    GpuPreemptRecordIova,GpuPreemptRecord1Iova,GpuPreemptSmmuIova,GpuPreemptSmmu1Iova,GpuRing1Iova,GpuMemptrs1Iova};":
-            "static const uint64_t kIovas[kPadGpuKernelBufferCount] =\n"
-            "    {GpuSqeIova, GpuRingIova, GpuMemptrsIova, GpuPwrupIova, GpuScratchIova};",
-        "static const size_t kBytes[GpuBufferCount]={GpuSqeBytes,GpuRingBytes,GpuPageBytes,GpuPageBytes,GpuPageBytes,\n"
-        "    GpuPreemptRecordBytes,GpuPreemptRecordBytes,GpuPageBytes,GpuPageBytes,GpuRingBytes,GpuPageBytes};":
-            "static const size_t kBytes[kPadGpuKernelBufferCount] =\n"
-            "    {0x15000, GpuRingBytes, GpuPageBytes, GpuPageBytes, GpuPageBytes};",
         "input_bits_=NativeAdrenoSmmuInputBits(report->id2);":
             "input_bits_ = NativeAdrenoSmmuInputBits(report->id2);\n"
             "        if (input_bits_ > 39) input_bits_ = 39;",
-        "unsigned i=0;!status && i<GpuBufferCount;++i":
-            ("unsigned i = 0; !status && i < kPadGpuKernelBufferCount; ++i", 3),
         "if(!status)status=buffers_[i].declareSynchronized();":
             "if (!status) status = buffers_[i].declareSynchronized();\n"
-            "        if (!status && i > 0 && i < 5) status = buffers_[i].makeWriteCombined();",
+            "        if (!status && i > 0) status = buffers_[i].makeWriteCombined();",
         "status=vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&handles_[i]);":
             "status = vm_.map(&buffers_[i], 0, kIovas[i], i == 0 ? 5u : 3u, 0, 2, &handles_[i]);",
         "status=p->vm_.map(&buffers_[i],0,kIovas[i],i?3u:5u,0,2,&p->handles_[i]);":
@@ -42,8 +27,6 @@ def native_vm_sources(adreno, compile_view):
             "                ArmSmmu4KInvalidateAllOwnedContext(io, bank, smmu_.configHandle(), 1000, &invalidated))\n"
             "                status = kIOReturnIOError;\n"
             "        }",
-        "for(unsigned i=0;i<GpuBufferCount;++i) {":
-            "for (unsigned i = 0; i < kPadGpuKernelBufferCount; ++i) {",
     }, "")
     vm_src = adreno / "NativeAdrenoVm.cpp"
     vm_text = vm_src.read_text()

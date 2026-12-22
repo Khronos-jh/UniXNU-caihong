@@ -1,0 +1,825 @@
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -54,7 +54,7 @@
+ #  LIBKERN_DEV =    [ LIBKERN_BASE ]
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
+ 
+-#  CPU_COUNTERS_BASE = [ ]
++#  CPU_COUNTERS_BASE = [ config_cpu_counters config_pervasive_cpi ]
+ #  PERF_EXTRAS_BASE = [ ]
+ #  PERF_EXTRAS_DEV = [ kdp_interactive_debugging config_kdp_coredump_encryption ]
+ #  PERF_EXTRAS_DEBUG = [ kdp_interactive_debugging config_kdp_coredump_encryption ]
+--- a/osfmk/arm64/cpc_arm64.c
++++ b/osfmk/arm64/cpc_arm64.c
+@@ -44,6 +44,536 @@
+ bool cpc_cpmu_supported = true;
+ #endif
+ 
++#if HAS_ARM_PMUV3
++
++#define PMUV3_PMCR_E         (1ULL << 0)
++#define PMUV3_PMCR_LC        (1ULL << 6)
++#define PMUV3_PMCR_LP        (1ULL << 7)
++#define PMUV3_PMCR_ENABLE    (PMUV3_PMCR_E | PMUV3_PMCR_LC | PMUV3_PMCR_LP)
++#define PMUV3_PMCR_DISABLE   (PMUV3_PMCR_LC | PMUV3_PMCR_LP)
++
++#define PMUV3_EVT_INST_RETIRED  (0x0008u)
++#define PMUV3_TYPER_P           (1u << 31) /* exclude EL1 */
++#define PMUV3_TYPER_U           (1u << 30) /* exclude EL0 */
++#define PMUV3_ALL_MASK          ((1ULL << 31) | ((1ULL << (CPMU_PMC_COUNT - 1)) - 1ULL))
++#define PMUV3_FIXED_MASK        ((1ULL << 31) | 1ULL)
++
++static inline uint64_t
++_pmuv3_slot_bit(cpc_slot_t slot)
++{
++	return slot == 0 ? (1ULL << 31) : (1ULL << (slot - 1));
++}
++
++static inline uint64_t
++_pmuv3_read_slot(cpc_slot_t slot)
++{
++	switch (slot) {
++	case 0: return __builtin_arm_rsr64("PMCCNTR_EL0");
++	case 1: return __builtin_arm_rsr64("PMEVCNTR0_EL0");
++	case 2: return __builtin_arm_rsr64("PMEVCNTR1_EL0");
++	case 3: return __builtin_arm_rsr64("PMEVCNTR2_EL0");
++	case 4: return __builtin_arm_rsr64("PMEVCNTR3_EL0");
++	case 5: return __builtin_arm_rsr64("PMEVCNTR4_EL0");
++	case 6: return __builtin_arm_rsr64("PMEVCNTR5_EL0");
++	default: return 0;
++	}
++}
++
++static inline void
++_pmuv3_write_slot(cpc_slot_t slot, uint64_t value)
++{
++	switch (slot) {
++	case 0: __builtin_arm_wsr64("PMCCNTR_EL0", value); break;
++	case 1: __builtin_arm_wsr64("PMEVCNTR0_EL0", value); break;
++	case 2: __builtin_arm_wsr64("PMEVCNTR1_EL0", value); break;
++	case 3: __builtin_arm_wsr64("PMEVCNTR2_EL0", value); break;
++	case 4: __builtin_arm_wsr64("PMEVCNTR3_EL0", value); break;
++	case 5: __builtin_arm_wsr64("PMEVCNTR4_EL0", value); break;
++	case 6: __builtin_arm_wsr64("PMEVCNTR5_EL0", value); break;
++	default: break;
++	}
++}
++
++static inline void
++_pmuv3_write_typer(unsigned int idx, uint32_t value)
++{
++	switch (idx) {
++	case 0: __builtin_arm_wsr64("PMEVTYPER0_EL0", value); break;
++	case 1: __builtin_arm_wsr64("PMEVTYPER1_EL0", value); break;
++	case 2: __builtin_arm_wsr64("PMEVTYPER2_EL0", value); break;
++	case 3: __builtin_arm_wsr64("PMEVTYPER3_EL0", value); break;
++	case 4: __builtin_arm_wsr64("PMEVTYPER4_EL0", value); break;
++	case 5: __builtin_arm_wsr64("PMEVTYPER5_EL0", value); break;
++	default: break;
++	}
++}
++
++static inline uint32_t
++_pmuv3_read_typer(unsigned int idx)
++{
++	switch (idx) {
++	case 0: return (uint32_t)__builtin_arm_rsr64("PMEVTYPER0_EL0");
++	case 1: return (uint32_t)__builtin_arm_rsr64("PMEVTYPER1_EL0");
++	case 2: return (uint32_t)__builtin_arm_rsr64("PMEVTYPER2_EL0");
++	case 3: return (uint32_t)__builtin_arm_rsr64("PMEVTYPER3_EL0");
++	case 4: return (uint32_t)__builtin_arm_rsr64("PMEVTYPER4_EL0");
++	case 5: return (uint32_t)__builtin_arm_rsr64("PMEVTYPER5_EL0");
++	default: return 0;
++	}
++}
++
++static inline void
++_pmuv3_control_disable(void)
++{
++	__builtin_arm_wsr64("PMCR_EL0", PMUV3_PMCR_DISABLE);
++	__builtin_arm_isb(ISB_SY);
++}
++
++static inline void
++_pmuv3_control_enable(void)
++{
++	__builtin_arm_wsr64("PMCR_EL0", PMUV3_PMCR_ENABLE);
++	__builtin_arm_isb(ISB_SY);
++}
++
++cpc_counter_t
++cpc_cpmu_counters(void)
++{
++	struct cpc_cpu *cpu = &getCpuDatap()->cpu_cpc;
++	return cpu->ccp_cpmu_counters;
++}
++
++cpc_deadlines_t
++cpc_cpmu_deadlines(void)
++{
++	struct cpc_cpu *cpu = &getCpuDatap()->cpu_cpc;
++	return cpu->ccp_cpmu_deadlines;
++}
++
++cpc_counter_t
++cpc_hw_counter(cpc_hw_t hw, unsigned int id, cpc_slot_t slot, cpc_deadlines_t *deadlines_out)
++{
++	switch (hw) {
++	case CPC_HW_CPMU:;
++		struct cpc_cpu *cpu = &cpu_datap(id)->cpu_cpc;
++		*deadlines_out = &cpu->ccp_cpmu_deadlines[slot];
++		return &cpu->ccp_cpmu_counters[slot];
++	case CPC_HW_UPMU:
++		return NULL;
++	default:
++		panic("%s: unknown HW %d", __func__, hw);
++	}
++}
++
++unsigned int
++cpc_hw_unit_count(cpc_hw_t hw)
++{
++	switch (hw) {
++	case CPC_HW_CPMU:
++		return ml_get_cpu_count();
++	case CPC_HW_UPMU:
++		return 0;
++	default:
++		panic("%s: unknown HW %d", __func__, hw);
++	}
++}
++
++void
++cpc_counter_set_value(cpc_counter_t counter, cpc_slot_t slot, uint64_t value)
++{
++	counter->cctr_prev_value = value;
++	_pmuv3_write_slot(slot, value);
++}
++
++void
++cpc_counters_resync(cpc_hw_t __assert_only hw, unsigned int __unused unit_id, cpc_counter_t counters)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	for (unsigned int i = 0; i < CPMU_PMC_COUNT; i++) {
++		cpc_counter_set_value(&counters[i], i, counters[i].cctr_prev_value);
++	}
++}
++
++uint64_t
++cpc_cpmu_counter_update(cpc_counter_t counter, cpc_slot_t slot)
++{
++	uint64_t value = _pmuv3_read_slot(slot);
++	cpc_counter_update(counter, value);
++	return counter->cctr_sum;
++}
++
++void
++cpc_hw_update(cpc_hw_t __assert_only hw)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	__builtin_arm_isb(ISB_SY);
++	uint64_t raw_counts[CPMU_PMC_COUNT] = {
++		[0] = __builtin_arm_rsr64("PMCCNTR_EL0"),
++		[1] = __builtin_arm_rsr64("PMEVCNTR0_EL0"),
++		[2] = __builtin_arm_rsr64("PMEVCNTR1_EL0"),
++		[3] = __builtin_arm_rsr64("PMEVCNTR2_EL0"),
++		[4] = __builtin_arm_rsr64("PMEVCNTR3_EL0"),
++		[5] = __builtin_arm_rsr64("PMEVCNTR4_EL0"),
++		[6] = __builtin_arm_rsr64("PMEVCNTR5_EL0"),
++	};
++	cpc_counter_t counters = cpc_cpmu_counters();
++	for (unsigned int i = 0; i < CPMU_PMC_COUNT; i++) {
++		cpc_counter_update(&counters[i], raw_counts[i]);
++	}
++}
++
++uint64_t
++cpc_cycles(void)
++{
++	uint64_t cur_cycles = __builtin_arm_rsr64("PMCCNTR_EL0");
++	cpc_counter_t counters = cpc_cpmu_counters();
++	cpc_counter_update(&counters[0], cur_cycles);
++	return counters[0].cctr_sum;
++}
++
++uint64_t
++cpc_instrs(void)
++{
++	uint64_t cur_instrs = __builtin_arm_rsr64("PMEVCNTR0_EL0");
++	cpc_counter_t counters = cpc_cpmu_counters();
++	cpc_counter_update(&counters[1], cur_instrs);
++	return counters[1].cctr_sum;
++}
++
++struct cpc_cycles_instrs
++cpc_cycles_instrs(void)
++{
++	__builtin_arm_isb(ISB_SY);
++	return cpc_cycles_instrs_spec();
++}
++
++struct cpc_cycles_instrs
++cpc_cycles_instrs_spec(void)
++{
++	uint64_t cur_cycles = __builtin_arm_rsr64("PMCCNTR_EL0");
++	uint64_t cur_instrs = __builtin_arm_rsr64("PMEVCNTR0_EL0");
++	cpc_counter_t counters = cpc_cpmu_counters();
++	cpc_counter_update(&counters[0], cur_cycles);
++	cpc_counter_update(&counters[1], cur_instrs);
++	return (struct cpc_cycles_instrs){
++		.cycles = counters[0].cctr_sum,
++		.instrs = counters[1].cctr_sum,
++	};
++}
++
++struct cpc_cycles_instrs
++cpc_cycles_instrs_raw_approx(void)
++{
++	cpc_counter_t counters = cpc_cpmu_counters();
++	return (struct cpc_cycles_instrs){
++		.cycles = counters[0].cctr_prev_value,
++		.instrs = counters[1].cctr_prev_value,
++	};
++}
++
++uint64_t
++cpc_hw_pmi_count(cpc_hw_t __assert_only hw)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	const ml_topology_info_t *topology_info = ml_get_topology_info();
++	uint64_t npmis = 0;
++	for (unsigned int i = 0; i < topology_info->num_cpus; i++) {
++		cpu_data_t *cpu = (cpu_data_t *)CpuDataEntries[topology_info->cpus[i].cpu_id].cpu_data_vaddr;
++		npmis += cpu->cpu_cpc.ccp_cpmu_pmi_count;
++	}
++	return npmis;
++}
++
++const union cpc_machine_regs cpc_machine_regs_init = {
++	.cmr_cpmu = {
++		.cacr_pmcnten = PMUV3_FIXED_MASK,
++		.cacr_pmintenset = PMUV3_FIXED_MASK,
++		.cacr_pmevtyper = { [0] = PMUV3_EVT_INST_RETIRED },
++		.cacr_has_events = true,
++	},
++};
++
++const union cpc_machine_regs cpc_machine_regs_base = {
++	.cmr_cpmu = {
++		.cacr_pmcnten = PMUV3_FIXED_MASK,
++		.cacr_pmintenset = PMUV3_FIXED_MASK,
++		.cacr_pmevtyper = { [0] = PMUV3_EVT_INST_RETIRED },
++	},
++};
++
++void
++cpc_machine_regs_apply(const union cpc_machine_regs *regs, cpc_hw_t __assert_only hw)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	assert(ml_get_interrupts_enabled() == FALSE);
++
++	_pmuv3_control_disable();
++	__builtin_arm_wsr64("PMUSERENR_EL0", 0);
++	__builtin_arm_wsr64("PMCNTENCLR_EL0", PMUV3_ALL_MASK);
++	__builtin_arm_wsr64("PMINTENCLR_EL1", PMUV3_ALL_MASK);
++	__builtin_arm_wsr64("PMOVSCLR_EL0", PMUV3_ALL_MASK);
++	__builtin_arm_wsr64("PMCCFILTR_EL0", 0);
++	_pmuv3_write_typer(0, regs->cmr_cpmu.cacr_pmevtyper[0] ? regs->cmr_cpmu.cacr_pmevtyper[0] : PMUV3_EVT_INST_RETIRED);
++	for (unsigned int i = 1; i < CPMU_PMC_COUNT - 1; i++) {
++		_pmuv3_write_typer(i, regs->cmr_cpmu.cacr_pmevtyper[i]);
++	}
++	__builtin_arm_wsr64("PMCNTENSET_EL0", regs->cmr_cpmu.cacr_pmcnten & PMUV3_ALL_MASK);
++	__builtin_arm_wsr64("PMINTENSET_EL1", regs->cmr_cpmu.cacr_pmintenset & PMUV3_ALL_MASK);
++	_pmuv3_control_enable();
++}
++
++void
++cpc_machine_regs_reset(const union cpc_machine_regs * __unused regs, cpc_hw_t __assert_only hw)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	cpc_machine_regs_apply(&cpc_machine_regs_base, hw);
++	for (unsigned int i = 2; i < CPMU_PMC_COUNT; i++) {
++		_pmuv3_write_slot(i, 0);
++	}
++	cpc_counter_t counters = cpc_cpmu_counters();
++	for (unsigned int i = 2; i < CPMU_PMC_COUNT; i++) {
++		counters[i].cctr_prev_value = 0;
++		counters[i].cctr_sum = 0;
++	}
++}
++
++void
++cpc_hw_disable_pmis(cpc_hw_t __assert_only hw, const union cpc_machine_regs * __unused regs)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	__builtin_arm_wsr64("PMINTENCLR_EL1", PMUV3_ALL_MASK);
++	__builtin_arm_isb(ISB_SY);
++}
++
++void
++cpc_hw_reenable_pmis(cpc_hw_t __assert_only hw, const union cpc_machine_regs *regs)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	__builtin_arm_wsr64("PMINTENSET_EL1", regs->cmr_cpmu.cacr_pmintenset & PMUV3_ALL_MASK);
++	__builtin_arm_isb(ISB_SY);
++}
++
++void
++cpc_hw_slot_disable(cpc_hw_t __assert_only hw, const union cpc_machine_regs * __unused regs, cpc_slot_t slot)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	__builtin_arm_wsr64("PMCNTENCLR_EL0", _pmuv3_slot_bit(slot));
++	__builtin_arm_isb(ISB_SY);
++}
++
++void
++cpc_hw_slot_reenable(cpc_hw_t __assert_only hw, const union cpc_machine_regs *regs, cpc_slot_t slot)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	uint64_t bit = _pmuv3_slot_bit(slot);
++	if (regs->cmr_cpmu.cacr_pmcnten & bit) {
++		__builtin_arm_wsr64("PMCNTENSET_EL0", bit);
++		__builtin_arm_isb(ISB_SY);
++	}
++}
++
++static void
++_cpc_cpmu_broadcast_trampoline(void *arg)
++{
++	unsigned int cpu = cpu_number();
++	void (^block)(unsigned int cpu_id) = arg;
++	block(cpu);
++}
++
++void
++cpc_hw_broadcast(cpc_hw_t __assert_only hw, void (^block)(unsigned int unit_id))
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	cpu_broadcast_xcall_simple(TRUE, _cpc_cpmu_broadcast_trampoline, block);
++}
++
++__result_use_check bool
++cpc_machine_regs_event_select(
++	union cpc_machine_regs *regs,
++	cpc_hw_t __assert_only hw,
++	cpc_set_options_t __unused options,
++	const struct cpc_event_select *select)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	cpc_slot_t slot = select->ces_slot;
++	uint64_t selector = select->ces_selector;
++	if (slot < 2 || slot >= CPMU_PMC_COUNT) {
++		return false;
++	}
++	cpc_event_t const event = cpc_find_event(CPC_HW_CPMU, (uint16_t)selector);
++	if (event == CPC_EVENT_INVALID) {
++		return false;
++	}
++	cpc_event_flags_t flags = select->ces_flags;
++	if ((flags & (CPC_EF_NO_KERNEL | CPC_EF_NO_USER)) == (CPC_EF_NO_KERNEL | CPC_EF_NO_USER)) {
++		return false;
++	}
++	uint64_t bit = _pmuv3_slot_bit(slot);
++	if (regs->cmr_cpmu.cacr_pmcnten & bit) {
++		return false;
++	}
++	uint32_t evcode = (uint32_t)(selector & 0xffffu);
++	if ((event & ((uint32_t)1u << 31)) == 0 && event < cpc_known_cpmu_events.cel_event_count) {
++		evcode = cpc_known_cpmu_events.cel_events[event].cev_selector;
++	}
++	uint32_t typer = evcode;
++	if (flags & CPC_EF_NO_KERNEL) {
++		typer |= PMUV3_TYPER_P;
++	}
++	if (flags & CPC_EF_NO_USER) {
++		typer |= PMUV3_TYPER_U;
++	}
++	regs->cmr_cpmu.cacr_pmcnten |= bit;
++	regs->cmr_cpmu.cacr_pmintenset |= bit;
++	regs->cmr_cpmu.cacr_pmevtyper[slot - 1] = typer;
++	regs->cmr_cpmu.cacr_events[slot - 2] = event;
++	regs->cmr_cpmu.cacr_has_events = true;
++	return true;
++}
++
++static void
++_cpc_cpmu_pmi(cpu_data_t *cpu_data, uint64_t __unused unused_pmcr0)
++{
++	assert(cpu_data != NULL);
++	assert(ml_get_interrupts_enabled() == FALSE);
++
++	_pmuv3_control_disable();
++	uint64_t ovs = __builtin_arm_rsr64("PMOVSCLR_EL0") & PMUV3_ALL_MASK;
++	/* W1C clear overflow flags immediately before EOI to prevent level-triggered PPI 23 storms. */
++	if (ovs) {
++		__builtin_arm_wsr64("PMOVSCLR_EL0", ovs);
++		__builtin_arm_isb(ISB_SY);
++	}
++	cpu_data->cpu_stat.pmi_cnt_wake += 1;
++	struct cpc_cpu *cpu = &cpu_data->cpu_cpc;
++	cpu->ccp_cpmu_pmi_count += 1;
++
++	for (unsigned int i = 0; i < CPMU_PMC_COUNT; i++) {
++		uint64_t bit = _pmuv3_slot_bit(i);
++		if ((ovs & bit) == 0) {
++			continue;
++		}
++		cpc_counter_t ctr = &cpu->ccp_cpmu_counters[i];
++		cpc_deadlines_t deadline = &cpu->ccp_cpmu_deadlines[i];
++		cpc_call_source_t source = CPC_CS_KERNEL;
++		uintptr_t pc = 0;
++		struct arm_saved_state *state = cpu_data->cpu_int_state;
++		if (state) {
++			if (PSR64_IS_USER(get_saved_state_cpsr(state))) {
++				source = CPC_CS_USER;
++			}
++			pc = get_saved_state_pc(state);
++			if (source == CPC_CS_KERNEL) {
++				pc = VM_KERNEL_UNSLIDE(pc);
++			}
++		}
++		cpc_counter_call(ctr, deadline, i, pc, source, CPC_CF_NONE);
++	}
++
++	for (unsigned int i = 0; i < CPMU_PMC_COUNT; i++) {
++		if (ovs & _pmuv3_slot_bit(i)) {
++			cpc_counter_t ctr = &cpu->ccp_cpmu_counters[i];
++			cpc_deadlines_t deadlines = &cpu->ccp_cpmu_deadlines[i];
++			cpc_deadlines_sync(deadlines, ctr, i);
++		}
++	}
++
++	_pmuv3_control_enable();
++}
++
++void
++cpc_cpu_transition(cpc_cpu_event_t event, void *vcpu_data)
++{
++	struct cpu_data *cpu_data = vcpu_data;
++	struct cpc_cpu *cpu = &cpu_data->cpu_cpc;
++
++	switch (event) {
++	case CPC_CPU_EARLY_INIT:
++		for (unsigned int i = 0; i < CPMU_PMC_COUNT; i++) {
++			lck_spin_init(&cpu->ccp_cpmu_deadlines[i].cd_lock, &cpc_lock_grp, LCK_ATTR_NULL);
++		}
++		break;
++	case CPC_CPU_INIT:
++		assert(cpu_data->cpu_kpc_buf[0] == NULL);
++		cpu_data->cpu_kpc_buf[0] = kalloc_data(sizeof(uint64_t) * CPMU_PMC_COUNT, Z_ZERO | Z_WAITOK);
++		assert(cpu_data->cpu_kpc_buf[1] == NULL);
++		cpu_data->cpu_kpc_buf[1] = kalloc_data(sizeof(uint64_t) * CPMU_PMC_COUNT, Z_ZERO | Z_WAITOK);
++		break;
++	case CPC_CPU_ONLINE:
++		cpc_hw_configure(CPC_HW_CPMU, cpu_data->cpu_number,
++		    cpu->ccp_cpmu_counters, cpu->ccp_cpmu_deadlines, true);
++		break;
++	case CPC_CPU_OFFLINE:
++		_pmuv3_control_disable();
++		[[fallthrough]];
++	case CPC_CPU_IDLE:
++		cpc_hw_update(CPC_HW_CPMU);
++		break;
++	case CPC_CPU_ACTIVE_WARM:
++		break;
++	case CPC_CPU_ACTIVE_COLD:
++		cpc_hw_configure(CPC_HW_CPMU, cpu_data->cpu_number,
++		    cpu->ccp_cpmu_counters, cpu->ccp_cpmu_deadlines, false);
++		break;
++	default:
++		break;
++	}
++}
++
++#if CPMU_AIC_PMI
++extern void cpc_cpmu_aic_pmi(cpu_id_t source);
++void
++cpc_cpmu_aic_pmi(cpu_id_t source)
++{
++	struct cpu_data *curcpu = getCpuDatap();
++	if (source != curcpu->interrupt_nub) {
++		panic("CPC: PMI from IOCPU %p delivered to wrong IOCPU %p", source, curcpu->interrupt_nub);
++	}
++	_cpc_cpmu_pmi(curcpu, 0);
++}
++#endif // CPMU_AIC_PMI
++
++void
++cpc_fiq(void *cpu __unused, uint64_t pmcr0 __unused, uint64_t upmsr __unused)
++{
++}
++
++#if DEVELOPMENT || DEBUG
++size_t
++cpc_hw_print_regs(cpc_hw_t __assert_only hw, const char *indent,
++    const union cpc_machine_regs *regs, char *output, size_t available)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	size_t written = 0;
++	written += scnprintf(output + written, available - written,
++	    "%sPMCNTEN: 0x%016llx  PMINTEN: 0x%016llx\n",
++	    indent, regs->cmr_cpmu.cacr_pmcnten, regs->cmr_cpmu.cacr_pmintenset);
++	for (unsigned int i = 0; i < CPMU_PMC_COUNT - 1; i++) {
++		written += scnprintf(output + written, available - written,
++		    "%s  PMEVTYPER%u: 0x%08x\n", indent, i, regs->cmr_cpmu.cacr_pmevtyper[i]);
++	}
++	return written;
++}
++
++void
++cpc_hw_read_regs(cpc_hw_t __assert_only hw, union cpc_machine_regs *regs, uint64_t *counter_values)
++{
++	assert3u(hw, ==, CPC_HW_CPMU);
++	regs->cmr_cpmu = (struct _cpc_arm64_cpmu_regs){
++		.cacr_pmcnten = __builtin_arm_rsr64("PMCNTENSET_EL0"),
++		.cacr_pmintenset = __builtin_arm_rsr64("PMINTENSET_EL1"),
++	};
++	for (unsigned int i = 0; i < CPMU_PMC_COUNT - 1; i++) {
++		regs->cmr_cpmu.cacr_pmevtyper[i] = _pmuv3_read_typer(i);
++	}
++	for (unsigned int i = 0; i < CPMU_PMC_COUNT; i++) {
++		counter_values[i] = _pmuv3_read_slot(i);
++	}
++}
++#endif // DEVELOPMENT || DEBUG
++
++#else // !HAS_ARM_PMUV3
++
+ static void _cpc_cpmu_control_disable(void);
+ static void _cpc_cpmu_control_reenable(void);
+ 
+@@ -1111,3 +1641,5 @@
+ }
+ 
+ #endif // DEVELOPMENT || DEBUG
++
++#endif // !HAS_ARM_PMUV3
+--- a/osfmk/arm64/cpc_arm64_events.c
++++ b/osfmk/arm64/cpc_arm64_events.c
+@@ -1133,6 +1133,65 @@
+ 		{ .cev_selector = 0x4025, .cev_name = "ARM_MEM_ACCESS_CHECKED_RD" },
+ 		{ .cev_selector = 0x4026, .cev_name = "ARM_MEM_ACCESS_CHECKED_WR" },
+ 	},
++#elif HAS_ARM_PMUV3
++	.cel_event_count = 55,
++	.cel_events = {
++		{ .cev_selector = 0x0000, .cev_name = "SW_INCR" },
++		{ .cev_selector = 0x0001, .cev_name = "L1I_CACHE_REFILL" },
++		{ .cev_selector = 0x0002, .cev_name = "L1I_TLB_REFILL" },
++		{ .cev_selector = 0x0003, .cev_name = "L1D_CACHE_REFILL" },
++		{ .cev_selector = 0x0004, .cev_name = "L1D_CACHE" },
++		{ .cev_selector = 0x0005, .cev_name = "L1D_TLB_REFILL" },
++		{ .cev_selector = 0x0008, .cev_name = "INST_RETIRED" },
++		{ .cev_selector = 0x0009, .cev_name = "EXC_TAKEN" },
++		{ .cev_selector = 0x000a, .cev_name = "EXC_RETURN" },
++		{ .cev_selector = 0x000b, .cev_name = "CID_WRITE_RETIRED" },
++		{ .cev_selector = 0x0010, .cev_name = "BR_MIS_PRED" },
++		{ .cev_selector = 0x0011, .cev_name = "CPU_CYCLES" },
++		{ .cev_selector = 0x0012, .cev_name = "BR_PRED" },
++		{ .cev_selector = 0x0013, .cev_name = "MEM_ACCESS" },
++		{ .cev_selector = 0x0014, .cev_name = "L1I_CACHE" },
++		{ .cev_selector = 0x0015, .cev_name = "L1D_CACHE_WB" },
++		{ .cev_selector = 0x0016, .cev_name = "L2D_CACHE" },
++		{ .cev_selector = 0x0017, .cev_name = "L2D_CACHE_REFILL" },
++		{ .cev_selector = 0x0018, .cev_name = "L2D_CACHE_WB" },
++		{ .cev_selector = 0x0019, .cev_name = "BUS_ACCESS" },
++		{ .cev_selector = 0x001a, .cev_name = "MEMORY_ERROR" },
++		{ .cev_selector = 0x001b, .cev_name = "INST_SPEC" },
++		{ .cev_selector = 0x001c, .cev_name = "TTBR_WRITE_RETIRED" },
++		{ .cev_selector = 0x001d, .cev_name = "BUS_CYCLES" },
++		{ .cev_selector = 0x0020, .cev_name = "L2D_CACHE_ALLOCATE" },
++		{ .cev_selector = 0x0021, .cev_name = "BR_RETIRED" },
++		{ .cev_selector = 0x0022, .cev_name = "BR_MIS_PRED_RETIRED" },
++		{ .cev_selector = 0x0023, .cev_name = "STALL_FRONTEND" },
++		{ .cev_selector = 0x0024, .cev_name = "STALL_BACKEND" },
++		{ .cev_selector = 0x0025, .cev_name = "L1D_TLB" },
++		{ .cev_selector = 0x0026, .cev_name = "L1I_TLB" },
++		{ .cev_selector = 0x0027, .cev_name = "L2I_CACHE" },
++		{ .cev_selector = 0x0028, .cev_name = "L2I_CACHE_REFILL" },
++		{ .cev_selector = 0x0029, .cev_name = "L3D_CACHE_ALLOCATE" },
++		{ .cev_selector = 0x002a, .cev_name = "L3D_CACHE_REFILL" },
++		{ .cev_selector = 0x002b, .cev_name = "L3D_CACHE" },
++		{ .cev_selector = 0x002c, .cev_name = "L3D_CACHE_WB" },
++		{ .cev_selector = 0x002d, .cev_name = "L2D_TLB_REFILL" },
++		{ .cev_selector = 0x002e, .cev_name = "L2I_TLB_REFILL" },
++		{ .cev_selector = 0x002f, .cev_name = "L2D_TLB" },
++		{ .cev_selector = 0x0030, .cev_name = "L2I_TLB" },
++		{ .cev_selector = 0x0031, .cev_name = "REMOTE_ACCESS" },
++		{ .cev_selector = 0x0034, .cev_name = "DTLB_WALK" },
++		{ .cev_selector = 0x0035, .cev_name = "ITLB_WALK" },
++		{ .cev_selector = 0x0036, .cev_name = "LL_CACHE_RD" },
++		{ .cev_selector = 0x0037, .cev_name = "LL_CACHE_MISS_RD" },
++		{ .cev_selector = 0x003a, .cev_name = "OP_RETIRED" },
++		{ .cev_selector = 0x003b, .cev_name = "OP_SPEC" },
++		{ .cev_selector = 0x003c, .cev_name = "STALL" },
++		{ .cev_selector = 0x003d, .cev_name = "STALL_SLOT_BACKEND" },
++		{ .cev_selector = 0x003e, .cev_name = "STALL_SLOT_FRONTEND" },
++		{ .cev_selector = 0x003f, .cev_name = "STALL_SLOT" },
++		{ .cev_selector = 0x0078, .cev_name = "BR_IMMED_SPEC" },
++		{ .cev_selector = 0x0079, .cev_name = "BR_RETURN_SPEC" },
++		{ .cev_selector = 0x007a, .cev_name = "BR_INDIRECT_SPEC" },
++	},
+ #else
+ 	.cel_event_count = 0,
+ 	.cel_events = {
+--- a/osfmk/arm64/cpc_arm64.h
++++ b/osfmk/arm64/cpc_arm64.h
+@@ -36,7 +36,9 @@
+ 
+ __BEGIN_DECLS
+ 
+-#if CPMU_64BIT_PMCS
++#if HAS_ARM_PMUV3
++#define CPC_CPMU_MAX_COUNT UINT64_MAX
++#elif CPMU_64BIT_PMCS
+ #define CPC_CPMU_MAX_COUNT ((1ULL << 63) - 1)
+ #else // CPMU_64BIT_PMCS
+ #define CPC_CPMU_MAX_COUNT ((1ULL << 47) - 1)
+@@ -44,6 +46,11 @@
+ 
+ union cpc_machine_regs {
+ 	struct _cpc_arm64_cpmu_regs {
++#if HAS_ARM_PMUV3
++		uint64_t cacr_pmcnten;
++		uint64_t cacr_pmintenset;
++		uint32_t cacr_pmevtyper[CPMU_PMC_COUNT - 1];
++#endif // HAS_ARM_PMUV3
+ 		uint64_t cacr_pmcr[2];
+ 		cpc_event_t cacr_events[CPMU_PMC_COUNT - 2];
+ 		uint64_t cacr_pmesr[2];
+@@ -94,6 +101,12 @@
+ cpc_pmi_pending(uint64_t * restrict pmcr0_out,
+     uint64_t * restrict upmsr_out)
+ {
++#if HAS_ARM_PMUV3
++	uint64_t ovs = __builtin_arm_rsr64("PMOVSCLR_EL0");
++	*pmcr0_out = ovs;
++#pragma unused(upmsr_out)
++	return ovs != 0;
++#else // HAS_ARM_PMUV3
+ 	uint64_t pmcr0 = __builtin_arm_rsr64("S3_1_C15_C0_0");
+ 	bool pmi = PMCR0_PMI(pmcr0);
+ 	*pmcr0_out = pmcr0;
+@@ -112,6 +125,7 @@
+ #endif // !HAS_UPMU
+ 
+ 	return pmi;
++#endif // !HAS_ARM_PMUV3
+ }
+ 
+ // Called by the second level exception handler when a PMI FIQ occurs.
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -715,6 +715,17 @@
+ 	slot[9] = (((slot[8] >> 8) & 0xfull) >= 4ull) ? __builtin_arm_rsr64("PMCR_EL0") : 0ull;
+ 	slot[10] = __builtin_arm_rsr64("TCR_EL1");
+ 	slot[11] = __builtin_arm_rsr64("SCTLR_EL1");
++	if ((slot[3] & ID_AA64ISAR1_EL1_SPECRES_MASK) >= ID_AA64ISAR1_EL1_SPECRES_EN &&
++	    !(slot[11] & SCTLR_EnRCTX)) {
++		uint32_t no_specres = 0;
++		(void)PE_parse_boot_argn("opd2404-no-specres", &no_specres, sizeof(no_specres));
++		if (!no_specres) {
++			uint64_t sctlr_new = slot[11] | SCTLR_EnRCTX;
++			__builtin_arm_wsr64("SCTLR_EL1", sctlr_new);
++			__builtin_arm_isb(ISB_SY);
++			slot[11] = __builtin_arm_rsr64("SCTLR_EL1");
++		}
++	}
+ }
+ 
+ void
+--- a/osfmk/arm64/kpc.c
++++ b/osfmk/arm64/kpc.c
+@@ -199,13 +199,21 @@
+ uint64_t
+ kpc_fixed_max(void)
+ {
++#if HAS_ARM_PMUV3
++	return CPC_CPMU_MAX_COUNT;
++#else
+ 	return (1ULL << KPC_ARM64_COUNTER_WIDTH) - 1;
++#endif
+ }
+ 
+ uint64_t
+ kpc_configurable_max(void)
+ {
++#if HAS_ARM_PMUV3
++	return CPC_CPMU_MAX_COUNT;
++#else
+ 	return (1ULL << KPC_ARM64_COUNTER_WIDTH) - 1;
++#endif
+ }
+ 
+ int
+@@ -227,8 +235,12 @@
+ uint32_t
+ kpc_get_classes(void)
+ {
++#if HAS_ARM_PMUV3
++	return KPC_CLASS_FIXED_MASK | KPC_CLASS_CONFIGURABLE_MASK;
++#else
+ 	return KPC_CLASS_FIXED_MASK | KPC_CLASS_CONFIGURABLE_MASK |
+ 	       KPC_CLASS_RAWPMU_MASK;
++#endif
+ }
+ 
+ int
+@@ -286,12 +298,20 @@
+ uint32_t
+ kpc_rawpmu_config_count(void)
+ {
++#if HAS_ARM_PMUV3
++	return 0;
++#else
+ 	return RAWPMU_CONFIG_COUNT;
++#endif
+ }
+ 
+ int
+ kpc_get_rawpmu_config(kpc_config_t *configv)
+ {
++#if HAS_ARM_PMUV3
++#pragma unused(configv)
++	return ENOTSUP;
++#else
+ 	configv[0] = SREG_READ("S3_1_C15_C2_0");
+ 	configv[1] = SREG_READ("S3_1_C15_C3_0");
+ 	configv[2] = SREG_READ("S3_1_C15_C4_0");
+@@ -315,11 +335,31 @@
+ 	configv[16] = SREG_READ("S3_2_C15_C9_1");
+ #endif /* CPMU_EVENT_FILTERING */
+ 	return 0;
++#endif /* !HAS_ARM_PMUV3 */
+ }
+ 
+ static uint64_t
+ _kpc_read_pmesr(uint32_t counter)
+ {
++#if HAS_ARM_PMUV3
++	uint64_t typer = 0;
++	switch (counter) {
++	case 2: typer = __builtin_arm_rsr64("PMEVTYPER1_EL0"); break;
++	case 3: typer = __builtin_arm_rsr64("PMEVTYPER2_EL0"); break;
++	case 4: typer = __builtin_arm_rsr64("PMEVTYPER3_EL0"); break;
++	case 5: typer = __builtin_arm_rsr64("PMEVTYPER4_EL0"); break;
++	case 6: typer = __builtin_arm_rsr64("PMEVTYPER5_EL0"); break;
++	default: return 0;
++	}
++	kpc_config_t config = typer & 0xffffULL;
++	if ((typer & (1ULL << 30)) == 0) {
++		config |= CFGWORD_EL0A64EN_MASK | CFGWORD_EL0A32EN_MASK;
++	}
++	if ((typer & (1ULL << 31)) == 0) {
++		config |= CFGWORD_EL1EN_MASK;
++	}
++	return config;
++#else /* !HAS_ARM_PMUV3 */
+ 	uint64_t pmesr;
+ 
+ 	switch (counter) {
+@@ -357,4 +397,5 @@
+ 	}
+ 
+ 	return config;
++#endif /* !HAS_ARM_PMUV3 */
+ }
+--- a/osfmk/kern/cpc.c
++++ b/osfmk/kern/cpc.c
+@@ -206,6 +206,14 @@
+ void
+ cpc_counter_update(cpc_counter_t counter, uint64_t value)
+ {
++#if HAS_ARM_PMUV3
++	/* Architectural 64-bit PMUv3 counters (PMCR_EL0.LP|LC) wrap naturally
++	 * modulo 2^64 from UINT64_MAX -> 0. Unsigned subtraction handles both
++	 * normal advancement and deadline-triggered wrap with zero off-by-one. */
++	counter->cctr_sum += (uint64_t)(value - counter->cctr_prev_value);
++	counter->cctr_prev_value = value;
++	return;
++#endif /* HAS_ARM_PMUV3 */
+ 	if (value < counter->cctr_prev_value) {
+ #if CPC_COUNTERS_WRAP
+ 		uint64_t up_to_max = CPC_CPMU_MAX_COUNT - counter->cctr_prev_value;
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -47,9 +47,19 @@
+ 
+ #ifndef ASSEMBLER
+ #define PLATFORM_PANIC_LOG_DISABLED
++#if defined(XNU_BOARD_OPD2404) && XNU_BOARD_OPD2404
++/* OPD2404 / SM8650 implements architectural ARMv9.2 PMUv3p7 (N=20, 64-bit LP/LC)
++ * routed via GICv3 PPI 23. Expose 2 fixed + 5 configurable 64-bit counters. */
++#define HAS_ARM_PMUV3        1
++#define CPMU_AIC_PMI         1
++#define CPMU_64BIT_PMCS      1
++#define CPMU_16BIT_EVENTS    1
++#define CPMU_PMC_COUNT       7
++#else
+ /* Apple CPMU registers are implementation defined; counters stay off and
+  * this only sizes the per-CPU counter state. */
+ #define CPMU_PMC_COUNT 10
++#endif
+ #endif /* ! ASSEMBLER */
+ 
+ #endif /* ! _PEXPERT_ARM_BCM2837_H */

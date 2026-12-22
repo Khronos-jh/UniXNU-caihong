@@ -72,7 +72,16 @@ constexpr uint64_t kRsc = 0x17a20000ULL;
 constexpr uint64_t kCmdDb = 0x81c60000ULL;
 constexpr uint64_t kCmdDbSize = 0x20000ULL;
 constexpr uint32_t kIntid = 32u + QCOM_IRIS_SPI;
-constexpr uint32_t kMvs0Hz = 588000000u;
+constexpr uint32_t kDefaultMvs0Hz = 1305000000u; // SVS_L1 (192) under Nominal (256) MMCX/MXC rail: 2.22x vs 588 MHz
+uint32_t activeMvs0Hz()
+{
+    uint32_t mhz = 0;
+    if (PE_parse_boot_argn("iris-mvs0-mhz", &mhz, sizeof(mhz)) && mhz) {
+        const uint32_t hz = mhz * 1000000u;
+        if (pad_iris_clock_mvs0_rate_supported(hz)) return hz;
+    }
+    return kDefaultMvs0Hz;
+}
 constexpr uint32_t kRscTcs = 0xd00u;
 constexpr unsigned kOwnedTcs = 2u;
 constexpr uint32_t kLevelNominal = 256u;
@@ -316,7 +325,7 @@ bool vote()
 int powerOnController(void *)
 {
     if (!vote()) return -EIO;
-    if (!pad_iris_clock_configure(&v.ccIo, &v.cc, kMvs0Hz) ||
+    if (!pad_iris_clock_configure(&v.ccIo, &v.cc, activeMvs0Hz()) ||
         !pad_iris_clock_controller_on(&v.ccIo, &v.cc)) {
         opd2404_video_stats[11] = (int32_t)(v.cc.failed_step | (v.cc.failed_value << 8));
         return -EIO;

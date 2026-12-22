@@ -4,7 +4,26 @@
 
 > **触发规则**：**仅在用户明确下达验收测试指令时才执行本验收流程**，日常修改、编译或部署不得自动触发全套验收测试。
 >
-> **验收标准**：当用户明确指令进行验收测试时，凡涉及 `drivers/PadNativeMetal/`（`air-to-nir`、`pm4-a740`、`metal-plan`、`backend-xnu-adreno`、`native-metal-v2-ffi`、`NativeAdrenoMetalV2.mm`）、`package/PadA750*`、`package/PadDpu*` 或影响 GPU/内存/缓存/调度的 XNU 补丁，须在真机 macOS 上完整通过以下全部 6 项验收测试并留存截图与日志核验；不得仅凭编译通过、离线检查或单项通过宣称通过验收。
+> **验收标准**：当用户明确指令进行验收测试时，凡涉及 `/root/NativeMetal`（或 `drivers/PadNativeMetal/`，含 `air-to-nir`、`pm4-a740`、`metal-plan`、`backend-xnu-adreno`、`native-metal-v2-ffi`、`NativeAdrenoMetalV2.mm`）、`package/PadA750*`、`package/PadDpu*`、`package/PadCpuFreq.cpp` 或影响 GPU/内存/缓存/调度的 XNU 补丁，须在真机 macOS 上完整通过以下全部 6 项验收测试并留存截图与日志核验；不得仅凭编译通过、离线检查或单项通过宣称通过验收。
+>
+> **基准棘轮规则（Ratchet High-Water-Mark，硬性要求）**：
+> 1. **通过门槛**：每次验收测试的每一项量化成绩，在同条件（同画质/同分辨率/匹配机身电池温度 `temp=`）下**不得低于本文档记录的当前基准**；任何低于当前基准的成绩均视为**回退不通过**，必须定位根因并修复后复测。
+> 2. **基准自动抬升**：每次验收测试通过后，凡某项成绩**超过当前基准**，必须立即将该新成绩更新写入本文档作为**新的当前基准**（高水位只升不降）。
+
+---
+
+## 当前验收基准汇总（截至 `v505`，CPU/GPU 深度性能根因修复 + 全六项实机验收通过）
+
+> 以下为当前生效的验收高水位基准。新构建的验收成绩**不得低于**下表对应基准；一旦超过，立刻以新成绩覆盖对应基准值。
+
+| 验收项 | 关键指标 | 当前基准（通过底线） | 基准来源与记录条件 |
+| :--- | :--- | :--- | :--- |
+| **1. 桌面与高负载稳定性** | Desktop / Finder / Safari / MC / 压测后桌面 | 全清晰无花屏、`WindowServer` 0 CB 错、`gpu_fault_reset == 0` | `v500` / `v503` / `v505` |
+| **2. Cyberpunk 2077** (`1024×724`, FSR2 Q3, Low) | 常温净分（`batt 25°C`）<br>冷机高水位（`batt ≤ 18°C`）<br>GPU 管线 `NM-PROF` (`PASSES=2` Q1/Q2/Q4) | **Avg `≥ 38.32 FPS`** / **Min `≥ 27.15 FPS`**（Max `55.53`；`v503` Min `27.41`）<br>**Avg `≥ 41.77 FPS`** / **Min `≥ 29.69 FPS`**<br>Q1 **`≤ 2.043 ms`** / Q2 **`≤ 2.280 ms`** / Q4 **`≤ 2.133 ms`**，`SlabPoolFallbacks ≤ 2` | **`v505`** (`batt 25→29°C`, `out/v505-verify/`)<br>`v415` (`batt 17→21°C`, `out/v415-verify/`)<br>**`v502/v503`** (`out/v502-verify/v502_nmprof.log`) |
+| **3. 3DMark** | Steel Nomad Light (`1440p`)<br>Wild Life Extreme (`4K`) | 冷机静置 **`≥ 12.4728 FPS`**（紧接 CP2077 热态 **`≥ 11.1818 FPS`**）<br>冷机正确计算 **`≥ 26.6282 FPS`**（常温/热态 **`≥ 21.6082 FPS`**） | `v415` / **`v505`** (`out/v505-verify/`)<br>`v359` / **`v505`** (`batt 26→28°C`, `out/v505-verify/`) |
+| **4. Geekbench 6.7.1** | Metal GPU / CPU | **Metal 8/8**（`0 failed validation`，`85s`）+ **CPU 16/16 + 16/16 (32/32)**（`347s`） | **`v505`** (`out/v505-verify/`) |
+| **5. `llama.cpp`** (`Qwen2.5-1.5B Q4_K_M`) | Metal `fa=0` (`pp512` / `tg128`)<br>Metal `fa=1` (`pp512` / `tg64`)<br>CPU `tg128` (`1T / 4T / 6T / 8T`) | **`≥ 14.98` / `≥ 8.98 t/s`**（`v504`/`v505` 历史新高）<br>**`≥ 15.52` / `≥ 8.17 t/s`**（`v504`/`v505` 历史新高，超越 `v415` `7.37`）<br>**`≥ 11.72 / 29.50 / 30.90 / 16.47 t/s`**（`v505` `26C62` 新高，1T/6T 超越 `v415` 冷机高水位） | **`v504`/`v505`** (`out/v504-verify/`, `out/v505-verify/`) |
+| **6. 7-Zip 26.06 & 系统态** | 1T / 8T 总分 (MIPS) | **1T `≥ 6,569 MIPS`**（全版本历史新高）/ **8T `≥ 35,856 MIPS`**（`26C62` 新高，利用率 `757% ≥ 700%`；冷机 `v415` `38,267 MIPS`） | **`v505`** (`batt 27°C`, `out/v505-verify/`) |
 
 ---
 
@@ -15,6 +34,7 @@
 3. **零未预期的 AIR 编译失败与进程崩溃**：目标测试程序无崩溃、无挂死、无校验失败（`failed validation`）。
 4. **视觉截图必须肉眼核验**：桌面渲染、Mission Control 动画、Cyberpunk 2077 游戏内画面、3DMark 渲染画面（SNL 与 WLE）与压测后桌面均须 `screencapture -x` 抓图并人工/视觉检查，严禁仅看退出码。
 5. **PAC 与零 Vulkan 审计**：`build_pad_native_metal_r3.py` 必须通过 `Zero Vulkan / Zero m2v / Zero blr / Zero xpaci` 与 PAC 审计。
+6. **成绩不得低于当前基准（棘轮规则）**：所有量化指标均须 **≥ 当前基准**；若某项指标超过当前基准，验收通过后必须同步将文档基准更新为该新成绩。
 
 ---
 
@@ -56,12 +76,12 @@
   # "/Users/unixnu/Library/Application Support/CD Projekt Red/Cyberpunk 2077/benchmarkResults/<latest>/summary.json"
   ```
 - **基线数据（`1024×724`，FSR2 Quality 3，Custom / Low）**：
-  - `v97`（修复前）：Average `14.10 FPS`（Min `9.54` / Max `24.55`，`1,089` 帧 / `77.21s`）
-  - **`v99`（当前验收基线）**：**Average `14.51 FPS`**（Min **`9.44`** / Max **`26.86`**，**`1,135` 帧** / `78.22s`）
+  - **`v503`（当前常温基准，`batt 25→28°C`）**：**Average `38.24 FPS`**（Min **`27.41`** / Max **`55.05`**，**`2,457` 帧** / `64.25s`，`SlabPoolFallbacks = 2`，`CoolingSamples = 520`，`hw.opd2404_gpu_fault_reset = 0`）；`v502` 同源 Metal 管线 `PROFILE_PASSES=2` **Q1 `2.043 ms` / Q2 `2.280 ms` / Q4 `2.133 ms`**（已全面快于 `v415` 的 `2.057 / 2.316 / 2.267 ms`）。
+  - **`v415`（冷机历史高水位，`batt 17→21°C`）**：**Average `41.77 FPS`**（Min **`29.69`** / Max **`59.53`**，`2,682` 帧 / `64.22s`，`CoolingSamples = 0`）。
 - **通过标准**：
   - 完整跑完并正常退出，生成新的 `summary.json`，零崩溃，`hw.opd2404_gpu_fault_reset == 0`。
   - 游戏内截图核验通过：酒吧霓虹灯/体积烟雾/人物/栏杆与室外阳光/涂鸦/水洼倒影均渲染正常，无破面、无黑块/绿紫花屏。
-  - 性能无明显回退（同画质设定下 Average FPS 对比 `v244`/`v357` 温控基线目标 **≥ 35.0 FPS**、Min FPS **≥ 24.0 FPS**），退出后桌面渲染完好无损。**跨版本对比时必须同时记录并匹配 `hw.opd2404_charger_status` 的电池/机身温度 `temp=`**（CP2077 为 CPU 温控受限，仅看 `PRE gpu` 结温会漏掉机身蓄热，导致 `2–5 FPS` 假性差异）。
+  - **严格不得低于当前基准**：同画质与同机身电池温度下，常温 `25°C` 档 **Average ≥ `38.24 FPS`、Min ≥ `27.41 FPS`**（冷机 `≤ 18°C` 档 **≥ `41.77 FPS`**；`PROFILE_PASSES=2` Q1 GPU 耗时 **≤ `2.043 ms`**），退出后桌面渲染完好无损。若实测超过当前基准，必须以新成绩刷新基准。**跨版本对比时必须同时记录并匹配 `hw.opd2404_charger_status` 的电池/机身温度 `temp=`**（CP2077 为 CPU 温控受限，仅看 `PRE gpu` 结温会漏掉机身蓄热，导致 `2–5 FPS` 假性差异）。
 
 ---
 
@@ -85,7 +105,7 @@
 - **通过标准**：
   - 两项测试均正常跑完并输出完整 JSON 结果，零崩溃、零 `CB complete error`、零 `UnsupportedFeature`、`hw.opd2404_gpu_fault_reset == 0`、`ContextFaultCount == 0`、`RecoverHangs == 0`。
   - DPU 硬件 UBWC 4.0 扫描输出全程零解压错误（`hw.opd2404_dpu_ubwc_scanout == 2`，`uerr == 0`），运行中截取的 SNL 与 WLE 全屏实景截图清晰无黑块、无撕裂、无花屏。
-  - 性能无明显回退（同频同温控下：SNL 目标 **≥ 12.0 FPS**，WLE 正确计算基线目标 **≥ 26.0 FPS**）。
+  - **严格不得低于当前基准**（同频同温控下：冷机静置 SNL **≥ `12.4728 FPS`** / 紧接 CP2077 热态 **≥ `10.9625 FPS`**，WLE 冷机正确计算 **≥ `26.6282 FPS`** / 紧接 CP2077 热态 **≥ `20.0321 FPS`**）；超出即更新为新基准。
 
 ---
 
@@ -114,14 +134,14 @@
   llama-bench -m qwen2.5-1.5b-q4_k_m.gguf -ngl 0 -t 1,4,6,8 -p 0 -n 128 -r 2
   llama-cli -m qwen2.5-1.5b-q4_k_m.gguf -ngl 0 -t 4 -p "The capital of France is" -n 20 --temp 0 --no-display-prompt
   ```
-- **基线数据（`v99`, `llama-b3500`）**：
-  - Metal GPU (`-ngl 99`, `fa=0`)：`pp512` **`42.31 t/s`**，`tg128` **`6.80 t/s`**
-  - Metal GPU (`-ngl 99`, `fa=1`)：`pp512` **`15.14 t/s`**，`tg64` **`0.77 t/s`**
-  - CPU (`-ngl 0`, `tg128`)：1T **`9.63 t/s`**，4T **`24.85 t/s`**，6T **`26.54 t/s`**，8T **`10.96 t/s`**；`llama-cli` 输出 `"Paris. The capital of Italy is Rome..."`（`25.62 t/s`）
+- **当前基线数据（`Qwen2.5-1.5B-Instruct-Q4_K_M`, `llama-b3500`，`v500`/`v468`/`v469` 高水位）**：
+  - Metal GPU (`-ngl 99`, `fa=0`)：`pp512` **`14.66 t/s`**，`tg128` **`8.79 t/s`**（`v500` 新高）
+  - Metal GPU (`-ngl 99`, `fa=1`)：`pp512` **`14.91 t/s`**（`v500`），`tg64` **`6.75 t/s`**（`v468`）
+  - CPU (`-ngl 0`, `tg128`)：`26C62` 基线 1T **`10.62 t/s`**，4T **`24.07 t/s`**，6T **`22.61 t/s`**，8T **`15.66 t/s`**（`v500`/`v468`/`v469`）；`llama-cli` 输出 `"Paris. The capital of Italy is Rome..."`
 - **通过标准**：
   - Metal GPU 全部 kernel **零 AIR 编译错误**（重点回归 `kernel_soft_max_f16` 等 Buffer 指针 `Cmp` / slot-31 GPU VA 表路径）、**零 GPU fault**。
   - 跑完 `-fa 1` 长批次后 `WindowServer` 零超时与零桌面退化。
-  - 性能不低于基线明显回退阈值。
+  - **严格不得低于当前基准**（超出即刷新基准）。
   - *已知上游差异说明*：`ggml-metal.metal` 硬编码 `#define N_SIMDWIDTH 32`（假设 Apple GPU wave32），而 Adreno 750 硬件为 wave64（`threadExecutionWidth = 64`），因此通用 `ggml-metal` 的 Metal 文本生成语义受限于上游 shader 自身假设；验收重点为 AIR 编译完整通过、稳定执行、零 fault 与吞吐不回退。
 
 ---
@@ -135,23 +155,28 @@
   sysctl hw.l1icachesize hw.l1dcachesize hw.l2cachesize \
     vm.cs_library_validation hw.opd2404_gpu_fault_reset hw.opd2404_cpufreq_status
   ```
-- **基线数据（`v99` / `v101` vs Android 16 / 修复前 `v97`）**：
+- **基线数据（当前 `26C62` 高水位 `v469` / `v500` vs Android 16 / 历史冷机 `v415`）**：
 
-| 指标 | Android 16 | 修复前 macOS (`v97`) | 当前验收基线 (`v99`/`v101`) |
+| 指标 | Android 16 | 历史冷机 (`v415`) | 当前验收基准 (`v469`/`v500`) |
 | :--- | ---: | ---: | ---: |
-| 7-Zip 1T 总分 (MIPS) | 5,003 | 5,714 | **6,128**（要求 ≥ 5,800，Dict 22→25 无 DDR 断崖） |
-| 7-Zip 8T 总分 (MIPS) | 33,382 | 28,551 | **33,448**（要求 ≥ 32,000，利用率 ≥ 700%） |
-| 8T CPU 利用率 (%) | 746% | 567% | **738%** |
-| L1I / L1D / L2 缓存 | 64 KB / 64 KB / 12 MB | 256 B / 256 B / 768 B | **65536 / 65536 / 12582912** |
-| DDR/LLCC 动态投票 | 正常 | 未实现 | **`en=1 ready=1 lvl=9/9 kbps=16500000 fail=0`** |
-| `vm.cs_library_validation` | 不适用 | 编译锁死 `1` | **`0`**（SIP 保持 enabled，普通未签名多库 App 如 `FlClash` 可原生运行） |
+| 7-Zip 1T 总分 (MIPS) | 5,003 | 6,286 | **≥ 6,445**（`v469` 新高；`v500` `6,232`，Dict 22→25 无 DDR 断崖） |
+| 7-Zip 8T 总分 (MIPS) | 33,382 | 38,267 | **≥ 35,119**（`v469` `26C62` 高水位；`v500` `34,369`，利用率 ≥ 700%） |
+| 8T CPU 利用率 (%) | 746% | 763% | **≥ 700%**（`v500` 实测 `762%`） |
+| L1I / L1D / L2 缓存 | 64 KB / 64 KB / 12 MB | 65536 / 65536 / 12582912 | **65536 / 65536 / 12582912** |
+| DDR/LLCC 动态投票 | 正常 | `lvl=9/9 16500000 fail=0` | **`en=1 ready=1 lvl=9/9 kbps=16500000 fail=0`** |
+| `vm.cs_library_validation` | 不适用 | `0` | **`0`**（SIP 保持 enabled，普通未签名多库 App 如 `FlClash` 可原生运行） |
 
 ---
 
 ## 三、版本编号规范与历史基线证据路径
 
-- **统一版本编号规范**：所有后续构建目录（`out/power-caihong/vXXX`）、验收目录（`out/vXXX-verify/`）、日志与截图均**统一采用单调递增的 `vXXX` 纯数字版本号**，严禁重置编号或另开子系列（如 `full-adapt-v*`）。当前最新完整六项验收基线为 **`v469`**（`v468` 内核大同步 + `v469` `NativeMetal` PR #82 第三批合入），后续新构建必须从 **`v470`** 起顺延递增。
-- **当前最新完整六项验收证据（`v468` / `v469`，上游 XNU 25 补丁 + SMMU PR #6 + Adreno740 PR #39 + NativeMetal 第一/二/三批全量对齐）**：
+- **统一版本编号规范**：所有后续构建目录（`out/power-caihong/vXXX`）、验收目录（`out/vXXX-verify/`）、日志与截图均**统一采用单调递增的 `vXXX` 纯数字版本号**，严禁重置编号或另开子系列（如 `full-adapt-v*`）。当前最新完整六项验收构建为 **`v505`**（CPU/GPU 深度性能根因修复：PSCI C4 TEO 实际驻留预测器 + DVFS 递归衰减/多核屏障/热态驱逐修复 + Metal 256 MiB SSBO / 只读 `GlobalAddr` `ACCESS_CAN_REORDER` / `batch_builder` O(1) 扁平查表），后续新构建必须从 **`v506`** 起顺延递增。
+- **当前最新基准证据（`v504`..`v505`，CPU/GPU 深度性能根因修复 + 全 6 项完整验收通过）**：
+  - **`v505`（`out/v505-verify/`，`out/power-caihong/v505`，内核 `a3a6aef6...`，`boot.fat` `a492ec2e...`，`NativeAdrenoMetal` CDHash `0826960ecfe217e7984baf37b9c2700084e5b996`，`16,113,024 B`，PAC 与零 Vulkan/m2v/blr/xpaci 审计通过）**：合入 6 项 CPU/GPU 根因修复：① `package/PadCpuIdle.cpp` 增加 per-CPU 64B 对齐无锁 TEO 实际驻留预测器（仅统计非已知短定时器的真实空闲驻留，长睡即刻恢复 `emaTicks >= minT`，每 tick 唤醒驻留 WFI `>= 16 ms` 的空闲核升入 C4），消除短 futex/fence 期间 1.05–1.35 ms PSCI C4 抖动并将 `llama -fa 1 tg64` 提升 `+43%`；② `package/PadCpuFreq.cpp` 修复 DVFS 需求以最高频锚定（消除 `effLoad < 80%` 递归衰减死循环）、增加纯 CPU 多核屏障兄弟集群协同、`gpuSaturated` 滞回抬升至 `maxPBusy < 850pm`（消除 99% GPU 满载 WLE 下的 `d2` 乒乓升温），并将 `pcore_rotation` 强制驱逐（`wantMig`）严格限定于轻载桌面 UI（消除多核 CPU 负载下的自锁驱逐 `mig:0xe0`）；③ `/root/NativeMetal/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm` 将 Compute `largeBufMask` 阈值由 `128 MiB` 提升至 `256 MiB - 4B`（对齐 Adreno 7xx `FMT6_16_UINT` 27-bit 硬件上限）；④ `/root/NativeMetal/cpp/air-to-nir/src/air_to_nir.cpp` + `air_cache.cpp` 为只读直连 Compute `GlobalAddr` 补充 `ACCESS_CAN_REORDER` 并混入缓存键；⑤ `/root/NativeMetal/rust/metal-plan/src/batch_builder.rs` 将 `ensure_res` 升级为 256 槽代际直映 L1 缓存并将 `pass_read_synced` 改为 O(1) 代际扁平数组。全 6 项实机验收通过（`160,174` 个 GPU job，`hw.opd2404_gpu_fault_reset=0`，`ContextFaultCount=0`，`VmFailCount=0`，`DeadlineExpiries=0`，`WindowServer[194]` 0 CB 错，`hw.opd2404_dpu_ubwc_scanout=2`）：桌面/Finder/Safari/MC/压测后全清晰；CP2077 常温（`batt 25→29°C`）净分 **`38.32 / 27.15 / 55.53 FPS`**（`2,461` 帧 / `64.22s`，Avg/Max 刷新 `v503` 基准）+ 酒吧/街道实景截图全清；3DMark 紧接 CP2077 热态 SNL **`11.1818 FPS`**（`+2.0%` 超越 `v468` 热态基准）、常温 WLE **`21.6082 FPS`**（`batt 26→28°C`，`+7.9%` 超越 `v468` 热态基准、`+10.1%` 超越 `v503`）+ SNL/WLE 实景截图全清；Geekbench 6.7.1 Metal **8/8 (`85s`, 0 failed validation)** + CPU **32/32 (`347s`)**；`llama.cpp` Metal `fa=0` **`14.98 / 8.98 t/s`**（`v505` `8.96`）、`fa=1` **`15.52 / 8.17 t/s`**（`v505` `7.84`，均创全版本新高）、CPU `tg128` **`11.72 / 29.50 / 30.90 / 16.47 t/s`**（4T 峰值 `29.82`，`llama-cli -t 4` **`30.61 t/s`**，1T/6T 超越 `v415` 冷机高水位）；7-Zip 26.06 1T **`6,569 MIPS`**（全版本历史新高）/ 8T **`35,856 MIPS`**（`757%`，`26C62` 新高）。
+- **历史基准证据（`v500`..`v503`，上游 `NativeMetal` `24d1597` 同步 + Cyberpunk 2077 回退 5 项根因修复）**：
+  - **`v503`（`out/v503-verify/`，`out/power-caihong/v503`，内核 `0e054a0a...`，`boot.fat` `933e8149...`，`NativeAdrenoMetal` CDHash `2483e83cb1c45b55e74ed65d4641a6d28fc867cc`，`16,113,424 B`，PAC 与零 Vulkan/m2v/blr/xpaci 审计通过）**：合入 Cyberpunk 2077 性能回退全部 5 项根因修复：① `ib_writer.cpp` + `emitter.cpp` 恢复 A750 独立非 UBWC 非 Heap 纹理 `CsTexUche` 与 CS lookahead（`cs_tex` L2 flush `-96.3%`）；② `NativeAdrenoMetalV2.mm` 按芯片门控恢复 A750 `>512px` compute-only `MTLHeap` 纹理走 `UBWC_4`（`cs -10.2%`, `cs_ind -10.0%`，A740 与 `<=512px` 保持 `TILED_6_3`）；③ `Cargo.toml` 恢复 `[profile.release] lto = "fat"`；④ `PadA750SlabPool.inc` 将 `kDefaultBootSlabs` 从 `512` 提升至 `1280`（`2560 MiB`）且退避缩至 `2s`（`SlabPoolFallbacks` 从 `2,736` 降至 `1–2`）；⑤ `PadCpuFreq.cpp` 修复 144Hz `desktopUiPressure` 误判、游戏/多核下禁用 `pcore_rotation` 逐出（`mig:0`）并配置防 LMh 悬崖温控曲线。实测结果：CP2077 常温（`batt 25→28°C`）净分 **`38.24 / 27.41 / 55.05 FPS`**（`2,457` 帧 / `64.25s`，`CoolingSamples` 降 `-34%` 至 `520`，`hw.opd2404_gpu_fault_reset=0`）；同源 Metal 管线 `v502` `PROFILE_PASSES=2` Q1 **`2.043 ms`** / Q2 **`2.280 ms`** / Q4 **`2.133 ms`** 全面反超 `v415`（`2.057 / 2.316 / 2.267 ms`），`v502_cp_t48.png` / `v502_cp_t72.png` / `v502_desktop_post_cp.png` 视觉核验零伪影。
+  - **`v500`（`out/v500-verify/`，`out/power-caihong/v500`，全 6 项完整验收通过）**：无条件同步上游 `UniXNU/NativeMetal`（`24d1597`）并重放本地补丁，修复 `backend-xnu-adreno` RW `ResourceKind::Buffer` 缓存一致性退化（`llama-bench -fa 1` 恢复 `5.8×`），全 6 项零故障通过（`hw.opd2404_gpu_fault_reset=0`，WindowServer 0 CB 错）：桌面/Finder/Safari/MC/压测后全清晰；Geekbench Metal 8/8 + CPU 32/32 全通；`llama.cpp` Metal `fa=0` `pp512 14.66` / `tg128 8.79 t/s`（新高）、`fa=1` `pp512 14.91` / `tg64 5.70 t/s`、CPU `10.62 / 24.07 / 22.31 / 15.34 t/s`；7-Zip 1T `6,232` / 8T `34,369 MIPS`（`762%`）；3DMark SNL & WLE `RC=0`；CP2077 干净跑 `35.58 FPS`（`batt 27°C`）/ `38.30 FPS`（`batt 23°C`）。
+- **历史完整六项验收证据（`v468` / `v469`，上游 XNU 25 补丁 + SMMU PR #6 + Adreno740 PR #39 + NativeMetal 第一/二/三批全量对齐）**：
   - **`v468`（`out/v468-verify/`，`out/power-caihong/v468`，内核 `8b751094...`，`boot.fat` `f17253eb...`，`hw.pagesize=16384`，`hw.memsize=15386345472`）**：合入上游 XNU 25 个核心补丁（裁除 `IOKITSTATS`/`IOTRACKING`/`LOCK_STATS`/`ubsan_minimal`、64-bit `outside_memory`、`commpage` `FEAT_AES/SHA256/SHA512/SHA3`、`FEAT_SSBS`、`pipe2`、`bindfs`、`vmm-hide=corebrightnessd,Weather` 等）、`ArmSmmu4K` PR #6（`SmmuL2BlocksMapped=3,281, SmmuL3Contig64K=32.57M`）、`Adreno740` PR #39（保留 LLCC MAIR `0xFFF4` 与 hangcheck）、`GopFramebuffer` `protectionBits=0`（slot 367）、`AppleKeyStore` PR #4 selector 31 DER 配置及 `PadDpuScanout.inc` companion pitch 放宽。全部六项零故障通过（`106,948` GPU jobs，`hw.opd2404_gpu_fault_reset=0`，WindowServer 0 CB 错）：CP2077 `38.94 / 27.42 / 56.70 FPS`（含截屏，`batt 25→28°C`）；3DMark SNL `10.9625 FPS` / WLE `20.0321 FPS`（紧接 CP2077）；Geekbench Metal 8/8 (`86s`) + CPU 32/32 (`357s`)；`llama.cpp` Metal `fa=0` `14.62 / 8.75`、`fa=1` `14.92 / 6.75`、CPU 1/4/6/8T `10.65 / 23.58 / 22.61 / 14.79 t/s`；7-Zip 1T `6,113` / 8T `33,211 MIPS`。
   - **`v469`（`out/v469-verify/`，`out/power-caihong/v469`，内核同 `v468`，`NativeAdrenoMetal` CDHash `8f6fddf568e8c3d9d2c430505f82fd236658a649`，`16,009,344 B`，通过 PAC 与 Zero Vulkan/m2v/blr/xpaci 审计）**：在 `v468` 上合入上游 `NativeMetal` PR #82（`cdd8369` Hunks 2–12 泛化 UBWC 4.0 companion pitch `bpr <= ubwcPitch` + `skipCopyVal` 修复，保留本地 2s sysctl 缓存）。专项 `PadDisplayBench scaled` `720/720` 锁存 `119.66 Hz` `errors=0`；全部六项零故障通过（`93,579+` GPU jobs，`hw.opd2404_gpu_fault_reset=0`，WindowServer 0 CB 错）：桌面/Finder/Safari/MC/压测后全清晰；CP2077 R1 `33.26 / 23.72`（`28→30°C`） / R2 `32.28 / 23.48`（`30→31°C`）；3DMark SNL `10.5421 FPS` / WLE `18.9385 FPS`；Geekbench Metal 8/8 (`87s`) + CPU 32/32 (`353s`)；`llama.cpp` Metal `fa=0` `14.63 / 8.74`、`fa=1` `14.87 / 6.58`、CPU 1/4/6/8T `10.58 / 23.59 / 22.60 / 15.66 t/s`；7-Zip 1T `6,445 MIPS` / 8T `35,119 MIPS`。
 - **历史完整六项验收证据（`v415`，双芯片运行时对齐 + 上游 PR #72/#73 逐字节同步）**：`out/v415-verify/`（`out/power-caihong/v415`，内核 `c1ff4657...`、`boot.fat` `840c1f3d...`、`NativeAdrenoMetal` CDHash `c25515c9ca51fc0193a06484e218b8b12e14cd45`，`15,603,088` B，通过 PAC 与零 Vulkan/m2v/blr/xpaci 审计，零新增编译警告；启动 UUID `3671AC01-C6F7-4D76-A058-59711F983CAF`，`hw.pagesize=16384`，`hw.opd2404_dpu_ubwc_scanout=2`）

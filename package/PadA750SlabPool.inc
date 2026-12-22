@@ -41,13 +41,13 @@ volatile uint32_t pad_slab_pool_stats[8] = {};
 namespace {
 
 constexpr uint32_t kMaxSlabs = 1792u;           /* 3584 MiB max cap (heavy 3D/compute) */
-constexpr uint32_t kDefaultBootSlabs = 512u;    /* 1024 MiB warm floor at boot (desktop/3DMark/llama) */
+constexpr uint32_t kDefaultBootSlabs = 1280u;   /* 2560 MiB warm floor at boot (covers AAA 3D working set without 4K TLB fallback) */
 constexpr uint32_t kWarmFreeSlabs = 64u;        /* 128 MiB free 2 MiB headroom when shrinking */
 constexpr uint32_t kReclaimHighFreeSlabs = 128u;/* 256 MiB free 2 MiB hysteresis threshold */
 constexpr uint32_t kBatchLimit = 16u;           /* Max slabs grown/reaped per lock round */
 constexpr uint32_t kGrowBurstMin = 8u;          /* Pre-warm 16 MiB burst per dynamic grow */
 constexpr uint32_t kReapRingCap = kMaxSlabs + 1u;
-constexpr uint64_t kGrowBackoffNs = UINT64_C(30000000000); /* 30 s backoff on 2 MiB grow failure */
+constexpr uint64_t kGrowBackoffNs = UINT64_C(2000000000); /* 2 s backoff on transient 2 MiB grow failure */
 
 constexpr uint64_t kSlabBytes = UINT64_C(2) << 20;
 constexpr uint64_t kSlabMask = kSlabBytes - 1u;

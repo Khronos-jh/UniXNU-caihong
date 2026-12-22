@@ -24,11 +24,15 @@
 
 extern "C" {
 extern uint64_t opd2404_cpu_idle_mach(int cpu) __attribute__((weak_import));
+extern void opd2404_cpu_idle_nudge_wfi_cores(void) __attribute__((weak_import));
+extern bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern void opd2404_sched_set_pcore_rotation(uint64_t preferred_bitmask, uint64_t migration_bitmask) __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint32_t opd2404_gpu_busy_pct __attribute__((weak_import));
 extern uint32_t opd2404_display_cadence[11] __attribute__((weak_import));
 extern uint32_t opd2404_direct_latches __attribute__((weak_import));
+extern int opd2404_panel_active_hz __attribute__((weak_import));
+extern int opd2404_panel_auto_hz __attribute__((weak_import));
 extern volatile int32_t opd2404_thermal_now[8] __attribute__((weak_import));
 extern void opd2404_thermal_sample(void) __attribute__((weak_import));
 extern unsigned armcpu_pad_sgi_probe(char *out, unsigned size) __attribute__((weak_import));
@@ -133,6 +137,9 @@ volatile uint32_t gCurBusyPm[kDomains];
 volatile uint64_t gRotPrefMask = 0;
 volatile uint64_t gRotMigMask = 0;
 volatile uint32_t gRotChanges = 0;
+volatile uint32_t gObsActiveGaming = 0;
+volatile uint32_t gObsUiBoost = 0;
+volatile uint32_t gObsDisplayHz = 0;
 
 inline uint32_t rd32(uintptr_t base, uint32_t reg) {
     return *reinterpret_cast<volatile uint32_t *>(base + reg);
@@ -426,7 +433,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t uiBoostHoldAbs = 0, uiBoostEnd = 0;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
     nanoseconds_to_absolutetime(600000000ull, &gameHoldAbs);
-    nanoseconds_to_absolutetime(200000000ull, &uiBoostHoldAbs);
+    nanoseconds_to_absolutetime(400000000ull, &uiBoostHoldAbs);
     uint32_t prevBeforeMiss = &opd2404_display_cadence
         ? __atomic_load_n(&opd2404_display_cadence[6], __ATOMIC_RELAXED) : 0u;
     uint32_t prevUntilMiss = &opd2404_display_cadence
@@ -439,6 +446,9 @@ void governorThread(void *, wait_result_t) {
     uint32_t recent = 0;
     uint64_t subWinNs = 0;
     uint32_t subWinCount = 0;
+    uint64_t latchWinNs = 0;
+    uint32_t latchWinCount = 0;
+    uint32_t displayLatchHz = 0;
     uint64_t sustainedGpuNs = 0;
     uint64_t sustainedHighGpuNs = 0;
     uint64_t coolGpuNs = 0;
@@ -448,7 +458,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t busyNs[kDomains] = {};
     uint32_t changes[kDomains] = {};
     bool fastPoll = false;
-    unsigned thermTick = 0;
+    uint64_t thermNs = 0;
     uint64_t curRotPref = 0ULL;
     uint64_t curRotMig = 0ULL;
     bool d2Avoided = false;
@@ -462,15 +472,27 @@ void governorThread(void *, wait_result_t) {
     uint8_t highStreak[kDomains] = {};
 
     for (;;) {
-        IOSleep(fastPoll ? 8 : 16);
+        const bool dispAsleep = (&opd2404_gop_asleep != nullptr) && opd2404_gop_asleep();
+        // Keep awake idle polling at 16 ms (100 ms only during display sleep) so cold clicks
+        // on the fullscreen button / Mission Control never wait 48 ms before CPU frequency ramps.
+        IOSleep(fastPoll ? 8 : (dispAsleep ? 100 : 16));
+        const uint64_t t = mach_absolute_time();
+        const uint64_t dt = t - lastT;
+        lastT = t;
+        if (!dt) continue;
+
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(dt, &ns);
+        winNs += ns;
+        thermNs += ns;
         // Refresh TSENS every ~250 ms so CPU thermal throttling responds rapidly before
         // SM8650 hardware critical shutdown (~110-115 C) can pull PS_HOLD low.
-        if ((++thermTick & 15u) == 0u && opd2404_thermal_sample) {
+        if (thermNs >= 250000000ull && opd2404_thermal_sample) {
+            thermNs = 0;
             opd2404_thermal_sample();
         }
         int32_t domTempMc[kDomains] = {0, 0, 0, 0};
         int32_t maxCpuTempMc = 0;
-        int32_t gpuTempMc = 0;
         if (&opd2404_thermal_now) {
             for (unsigned d = 0; d < kDomains; ++d) {
                 const int32_t tmc = __atomic_load_n(&opd2404_thermal_now[d], __ATOMIC_RELAXED);
@@ -481,70 +503,10 @@ void governorThread(void *, wait_result_t) {
             }
             const int32_t cpuss = __atomic_load_n(&opd2404_thermal_now[4], __ATOMIC_RELAXED);
             if (cpuss > maxCpuTempMc && cpuss < 150000) maxCpuTempMc = cpuss;
-            const int32_t gtmc = __atomic_load_n(&opd2404_thermal_now[5], __ATOMIC_RELAXED);
-            if (gtmc > 0 && gtmc < 150000) gpuTempMc = gtmc;
         }
-        const uint64_t t = mach_absolute_time();
-        const uint64_t dt = t - lastT;
-        lastT = t;
-        if (!dt) continue;
-
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(dt, &ns);
-        winNs += ns;
 
         const uint32_t gpuBusyPct = &opd2404_gpu_busy_pct
             ? __atomic_load_n(&opd2404_gpu_busy_pct, __ATOMIC_RELAXED) : 100u;
-        uint32_t submitDelta = 0u;
-        if (frameAbs && &native_adreno_method_stats) {
-            const uint32_t now = native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
-            submitDelta = now - submits;
-            recent = ((recent << 1) | (submitDelta != 0u ? 1u : 0u)) & 15u;
-            if (submitDelta != 0u) {
-                frameEnd = t + frameAbs;
-                subWinCount += submitDelta;
-            }
-            submits = now;
-            subWinNs += ns;
-            // Classify sustained 3D gaming (thermal-sharing CPU/L3/DDR clamp) quickly enough
-            // that Cyberpunk 2077 enters activeGaming during early loading (~1.2 s @ >=75% GPU
-            // or >=74 C) BEFORE d2 boils to 90+ C, while short/cool 120 Hz desktop animations
-            // (40-65 C, <1.6 s, moderate GPU load) never trip activeGaming. Decay smoothly on
-            // brief loading pauses instead of hard-resetting at 500 ms.
-            if (t < frameEnd && gpuBusyPct >= 75u) {
-                sustainedHighGpuNs += ns;
-                sustainedGpuNs += ns;
-                coolGpuNs = 0;
-            } else if (t < frameEnd && gpuBusyPct >= 55u) {
-                sustainedGpuNs += ns;
-                sustainedHighGpuNs = (sustainedHighGpuNs > ns / 2u) ? (sustainedHighGpuNs - ns / 2u) : 0;
-                coolGpuNs = 0;
-            } else if (gpuBusyPct < 40u || t >= frameEnd) {
-                coolGpuNs += ns;
-                sustainedHighGpuNs = (sustainedHighGpuNs > ns) ? (sustainedHighGpuNs - ns) : 0;
-                sustainedGpuNs = (sustainedGpuNs > ns / 2u) ? (sustainedGpuNs - ns / 2u) : 0;
-                if (coolGpuNs >= 2500000000ull) {
-                    sustainedGpuNs = 0;
-                    sustainedHighGpuNs = 0;
-                    coolGpuNs = 0;
-                }
-            }
-            if (subWinCount >= 6u &&
-                ((sustainedHighGpuNs >= 1200000000ull && gpuBusyPct >= 75u) ||
-                 (sustainedGpuNs >= 2200000000ull && gpuBusyPct >= 58u) ||
-                 (gpuTempMc >= 88000 && gpuBusyPct >= 58u) ||
-                 (maxCpuTempMc >= 74000 && gpuBusyPct >= 62u))) {
-                gameEnd = t + gameHoldAbs;
-                subWinNs = 0;
-                subWinCount = 0;
-            } else if (subWinNs >= 250000000ull) {
-                subWinNs = 0;
-                subWinCount = 0;
-            }
-        }
-        const bool framing = t < frameEnd;
-        const bool activeGaming = t < gameEnd;
-        if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
         const uint32_t curBeforeMiss = &opd2404_display_cadence
             ? __atomic_load_n(&opd2404_display_cadence[6], __ATOMIC_RELAXED) : 0u;
         const uint32_t beforeMissDelta = curBeforeMiss - prevBeforeMiss;
@@ -557,6 +519,74 @@ void governorThread(void *, wait_result_t) {
             ? __atomic_load_n(&opd2404_direct_latches, __ATOMIC_RELAXED) : 0u;
         const uint32_t latchDelta = curLatches - prevLatches;
         prevLatches = curLatches;
+        latchWinNs += ns;
+        latchWinCount += latchDelta;
+        if (latchWinNs >= 250000000ull) {
+            const uint64_t ms = latchWinNs / 1000000ull;
+            displayLatchHz = ms ? static_cast<uint32_t>((static_cast<uint64_t>(latchWinCount) * 1000ull) / ms) : 0u;
+            __atomic_store_n(&gObsDisplayHz, displayLatchHz, __ATOMIC_RELAXED);
+            latchWinNs = 0;
+            latchWinCount = 0;
+        }
+        const int activePanelHz = &opd2404_panel_active_hz
+            ? __atomic_load_n(&opd2404_panel_active_hz, __ATOMIC_RELAXED) : 120;
+        const int autoPanelHz = &opd2404_panel_auto_hz
+            ? __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_RELAXED) : 0;
+        const bool highRefreshUi = (activePanelHz >= 90) || (autoPanelHz != 0);
+
+        uint32_t submitDelta = 0u;
+        if (frameAbs && &native_adreno_method_stats) {
+            const uint32_t now = native_adreno_method_stats[5][0] + native_adreno_method_stats[19][0] + native_adreno_method_stats[21][0];
+            submitDelta = now - submits;
+            recent = ((recent << 1) | (submitDelta != 0u ? 1u : 0u)) & 15u;
+            if (submitDelta != 0u) {
+                frameEnd = t + frameAbs;
+                subWinCount += submitDelta;
+            }
+            submits = now;
+            subWinNs += ns;
+            // Classify genuine sustained 3D gaming / GPU benchmarks (Cyberpunk 2077, 3DMark,
+            // Geekbench Metal, llama-bench) while ensuring 120/144 Hz macOS desktop compositing
+            // (Stage Manager, Liquid Glass, live animated strip windows actually latching >= 68 Hz
+            // at < 80% GPU busy) NEVER falsely trips activeGaming and kills uiDeadlineBoost!
+            // NOTE: Do NOT gate desktopUiPressure on beforeMissDelta alone — a 35-60 FPS 3D game
+            // on a 144 Hz panel trips beforeMiss ~45x/sec and would otherwise lock game=0 ui=1,
+            // disabling all gaming thermal/efficiency shaping and boiling CPU into LMh throttling.
+            const bool desktopUiPressure = highRefreshUi &&
+                (displayLatchHz >= 68u) && (gpuBusyPct < 80u);
+            if (t < frameEnd && gpuBusyPct >= 80u) {
+                sustainedHighGpuNs += ns;
+                sustainedGpuNs += ns;
+                coolGpuNs = 0;
+            } else if (t < frameEnd && gpuBusyPct >= 62u && !desktopUiPressure) {
+                sustainedGpuNs += ns;
+                sustainedHighGpuNs = (sustainedHighGpuNs > ns / 2u) ? (sustainedHighGpuNs - ns / 2u) : 0;
+                coolGpuNs = 0;
+            } else if (gpuBusyPct < 50u || t >= frameEnd || desktopUiPressure) {
+                coolGpuNs += ns;
+                sustainedHighGpuNs = (sustainedHighGpuNs > ns) ? (sustainedHighGpuNs - ns) : 0;
+                sustainedGpuNs = (sustainedGpuNs > ns / 2u) ? (sustainedGpuNs - ns / 2u) : 0;
+                if (coolGpuNs >= 2000000000ull) {
+                    sustainedGpuNs = 0;
+                    sustainedHighGpuNs = 0;
+                    coolGpuNs = 0;
+                }
+            }
+            if (subWinCount >= 6u &&
+                ((sustainedHighGpuNs >= 1200000000ull && gpuBusyPct >= 75u) ||
+                 (!desktopUiPressure && sustainedGpuNs >= 2200000000ull && gpuBusyPct >= 62u))) {
+                gameEnd = t + gameHoldAbs;
+                subWinNs = 0;
+                subWinCount = 0;
+            } else if (subWinNs >= 250000000ull) {
+                subWinNs = 0;
+                subWinCount = 0;
+            }
+        }
+        const bool framing = t < frameEnd;
+        const bool activeGaming = t < gameEnd;
+        __atomic_store_n(&gObsActiveGaming, activeGaming ? 1u : 0u, __ATOMIC_RELAXED);
+        if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
         for (unsigned c = 0; c < kCpus; ++c) {
@@ -567,16 +597,18 @@ void governorThread(void *, wait_result_t) {
             const unsigned d = kCpuDomain[c];
             if (b > busy[d]) busy[d] = b;
         }
-        // Instant 1st-tick boost on 120 Hz desktop animations (!activeGaming) so WindowServer
+        // Instant 1st-tick boost on 120/144 Hz desktop animations (!activeGaming) so WindowServer
         // never spends the first 30-50 ms of an animation crawling on a 480-499 MHz cold core.
-        if (framing && !activeGaming &&
+        // Skip at low ProMotion refresh rates (< 90 Hz) so 30/48/50/60 Hz idle & video stay cool.
+        if (!activeGaming && highRefreshUi &&
             (beforeMissDelta >= 1u || untilMissDelta >= 1u ||
              ((latchDelta >= 1u || submitDelta >= 2u) &&
-              (busy[1] >= 450u || busy[2] >= 450u || busy[3] >= 450u ||
-               ewmaBusy[2] >= 450u || ewmaBusy[3] >= 450u)))) {
+              (busy[1] >= 250u || busy[2] >= 250u || busy[3] >= 250u ||
+               ewmaBusy[2] >= 250u || ewmaBusy[3] >= 250u)))) {
             uiBoostEnd = t + uiBoostHoldAbs;
         }
-        const bool uiDeadlineBoost = framing && !activeGaming && (t < uiBoostEnd);
+        const bool uiDeadlineBoost = !activeGaming && highRefreshUi && (t < uiBoostEnd);
+        __atomic_store_n(&gObsUiBoost, uiDeadlineBoost ? 1u : 0u, __ATOMIC_RELAXED);
         for (unsigned d = 0; d < kDomains; ++d) {
             if (busy[d] >= 880) {
                 if (highStreak[d] < 8) ++highStreak[d];
@@ -600,7 +632,11 @@ void governorThread(void *, wait_result_t) {
         const uint64_t avgPBusy = (ewmaBusy[1] * 2u + ewmaBusy[2] + ewmaBusy[3] * 3u) / 6u;
         const uint64_t blendedPBusy = (avgPBusy > maxPBusy / 2u) ? avgPBusy : (maxPBusy / 2u);
         const bool heavyCpuGaming = activeGaming && (maxPBusy >= 700u || blendedPBusy >= 550u);
-        const bool gpuSaturated = activeGaming && (gpuBusyPct >= 94u);
+        // When the GPU is >= 95% saturated (e.g. 3DMark SNL/WLE), capping CPU clusters to
+        // kGpuSatMaxKHz (~1.2-1.4 GHz) naturally lifts their busy% into 65-80%. Keep
+        // gpuSaturated latched up to maxPBusy < 850pm so the CPU doesn't ping-pong back to
+        // 2.75 GHz and boil X4 Prime (d2) to 95+ C right next to Adreno 750.
+        const bool gpuSaturated = activeGaming && (gpuBusyPct >= 95u) && (maxPBusy < 850u);
         const bool cpuStarvingGpu = heavyCpuGaming && (gpuBusyPct < 92u);
         // v452: Strict 4-way workload isolation:
         // 1. Pure CPU (!activeGaming && gpuBusyPct < 25%): 100% uncapped turbo + full L3/DDR.
@@ -635,22 +671,36 @@ void governorThread(void *, wait_result_t) {
             unsigned effCapIdx = l.count - 1;
             uint32_t obsStateKHz = 0u;
 
-            // Per-cluster independent DVFS at SM8650's low-voltage efficiency knee:
-            // Each cluster scales from its own utilization (target ~78%, utilMul=128) so
-            // lightly-loaded clusters (e.g. X4 d2 @ 25% busy, d1 @ 42% busy) stay in the
-            // ~1.55-1.75 GHz low-voltage band instead of burning ~1.0V at 2.55-2.75 GHz,
-            // while any busy cluster ramps immediately up to kGameMaxKHz to lock 60.0 FPS.
-            // Pure CPU workloads (!activeGaming) remain completely uncapped.
+            // Frequency-anchored per-cluster DVFS (anchored on max freq l.khz[l.count - 1],
+            // NOT recursive on l.khz[cur[d]], which previously created a positive-feedback
+            // death spiral whenever effLoad < 80% and trapped barrier-synced parallel clusters
+            // at 480/499 MHz!). Idle clusters (< 12% busy) still drop cleanly to minKHz.
             unsigned want = l.count - 1;
             const uint64_t effLoad = (uiDeadlineBoost && d > 0 && busy[d] > effBusy) ? busy[d] : effBusy;
-            const uint64_t maxJumpBusy = (uiDeadlineBoost && d > 0) ? 620u : 820u;
+            const uint64_t maxJumpBusy = (uiDeadlineBoost && d > 0) ? 620u : 800u;
             if (effLoad < maxJumpBusy) {
                 const uint64_t utilMul = activeGaming
-                    ? (gpuSaturated ? 118u : ((d == 2) ? 138u : 128u))
-                    : ((uiDeadlineBoost && d > 0) ? 160u : ((framing && d > 0) ? 135u : 125u));
-                const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * effLoad * utilMul / 100000;
+                    ? (gpuSaturated ? 100u : ((d == 2) ? 130u : 122u))
+                    : ((uiDeadlineBoost && d > 0) ? 145u : ((framing && d > 0) ? 130u : 125u));
+                const uint64_t need = static_cast<uint64_t>(l.khz[l.count - 1]) * effLoad * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
+            }
+            // Sibling-cluster barrier coordination for pure-CPU parallel workloads (llama.cpp
+            // CPU 4T/6T/8T, 7-Zip 8T, Geekbench Multi-Core): when one P-core cluster is heavily
+            // loaded (>= 70%), keep any participating sibling cluster out of low-clock straggler
+            // states while waiting on thread-pool barriers.
+            if (!activeGaming && maxPBusy >= 700u) {
+                uint32_t sibPct = 0u;
+                if (d > 0 && (effLoad >= 300u || busy[d] >= 300u)) sibPct = 100u;
+                else if (d > 0 && (effLoad >= 150u || busy[d] >= 150u)) sibPct = 85u;
+                else if (d == 0 && maxPBusy >= 750u && (effLoad >= 350u || busy[0] >= 350u)) sibPct = 100u;
+                else if (d == 0 && maxPBusy >= 750u && (effLoad >= 200u || busy[0] >= 250u)) sibPct = 85u;
+                if (sibPct > 0u) {
+                    const uint32_t sibKHz = static_cast<uint32_t>(
+                        (static_cast<uint64_t>(l.khz[l.count - 1]) * sibPct) / 100u);
+                    while (want + 1 < l.count && l.khz[want] < sibKHz) ++want;
+                }
             }
             if (effBusy >= 350 && cur[d] < l.count) {
                 const uint32_t stateKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
@@ -664,13 +714,14 @@ void governorThread(void *, wait_result_t) {
                     }
                 }
             }
-            if (framing) {
+            if (framing || uiDeadlineBoost) {
                 // During 99% GPU-bound 3D workloads (activeGaming && !cpuStarvingGpu), do not
                 // pin idle CPU clusters (especially X4 prime d2) to the 60% framing floor; let
                 // them drop to minKHz (~672 MHz, matching stock Android) so CPU die heat does
                 // not soak the adjacent GPU. Busy clusters (>=50%) and CPU-bound scenes
                 // (cpuStarvingGpu) and 120 Hz desktop animations (!activeGaming) keep full floors.
-                const uint32_t baseFloorPct = (activeGaming && !cpuStarvingGpu) ? 0u : gFramePct;
+                const uint32_t baseFloorPct = (activeGaming && !cpuStarvingGpu)
+                    ? 0u : (framing ? gFramePct : 0u);
                 uint32_t floorKHz = static_cast<uint32_t>(
                     (static_cast<uint64_t>(l.khz[l.count - 1]) * baseFloorPct) / 100u);
                 if (activeGaming && cpuStarvingGpu && maxPBusy >= 350) {
@@ -685,12 +736,14 @@ void governorThread(void *, wait_result_t) {
                         if (floorKHz < kGameFloorKHz[d]) floorKHz = kGameFloorKHz[d];
                     }
                 } else if (uiDeadlineBoost && d > 0 && (busy[d] >= 350u || effBusy >= 300u)) {
-                    // v450/v451: 120 Hz UI/WindowServer deadline pressure: lift active d3 to 88%
-                    // (~2.75 GHz efficiency knee, avoiding >1.05V 3.15 GHz LMh bounce), while
-                    // keeping hot d2 (>=88 C) out of high-voltage spikes.
+                    // 120/144 Hz UI/WindowServer deadline pressure: lift active d3 to 92%
+                    // (~2.90 GHz) and active d2 to 86% (< 90 C) so WindowServer + Stage Manager
+                    // compositing finishes within the 6.94 ms 144 Hz frame budget.
                     const uint32_t uiPct = (d == 3)
-                        ? 88u
-                        : ((d == 2 && domTempMc[2] >= 88000) ? 62u : 78u);
+                        ? ((domTempMc[3] >= 91000) ? 84u : 92u)
+                        : ((d == 2)
+                            ? ((domTempMc[2] >= 90000) ? 72u : 86u)
+                            : 80u);
                     const uint32_t uiKHz = static_cast<uint32_t>(
                         (static_cast<uint64_t>(l.khz[l.count - 1]) * uiPct) / 100u);
                     if (floorKHz < uiKHz) floorKHz = uiKHz;
@@ -756,15 +809,33 @@ void governorThread(void *, wait_result_t) {
                 unsigned capPct = 100u;
                 if (heavyCpuGaming && !gpuSaturated) {
                     if (d == 2) {
-                        if (effTempMc >= 97000) capPct = 38u;
-                        else if (effTempMc >= 94000) capPct = 58u;
-                        else if (effTempMc >= 91000) capPct = 68u;
-                        else if (effTempMc >= 87000) capPct = 78u;
+                        // X4 Prime (cpu7) sits adjacent to gpuss and triggers hardware LMh
+                        // bang-bang droop (down to 480-672 MHz) above ~2.0 GHz at >=92 C.
+                        // Hold it on SM8650's low-voltage knee so it sustains 1.5-2.0 GHz
+                        // continuously instead of collapsing to 672 MHz and soaking the GPU.
+                        if (effTempMc >= 95000) capPct = 46u;
+                        else if (effTempMc >= 92000) capPct = 54u;
+                        else if (effTempMc >= 89000) capPct = 62u;
+                        else if (effTempMc >= 85000) capPct = 72u;
+                    } else if (d == 3) {
+                        // A720-high (cpu2..4, 3 cores) has the widest LMh headroom on SM8650:
+                        // sustain 2.39-2.64 GHz below 94 C and 2.13 GHz at 94-96 C with minimal LMh.
+                        if (effTempMc >= 97000) capPct = 50u;
+                        else if (effTempMc >= 94000) capPct = 68u;
+                        else if (effTempMc >= 91000) capPct = 76u;
+                        else if (effTempMc >= 88000) capPct = 84u;
+                    } else if (d == 1) {
+                        // A720-low (cpu5..6) hits LMh bang-bang (499-729 MHz) above ~1.9 GHz
+                        // at >=92 C; stay smoothly below the cliff for higher effective clocks.
+                        if (effTempMc >= 95000) capPct = 50u;
+                        else if (effTempMc >= 92000) capPct = 60u;
+                        else if (effTempMc >= 89000) capPct = 70u;
+                        else if (effTempMc >= 85000) capPct = 80u;
                     } else if (effTempMc >= 89000) {
-                        if (effTempMc >= 98000) capPct = 36u;
-                        else if (effTempMc >= 95000) capPct = 54u;
+                        if (effTempMc >= 98000) capPct = 40u;
+                        else if (effTempMc >= 95000) capPct = 55u;
                         else if (effTempMc >= 92000) capPct = 68u;
-                        else capPct = 80u;
+                        else capPct = 78u;
                     }
                 } else if (activeGaming) {
                     if (d == 2) {
@@ -780,28 +851,28 @@ void governorThread(void *, wait_result_t) {
                         else { capPct = (d == 0) ? 72u : 74u; }
                     }
                 } else if (warmUiGpu) {
-                    // v451/v452: Sustained warm GPU+UI compositing (e.g. macOS Weather / Liquid Glass,
-                    // 25-58% GPU busy, !activeGaming): keep d3 right at SM8650's zero-LMh perf/watt
-                    // knee (2.59-2.75 GHz @ 84-90 C) and keep adjacent d0/d1/d2 cool so d3 never
-                    // boils into the 93 C hardware LMh cliff. Pure CPU workloads (gpuBusy < 25%)
-                    // remain completely uncapped in the else branch.
+                    // Sustained warm GPU+UI compositing (Stage Manager / Liquid Glass / Weather,
+                    // 25-78% GPU busy, !activeGaming): smooth thermal tiers without a cliff at
+                    // 85 C on d2 (which previously dropped X4 3302->2035 MHz and ping-ponged
+                    // P-core rotation 300+ times) while keeping safe LMh protection >= 91-95 C.
                     const int32_t domT = (domTempMc[d] > 0) ? domTempMc[d] : effTempMc;
                     if (d == 3) {
-                        if (domT >= 94000) capPct = 70u;
-                        else if (domT >= 91000) capPct = 78u;
-                        else if (domT >= 88000) capPct = 84u;
-                        else if (domT >= 84000) capPct = 88u;
+                        if (domT >= 95000) capPct = 74u;
+                        else if (domT >= 92000) capPct = 82u;
+                        else if (domT >= 89000) capPct = uiDeadlineBoost ? 90u : 86u;
+                        else if (domT >= 85000) capPct = uiDeadlineBoost ? 94u : 90u;
                     } else if (d == 2) {
-                        if (domT >= 93000) capPct = 42u;
-                        else if (domT >= 89000) capPct = 50u;
-                        else if (domT >= 85000) capPct = 62u;
+                        if (domT >= 95000) capPct = 58u;
+                        else if (domT >= 92000) capPct = 70u;
+                        else if (domT >= 89000) capPct = 80u;
+                        else if (domT >= 86000) capPct = 88u;
                     } else if (d == 1) {
-                        if (domT >= 93000) capPct = 52u;
-                        else if (domT >= 89000) capPct = 60u;
-                        else if (domT >= 85000) capPct = 68u;
+                        if (domT >= 94000) capPct = 62u;
+                        else if (domT >= 91000) capPct = 72u;
+                        else if (domT >= 87000) capPct = 82u;
                     } else {
-                        if (domT >= 90000) capPct = 54u;
-                        else if (domT >= 86000) capPct = 62u;
+                        if (domT >= 91000) capPct = 58u;
+                        else if (domT >= 87000) capPct = 68u;
                     }
                 } else {
                     if (d == 2) {
@@ -853,7 +924,7 @@ void governorThread(void *, wait_result_t) {
             khzNs[d] += static_cast<uint64_t>(l.khz[cur[d]]) / 1000 * ns;
             busyNs[d] += busy[d] * ns / 10;
         }
-        fastPoll = framing || maxPBusy >= 500;
+        fastPoll = framing || uiDeadlineBoost || maxPBusy >= 500;
         // Sustained 1T/8T pure-CPU load (7-Zip -mmt1 / Geekbench / llama CPU), active 120 Hz
         // single-thread UI compositing, and heavy CPU-bound 3D gaming (maxPBusy >= 82%)
         // get full L3/DDR scaling from maxPBusy; idle and light 3D gaming use blendedPBusy.
@@ -881,17 +952,21 @@ void governorThread(void *, wait_result_t) {
                         wantL3 = (gL3Levels.count - 1) / 3;
                     }
                 }
-                if (uiDeadlineBoost && maxPBusy >= 400u) {
+                if (uiDeadlineBoost) {
                     const int32_t d3T = (domTempMc[3] > 0) ? domTempMc[3] : maxCpuTempMc;
-                    const unsigned uiL3Pct = (d3T < 86000) ? 85u : 75u;
+                    const unsigned uiL3Pct = (maxPBusy >= 400u)
+                        ? ((d3T < 86000) ? 85u : 75u)
+                        : 60u;
                     const unsigned uiL3 = ((gL3Levels.count - 1) * uiL3Pct) / 100u;
                     if (wantL3 < uiL3) wantL3 = uiL3;
                 }
                 if (warmUiGpu && gL3Levels.count > 8) {
-                    // v451/v452: Keep L3 off the 2035 MHz max-voltage rail during warm GPU+UI compositing
-                    // (~1.5W saved, keeping d3 below the 93 C LMh cliff).
+                    // Keep L3 off the 2035 MHz max-voltage rail during warm GPU+UI compositing
+                    // while giving active 120/144 Hz uiDeadlineBoost enough L3 headroom (< 92 C).
                     const int32_t d3T = (domTempMc[3] > 0) ? domTempMc[3] : maxCpuTempMc;
-                    const uint32_t uiL3CapKHz = (d3T >= 91000) ? 1555200u : ((d3T >= 86000) ? 1651200u : 1747200u);
+                    const uint32_t uiL3CapKHz = uiDeadlineBoost
+                        ? ((d3T >= 92000) ? 1651200u : ((d3T >= 88000) ? 1747200u : 1843200u))
+                        : ((d3T >= 91000) ? 1555200u : ((d3T >= 86000) ? 1651200u : 1747200u));
                     unsigned maxUiL3 = 0;
                     while (maxUiL3 + 1 < gL3Levels.count && gL3Levels.khz[maxUiL3 + 1] <= uiL3CapKHz) {
                         ++maxUiL3;
@@ -908,7 +983,7 @@ void governorThread(void *, wait_result_t) {
                     const uint32_t l3CapKHz = gpuSaturated
                         ? 1152000u
                         : (heavyCpuGaming
-                            ? (maxCpuTempMc >= 93000 ? 1344000u : (maxCpuTempMc >= 88000 ? 1555200u : 1747200u))
+                            ? (maxCpuTempMc >= 96000 ? 1344000u : (maxCpuTempMc >= 92000 ? 1555200u : 1747200u))
                             : (maxCpuTempMc >= 82000 ? 1152000u : 1344000u));
                     while (maxGameL3 + 1 < gL3Levels.count && gL3Levels.khz[maxGameL3 + 1] <= l3CapKHz) {
                         ++maxGameL3;
@@ -943,9 +1018,10 @@ void governorThread(void *, wait_result_t) {
             constexpr uint64_t kMaskD3 = (1ULL << 2) | (1ULL << 3) | (1ULL << 4);
             const uint64_t d2Score = static_cast<uint64_t>(domEffCapKHz[2]) * 118u / 100u;
             const uint64_t d3Score = static_cast<uint64_t>(domEffCapKHz[3]);
-            const bool d2WantAvoid = (domTempMc[2] >= 90000 && domTempMc[3] < domTempMc[2] - 1500) ||
+            const bool d2WantAvoid = (domTempMc[2] >= 92000 && domTempMc[3] + 2000 < domTempMc[2]) ||
                                      (d2Score + 150000u < d3Score);
-            const bool d2CanRecover = (domTempMc[2] <= 84000) && (d2Score >= d3Score);
+            const bool d2CanRecover = ((domTempMc[2] <= 84000) || (domTempMc[2] + 2000 < domTempMc[3])) &&
+                                      (d2Score >= d3Score);
             if (!d2Avoided) {
                 if (d2WantAvoid) {
                     if (++d2EnterTicks >= 4u) {
@@ -958,7 +1034,7 @@ void governorThread(void *, wait_result_t) {
                 }
             } else {
                 if (d2CanRecover) {
-                    if (++d2ExitTicks >= 48u) {
+                    if (++d2ExitTicks >= 24u) {
                         d2Avoided = false;
                         d2EnterTicks = 0u;
                         d2ExitTicks = 0u;
@@ -970,7 +1046,7 @@ void governorThread(void *, wait_result_t) {
             const bool d1WantAvoid = (domTempMc[1] >= 91000 && domTempMc[3] < domTempMc[1] - 1500) ||
                                      (domEffCapKHz[1] > 0u &&
                                       static_cast<uint64_t>(domEffCapKHz[1]) * 115u < d3Score * 100u);
-            const bool d1CanRecover = (domTempMc[1] <= 85000) &&
+            const bool d1CanRecover = ((domTempMc[1] <= 85000) || (domTempMc[1] + 2000 < domTempMc[3])) &&
                                       (domEffCapKHz[1] == 0u ||
                                        static_cast<uint64_t>(domEffCapKHz[1]) * 110u >= d3Score * 100u);
             if (!d1Avoided) {
@@ -985,7 +1061,7 @@ void governorThread(void *, wait_result_t) {
                 }
             } else {
                 if (d1CanRecover) {
-                    if (++d1ExitTicks >= 48u) {
+                    if (++d1ExitTicks >= 24u) {
                         d1Avoided = false;
                         d1EnterTicks = 0u;
                         d1ExitTicks = 0u;
@@ -994,10 +1070,52 @@ void governorThread(void *, wait_result_t) {
                     d1ExitTicks = 0u;
                 }
             }
-            const uint64_t wantPref = d2Avoided ? kMaskD3 : kMaskD2;
+            static bool d1PrefActive = false;
+            static uint32_t d1PrefEnterTicks = 0u;
+            static uint32_t d1PrefExitTicks = 0u;
+            const bool d1PreferableOverD3 =
+                d2Avoided && !d1Avoided &&
+                domTempMc[3] >= 91000 &&
+                domTempMc[1] + 2500 < domTempMc[3] &&
+                (domEffCapKHz[1] == 0u ||
+                 static_cast<uint64_t>(domEffCapKHz[1]) * 105u >= d3Score * 100u);
+            const bool d1StopPrefer =
+                !d2Avoided || d1Avoided ||
+                domTempMc[1] >= 91000 ||
+                domTempMc[3] + 1500 < domTempMc[1] ||
+                (domEffCapKHz[1] > 0u &&
+                 static_cast<uint64_t>(domEffCapKHz[1]) * 110u < d3Score * 100u);
+            if (!d1PrefActive) {
+                if (d1PreferableOverD3) {
+                    if (++d1PrefEnterTicks >= 8u) {
+                        d1PrefActive = true;
+                        d1PrefEnterTicks = 0u;
+                        d1PrefExitTicks = 0u;
+                    }
+                } else {
+                    d1PrefEnterTicks = 0u;
+                }
+            } else {
+                if (d1StopPrefer) {
+                    if (++d1PrefExitTicks >= 8u) {
+                        d1PrefActive = false;
+                        d1PrefEnterTicks = 0u;
+                        d1PrefExitTicks = 0u;
+                    }
+                } else {
+                    d1PrefExitTicks = 0u;
+                }
+            }
+            const uint64_t wantPref = d2Avoided ? (d1PrefActive ? kMaskD1 : kMaskD3) : kMaskD2;
+            // Never evict/migrate threads off P-cores during multi-threaded 3D gaming or pure-CPU
+            // multi-core workloads (llama.cpp 4T/6T/8T, 7-Zip, Geekbench) where evicting d1/d2
+            // drops avgPBusy and self-latches eviction; keep forced migration strictly for light
+            // single-thread desktop UI compositing when d3 has ample headroom.
             uint64_t wantMig = 0ULL;
-            if (d2Avoided) wantMig |= kMaskD2;
-            if (d1Avoided) wantMig |= kMaskD1;
+            if (!activeGaming && (framing || uiDeadlineBoost) && avgPBusy < 350u && ewmaBusy[3] < 600u) {
+                if (d2Avoided) wantMig |= kMaskD2;
+                if (d1Avoided) wantMig |= kMaskD1;
+            }
             if (!rotInit || wantPref != curRotPref || wantMig != curRotMig) {
                 rotInit = true;
                 curRotPref = wantPref;
@@ -1024,8 +1142,10 @@ void governorThread(void *, wait_result_t) {
                     // when heavy multi-threaded 3D gaming is CPU-bound below 92 C).
                     if (gpuSaturated) {
                         wantDdr = 2u;
-                    } else if (heavyCpuGaming && busPBusy >= 700u && maxCpuTempMc < 92000) {
+                    } else if (heavyCpuGaming && busPBusy >= 700u && maxCpuTempMc < 95000) {
                         wantDdr = 6u;
+                    } else if (heavyCpuGaming && busPBusy >= 650u && maxCpuTempMc < 97000) {
+                        wantDdr = 5u;
                     } else if (busPBusy >= 700u || (heavyCpuGaming && busPBusy >= 550u)) {
                         wantDdr = 4u;
                     } else if (busPBusy >= 480u) {
@@ -1041,14 +1161,17 @@ void governorThread(void *, wait_result_t) {
                 } else if (busPBusy >= 90u || ewmaBusy[0] >= 550u) {
                     wantDdr = 2u;  // 3.0 GB/s/ch light active floor
                 }
-                if (uiDeadlineBoost && maxPBusy >= 400u && maxCpuTempMc < 86000 && wantDdr < 5u) {
-                    wantDdr = 5u;  // mid-band LPDDR5X during heavy 120 Hz UI bursts without pegging max power
+                if (uiDeadlineBoost && maxCpuTempMc < 86000) {
+                    const unsigned uiMinDdr = (maxPBusy >= 400u) ? 5u : 4u;
+                    if (wantDdr < uiMinDdr) wantDdr = uiMinDdr;
                 }
                 if (warmUiGpu) {
-                    // v451/v452: Avoid pinning DDR lvl 8-9 + ACV perfmode during warm GPU+UI compositing
-                    // (~1.5-2W CX/MX heat saved while GPU DCVS independently votes 8.8-10 GB/s).
+                    // Avoid pinning DDR lvl 8-9 + ACV perfmode during warm GPU+UI compositing
+                    // while keeping lvl 6-7 available during active 120/144 Hz uiDeadlineBoost.
                     const int32_t d3T = (domTempMc[3] > 0) ? domTempMc[3] : maxCpuTempMc;
-                    const unsigned uiMaxDdr = (d3T >= 89000) ? 4u : ((d3T >= 84000) ? 5u : 7u);
+                    const unsigned uiMaxDdr = uiDeadlineBoost
+                        ? ((d3T >= 92000) ? 5u : ((d3T >= 88000) ? 6u : 7u))
+                        : ((d3T >= 89000) ? 4u : ((d3T >= 84000) ? 5u : 7u));
                     if (wantDdr > uiMaxDdr) wantDdr = uiMaxDdr;
                 }
                 if (maxCpuTempMc >= 99000 && wantDdr > 4u) wantDdr = 4u;
@@ -1066,6 +1189,10 @@ void governorThread(void *, wait_result_t) {
                     downDdr = 0u;
                 }
             }
+        }
+
+        if (&opd2404_cpu_idle_nudge_wfi_cores) {
+            opd2404_cpu_idle_nudge_wfi_cores();
         }
 
         if (winNs >= 10000000000ull) {
@@ -1127,8 +1254,11 @@ extern "C" unsigned opd2404_cpufreq_report(char *out, size_t room) {
     if (!gLock || !room) return 0;
     IOLockLock(gLock);
     size_t used = 0;
-    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u frame_win=%u rot=pref:%#llx,mig:%#llx(chg=%u)\n",
+    int n = snprintf(out, room, "OPD2404 cpufreq: mode=%u stage=%u frame_win=%u game=%u ui=%u hz=%u rot=pref:%#llx,mig:%#llx(chg=%u)\n",
                      gMode, gStage, gFrameWindows,
+                     __atomic_load_n(&gObsActiveGaming, __ATOMIC_RELAXED),
+                     __atomic_load_n(&gObsUiBoost, __ATOMIC_RELAXED),
+                     __atomic_load_n(&gObsDisplayHz, __ATOMIC_RELAXED),
                      static_cast<unsigned long long>(__atomic_load_n(&gRotPrefMask, __ATOMIC_RELAXED)),
                      static_cast<unsigned long long>(__atomic_load_n(&gRotMigMask, __ATOMIC_RELAXED)),
                      __atomic_load_n(&gRotChanges, __ATOMIC_RELAXED));

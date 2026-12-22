@@ -689,20 +689,30 @@ def main():
         if display_source.count(refresh) != 1 or display_source.count(timing_hz) != 2:
             raise SystemExit("Review the upstream display refresh entry points")
         display_source = display_source.replace(refresh,
-            'unsigned requested=0; if (PE_get_default("opd2404-panel-120hz",&requested,sizeof(requested)) && requested==1) '
-            'return __atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE)==120u ? '
-            'unsigned(__atomic_load_n(&opd2404_panel_active_hz,__ATOMIC_ACQUIRE)) : 60u;\n    ' + refresh)
-        display_source = 'extern "C" int opd2404_panel_active_hz;\n' + display_source
+            'unsigned requested=0; if (PE_get_default("opd2404-panel-120hz",&requested,sizeof(requested)) && requested==1) {\n'
+            '        if (__atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE)!=120u) return 60u;\n'
+            '        const int aMode=__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);\n'
+            '        if (aMode) return aMode>=2 ? 144u : 120u;\n'
+            '        return unsigned(__atomic_load_n(&opd2404_panel_active_hz,__ATOMIC_ACQUIRE));\n'
+            '    }\n    ' + refresh)
+        display_source = 'extern "C" int opd2404_panel_active_hz;\nextern "C" int opd2404_panel_auto_hz;\nextern "C" int opd2404_panel_auto_min_hz;\n' + display_source
         display_source = display_source.replace('if(hz<=60 || hz>240)return true;', 'if(!hz || hz>240)return true;')
         display_source = display_source.replace(timing_hz,
             'unsigned hz=native_legacy_refresh_hz();if(!hz || hz>240)hz=60;')
         fixed = 'if(fixed || locked==1){words[2]=interval;words[3]=machTime;}'
         if display_source.count(fixed) != 1:
             raise SystemExit("Review the upstream maximum refresh interval")
-        # Each published mode has a single fixed period on both DSI links.
+        # Real-Mac ProMotion VRR contract: when opd2404_panel_auto_hz != 0 and !fixed,
+        # advertise [1/120 s .. 1/minHz] (default 30-120 Hz); when manually locked (auto==0),
+        # report a single fixed period matching the user-selected Hz.
         display_source = display_source.replace(fixed,
-            'if(fixed || locked==1 || __atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE)==120)'
-            '{words[2]=interval;words[3]=machTime;}')
+            'const int autoMode=__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);\n'
+            '        if(fixed || locked==1 || !autoMode || __atomic_load_n(&opd2404_panel_mode[1], __ATOMIC_ACQUIRE)!=120)'
+            '{words[2]=interval;words[3]=machTime;}\n'
+            '        else {const unsigned minHz=__atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED)==60 ? 60u : 30u;\n'
+            '            const uint64_t maxInt=(1ull<<32)/minHz; uint64_t maxMach=0;\n'
+            '            nanoseconds_to_absolutetime(maxInt*1000000000ull>>32,&maxMach);\n'
+            '            words[2]=maxInt; words[3]=maxMach;}')
         base_clock = "uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;"
         checksum = "unsigned sum=0;for(unsigned i=1;i<24;++i)sum+=x[i];x[24]=(uint8_t)(0x100-(sum&0xff));"
         if display_source.count(base_clock) != 1 or display_source.count(checksum) != 1:
@@ -845,6 +855,12 @@ def main():
             cpufreq_obj = namespace["OUT"] / "PadCpuFreq.o"
             namespace["compile_cpp"](DEVICE / "package/PadCpuFreq.cpp", cpufreq_obj, ("-I", str(shared_power)))
             provider_objects.append(cpufreq_obj)
+            cpuidle_obj = namespace["OUT"] / "PadCpuIdle.o"
+            namespace["compile_cpp"](DEVICE / "package/PadCpuIdle.cpp", cpuidle_obj)
+            provider_objects.append(cpuidle_obj)
+            sleep_obj = namespace["OUT"] / "PadSleep.o"
+            namespace["compile_cpp"](DEVICE / "package/PadSleep.cpp", sleep_obj)
+            provider_objects.append(sleep_obj)
             thermal_obj = namespace["OUT"] / "PadThermal.o"
             namespace["compile_cpp"](DEVICE / "package/PadThermal.cpp", thermal_obj)
             thermal_lvl = namespace["OUT"] / "PadThermalLevel.o"

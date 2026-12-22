@@ -175,6 +175,13 @@ extern "C" IOService *opd2404_pointer_start(IOService *provider)
             vol->release();
         }
     }
+    // Native Direct Touch handles panel touches directly in macOS 27 WindowServer/AppKit.
+    // Disable synthetic mouse emulation by default so mouse events do not immediately
+    // collapse macOS 27's touch-magnified UI state back to desktop mouse mode.
+    // Keep opt-in fallback via boot-arg opd2404-touch-pointer=1 for diagnostics.
+    unsigned enablePointer = 0;
+    if (!PE_parse_boot_argn("opd2404-touch-pointer", &enablePointer, sizeof(enablePointer)) || enablePointer != 1)
+        return nullptr;
     auto *device = new PadTouchPointer;
     if (!device) return nullptr;
     bool attached = device->init() && device->attach(provider);

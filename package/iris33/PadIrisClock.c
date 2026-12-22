@@ -77,8 +77,9 @@ static bool fail(struct pad_iris_clock_state *s, enum pad_iris_clock_step step, 
     return false;
 }
 
-/* ftbl_video_cc_mvs0_clk_src (pineapple-v2): every entry runs PLL0 at the rate, divider 1. */
-static const uint32_t mvs0_rates[] = {588000000u};
+/* ftbl_video_cc_mvs0_clk_src (pineapple-v2): every entry runs PLL0 at the rate, divider 1.
+ * Stock OPD2404 FDT mmrm corners: lowsvs=900M, svs=1140M, svsl1=1305M, nom=1440M (rail voted Nominal=256). */
+static const uint32_t mvs0_rates[] = {588000000u, 900000000u, 1140000000u, 1305000000u, 1440000000u};
 bool pad_iris_clock_mvs0_rate_supported(uint32_t hz)
 {
     for (unsigned i = 0; i < sizeof mvs0_rates / sizeof mvs0_rates[0]; ++i)

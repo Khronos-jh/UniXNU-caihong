@@ -15,11 +15,15 @@ without altering early-boot IOPM queue scheduling on OPD2404.
 
 --- a/iokit/Kernel/IOWorkLoop.cpp
 +++ b/iokit/Kernel/IOWorkLoop.cpp
-@@ -706,6 +706,22 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+@@ -706,6 +706,26 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
  		result = false;
  	} else if (IOEventSource::kActive & inEventSource->flags) {
  		result = true;
 +	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
++	    inEventSource->metaCast("IOPMRequestQueue") ||
++	    inEventSource->metaCast("IOPMWorkQueue") ||
++	    inEventSource->metaCast("IOPMCompletionQueue") ||
++	    inEventSource->metaCast("IOPMPowerStateQueue") ||
 +	    inEventSource->metaCast("AppleUSBRequestCompleter") ||
 +	    inEventSource->metaCast("AppleUSBNCMDataPoller") ||
 +	    inEventSource->metaCast("IOHIDAsyncReportQueue") ||

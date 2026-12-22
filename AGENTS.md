@@ -90,14 +90,30 @@ acceptance test suite after code changes or builds. Run acceptance tests ONLY
 when the user explicitly instructs you to run them.
 
 When the user explicitly requests acceptance testing for changes touching
-`drivers/PadNativeMetal/`, `package/PadA750*`, `package/PadDpu*`, or
-GPU/display/memory-coherence paths, run the full on-device macOS acceptance
-checklist documented in `docs/gpu-acceptance-criteria.md` (desktop/Finder/Safari/Mission Control
+`/root/NativeMetal` (`drivers/PadNativeMetal/`), `package/PadA750*`,
+`package/PadDpu*`, `package/PadCpuFreq.cpp`, or GPU/display/memory-coherence
+paths, run the full on-device macOS acceptance checklist documented in
+`docs/gpu-acceptance-criteria.md` (desktop/Finder/Safari/Mission Control
 visual check before and after compute load, Cyberpunk 2077 `-benchmark` +
 gameplay screenshots, 3DMark Steel Nomad Light & Wild Life Extreme + gameplay
 screenshots, Geekbench 6.7.1 Metal 8/8 & CPU 16/16, `llama-bench`
 Metal `fa=0`/`fa=1` & CPU, 7-Zip 1T/8T & kernel runtime sysctls, with
 `hw.opd2404_gpu_fault_reset == 0` and zero WindowServer CB completion errors).
+
+**Baseline ratchet rule (strict pass/fail gate):** Every acceptance test run
+MUST meet or exceed the current baseline recorded in
+`docs/gpu-acceptance-criteria.md` under matched conditions (resolution, quality,
+and chassis/battery temperature `temp=`). Any score below the current baseline
+is a regression FAIL. Whenever a passing acceptance run exceeds the previous
+baseline on any metric, immediately update `docs/gpu-acceptance-criteria.md`
+(and this summary) to promote the new result as the new high-water-mark
+baseline. Current baseline (as of `v505`): CP2077 `38.32 / 27.15 / 55.53 FPS`
+(`batt 25°C`, `v503` Min `27.41`, cold `<=18°C` `41.77 FPS`, `PROFILE_PASSES=2` Q1 GPU
+`<= 2.043 ms`, `SlabPoolFallbacks <= 2`), 3DMark SNL `12.4728 FPS` (cold) / `11.1818 FPS`
+(warm), WLE `26.6282 FPS` (cold) / `21.6082 FPS` (warm), Geekbench Metal `8/8` (`85s`) + CPU
+`32/32` (`347s`), `llama-bench` Metal `fa=0` `14.98 / 8.98 t/s` & `fa=1` `15.52 / 8.17 t/s`
+& CPU `11.72 / 29.50 / 30.90 / 16.47 t/s`, 7-Zip 1T `6,569 MIPS` / 8T `35,856 MIPS`
+(`26C62`; cold `v415` `38,267 MIPS`).
 
 ## Build version numbering policy
 
@@ -141,8 +157,26 @@ MAIR `0xFFF4` & hangcheck, `GopFramebuffer` `protectionBits=0` slot 367 + `vc_pr
 `AppleKeyStoreState` PR #4 selector 31 DER config, and `PadDpuScanout.inc` companion pitch
 relaxation — full 6-item acceptance passed in `out/v468-verify/`); `v469` upstream `NativeMetal`
 PR #82 (`cdd8369` Hunks 2-12 + `skipCopyVal` fix, `CDHash 8f6fddf5...`, full 6-item acceptance
-+ `PadDisplayBench scaled` `119.66 Hz` `errors=0` passed in `out/v469-verify/`)).
-The next build MUST be `v470`.
++ `PadDisplayBench scaled` `119.66 Hz` `errors=0` passed in `out/v469-verify/`); `v470`..`v500`
+unconditional upstream `UniXNU/NativeMetal` (`24d1597`) sync + rebased local diffs + RW
+`ResourceKind::Buffer` cache-coherence fix (`llama-bench -fa 1` 5.8x recovery, full 6-item
+acceptance passed in `out/v500-verify/`, `llama` Metal `fa=0` `tg128 8.79 t/s` new high);
+`v501`..`v503` Cyberpunk 2077 regression 5-item root-cause fix (`CsTexUche`/CS lookahead
+restored on A750 non-UBWC non-heap textures, A750 `>512px` compute-only `MTLHeap` `UBWC_4`
+restored, `Cargo.toml` `lto="fat"`, `PadA750SlabPool` `1280` boot slabs / `2s` backoff cutting
+`SlabPoolFallbacks 2736->1..2`, `PadCpuFreq` 144Hz `desktopUiPressure` + no-evict gaming
+`pcore_rotation` + anti-LMh curve; `v502` `NM-PROF` Q1/Q2/Q4 `2.043/2.280/2.133 ms` beating
+`v415` `2.057/2.316/2.267 ms`, `v503` CP2077 `38.24 / 27.41 / 55.05 FPS` @ `batt 25°C` in
+`out/v503-verify/`); `v504`..`v505` deep CPU/GPU performance root-cause fixes (`PadCpuIdle`
+per-CPU lock-free TEO actual-residency predictor + 16 ms per-core WFI nudge eliminating C4
+thrashing, `PadCpuFreq` max-freq-anchored DVFS + pure-CPU sibling-cluster barrier coordination
++ `gpuSaturated < 850pm` anti-ping-pong + UI-only `pcore_rotation` eviction, `NativeMetal`
+256 MiB compute SSBO threshold + RO direct `GlobalAddr` `ACCESS_CAN_REORDER` + `batch_builder`
+256-slot direct-mapped `ensure_res` & O(1) `pass_read_synced_gen`; `CDHash 0826960e...`,
+full 6-item acceptance passed in `out/v505-verify/` with new highs across CP2077 `38.32/55.53`,
+warm SNL `11.1818`, warm WLE `21.6082`, `llama` Metal `fa=0 14.98/8.98` & `fa=1 15.52/8.17`,
+`llama` CPU `11.72/29.50/30.90/16.47`, and 7-Zip `6,569 / 35,856 MIPS`)).
+The next build MUST be `v506`.
 
 ## Git / GitHub policy
 

@@ -1808,6 +1808,61 @@ extern "C" int opd2404_watchdog_arm_sec(int seconds)
     return 0;
 }
 
+extern "C" void opd2404_wdt_sleep_tick(void)
+{
+    // IRQ-safe pet of both Layer 0 (PMK8550 40s PMIC WDT) and Layer 2 (Gunyah 28s WDT).
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
+        if (padPmicSpmiAcquire(true)) {
+            if (padPmicSpmiWrite8Raw(kPmicRegWdPet, 0x01u)) {
+                __atomic_add_fetch(&gPmicWdtPets, 1u, __ATOMIC_RELAXED);
+            }
+            padPmicSpmiRelease();
+        }
+    }
+    if (PadGunyahWatchdog::refresh()) {
+        __atomic_add_fetch(&padWatchdogRefreshes, 1, __ATOMIC_RELAXED);
+    }
+}
+
+extern "C" void opd2404_wdt_sleep_prepare(void)
+{
+    if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, 0u, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, 0u, __ATOMIC_RELEASE);
+    // Pause Gunyah 28s hypervisor WDT and PMK8550 40s PMIC hardware WDT across deep sleep
+    // so the SoC can stay in true zero-wakeup CXSD/AOSD sleep indefinitely.
+    (void)PadGunyahWatchdog::call(0x86000005, 2); // disable Gunyah WDT during sleep
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
+        if (padPmicSpmiAcquire(true)) {
+            (void)padPmicWdtProgramSplitRaw(20u, 20u, kPmicWdResetHard, false);
+            padPmicSpmiRelease();
+        }
+    }
+}
+
+extern "C" void opd2404_wdt_sleep_resume(void)
+{
+    // Re-enable Gunyah 28s/32s WDT and PMK8550 20s/20s PMIC hardware WDT immediately on wake.
+    (void)PadGunyahWatchdog::call(0x86000008, 28000, 32000);
+    (void)PadGunyahWatchdog::call(0x86000005, 3);
+    (void)PadGunyahWatchdog::refresh();
+    if (__atomic_load_n(&gPmicWdtStage, __ATOMIC_ACQUIRE) == 1) {
+        if (padPmicSpmiAcquire(true)) {
+            (void)padPmicWdtProgramSplitRaw(20u, 20u, kPmicWdResetHard, true);
+            padPmicSpmiRelease();
+        }
+    }
+    const uint64_t now = PadGunyahWatchdog::counter();
+    if (&armcpu_wdt_last_pet_cnt) __atomic_store_n(&armcpu_wdt_last_pet_cnt, now, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_cpu0_cnt) __atomic_store_n(&armcpu_wdt_cpu0_cnt, now, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_core_cnt) {
+        for (unsigned c = 0; c < 8u; ++c) {
+            __atomic_store_n(&armcpu_wdt_core_cnt[c], now, __ATOMIC_RELEASE);
+        }
+    }
+    if (&armcpu_wdt_cpu0_check) __atomic_store_n(&armcpu_wdt_cpu0_check, 1u, __ATOMIC_RELEASE);
+    if (&armcpu_wdt_armed) __atomic_store_n(&armcpu_wdt_armed, 1u, __ATOMIC_RELEASE);
+}
+
 extern "C" int opd2404_watchdog_trigger_test(int mode)
 {
     if (mode == 1) {

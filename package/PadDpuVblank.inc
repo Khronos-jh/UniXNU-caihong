@@ -82,7 +82,10 @@ extern "C" { uint64_t opd2404_swap_history_skipped; }
 extern "C" { uint64_t opd2404_committed_swaps[3]; }
 extern "C" int opd2404_panel_active_hz;
 extern "C" int opd2404_panel_auto_hz;
+extern "C" int opd2404_panel_auto_min_hz;
 extern "C" uint32_t opd2404_panel_hz_switches;
+extern "C" uint64_t opd2404_panel_auto_stats[16];
+extern "C" volatile uint32_t opd2404_gpu_busy_pct __attribute__((weak_import));
 extern "C" uint32_t native_ufs_dpu_live(unsigned) __attribute__((weak_import));
 extern "C" int opd2404_panel_set_hz(int hz);
 extern "C" volatile uint32_t native_legacy_swapstat[16];
@@ -256,6 +259,8 @@ static struct {
     OSObject *fenceDisplay;
     IOCommandGate *hzGate;
     OSObject *hzDisplay;
+    IOInterruptEventSource *autoWakeSource;
+    uint64_t lastInputAbs;
     const OriginalLegacySwapRequest *fenceOwner;
     uint64_t nextWait, activeWait;
     uint32_t fenceTarget, issued, retired;
@@ -270,6 +275,33 @@ static struct {
 
 // The GPU worker reads this ticket before it samples both rings under its
 // scheduler lock. A canceled or rearmed swap cannot inherit that sample.
+extern "C" void opd2404_display_input_activity(uint32_t sourceMask)
+{
+    const bool isHumanInput = (sourceMask & 0x3u) != 0u;
+    if (isHumanInput) {
+        const uint64_t now = mach_absolute_time();
+        __atomic_store_n(&padVblank.lastInputAbs, now, __ATOMIC_RELEASE);
+    }
+    const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+    if (!mode) return;
+    const int cur = __atomic_load_n(&opd2404_panel_active_hz, __ATOMIC_ACQUIRE);
+    const int wantMax = (mode >= 2) ? 144 : 120;
+    if (isHumanInput) {
+        if (cur >= wantMax) return;
+    } else {
+        // GPU cold-start wakeup only exits deep 30 Hz idle without disturbing
+        // steady 48/50/60 Hz video cadence locks.
+        if (cur >= 48) return;
+    }
+    if (!padVblank.lock) return;
+    const auto state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+    if (padVblank.autoWakeSource && !padVblank.suspended) {
+        __atomic_fetch_add(&opd2404_panel_auto_stats[5], 1ULL, __ATOMIC_RELAXED);
+        padVblank.autoWakeSource->interruptOccurred(nullptr, nullptr, 0);
+    }
+    IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+}
+
 extern "C" uint64_t opd2404_display_gpu_wait_ticket()
 {
     return __atomic_load_n(&padVblank.activeWait, __ATOMIC_ACQUIRE);

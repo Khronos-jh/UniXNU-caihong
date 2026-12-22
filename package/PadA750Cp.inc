@@ -3,6 +3,10 @@
 #include "PadA750CpSource.h"
 #include "NativeAdrenoCpInit.h"
 #include "NativeAdrenoPwrup.h"
+#if defined(XNU_PAD_A750_CLIENT_VM)
+#include "NativeAdrenoGpuContext.h"
+#include "NativeAdrenoPreempt.h"
+#endif
 #include <kern/clock.h>
 
 static char padA750CpReport[360];
@@ -14,6 +18,9 @@ static uint32_t padA750GbifCxBefore, padA750GbifCxAfter, padA750GbifQsb0Before, 
 static int32_t padA750CpScmInit, padA750CpScmAvailability, padA750CpScmAperture;
 static uint32_t padA750CpScmApertureSupported;
 static NativeAdrenoRing padA750CpRing;
+static NativeAdrenoRing padA750CpRing1;
+static bool padA750PreemptWanted;
+static uint32_t padA750PreemptMode;
 static void padStartA750Zap();
 
 // Adreno 750 IFPC (Inter-Frame Power Collapse) shared state & CX-domain helpers.
@@ -135,7 +142,7 @@ static int padA750FenceStatus(void *cookie, int clear, uint32_t *status)
         }
         if (fenceCtrl == 0u) {
             (void)io->write32(io->cookie, ShengGmuCore,
-                              kPadGmuRegAhbFenceStatusClr * 4u - SHENG_GMU_CORE_GPU_DELTA, 0x7u);
+                              kPadGmuRegAhbFenceStatusClr * 4u - SHENG_GMU_CORE_GPU_DELTA, 0x1u);
             if (io->barrier) (void)io->barrier(io->cookie);
         }
         return 0;
@@ -262,6 +269,84 @@ static int padWriteA750Cp(void *cookie, uint32_t reg, uint32_t value)
 #endif
     return rc;
 }
+
+static int padA750RingBarrier(void *cookie)
+{
+    const auto &bus = *static_cast<const ShengGmuIo *>(cookie);
+    return bus.barrier(bus.cookie);
+}
+
+#if defined(XNU_PAD_A750_CLIENT_VM)
+// Dedicated IFPC-safe preemption IO callbacks (separate from padReadA750Cp / padWriteA750Cp):
+//   - Preemption registers 0x8a0..0x8d2 sit inside GMU_AHB_FENCE_RANGE_0 (ShengGmu.c:167) and
+//     report dropped writes on WRITEDROPPED1 (bit 1 of GMU_AHB_FENCE_STATUS 0x23b13).
+//   - A dropped write wakes GX from IFPC (~200-400 us); poll AHB_FENCE_CTRL == 0, clear ONLY
+//     bit 1 (0x2), and retry.
+//   - Preemption reads MUST access real GX MMIO (never Ring 0 shadow RPTR or CX busy alias,
+//     and never return 0 on a collapsed GX which would falsely spoof STOP==0 in complete()).
+static int padA750GmuPreemptWrite(void *, uint32_t dword, uint32_t value)
+{
+    return padWriteA750GmuCoreReg(dword, value);
+}
+
+static int padA750PreemptWrite(void *cookie, uint32_t reg, uint32_t value)
+{
+    const auto &io = *static_cast<const ShengGmuIo *>(cookie);
+    const bool fenced = (reg >= 0x8a0u && reg <= 0x8d2u);
+    if (!fenced) {
+        padA750KeepaliveSet(true);
+        int rc = 1;
+        if (padA750GxAwake()) {
+            rc = io.write32(io.cookie, ShengGmuGpu, reg * 4u, value);
+            if (!rc && io.barrier) (void)io.barrier(io.cookie);
+        }
+        padA750KeepaliveSet(false);
+        return rc;
+    }
+    for (unsigned attempt = 0; attempt < 200u; ++attempt) {
+        if (io.write32(io.cookie, ShengGmuGpu, reg * 4u, value))
+            return 1;
+        if (io.barrier && io.barrier(io.cookie))
+            return 1;
+        uint32_t fenceStatus = 0, fenceCtrl = 0;
+        if (padReadA750GmuCoreReg(REG_GMU_AHB_FENCE_STATUS, fenceStatus) ||
+            padReadA750GmuCoreReg(REG_GMU_AO_AHB_FENCE_CTRL, fenceCtrl))
+            return 1;
+        if (!(fenceStatus & 2u) && fenceCtrl == 0u) {
+#if defined(XNU_PAD_A750_GRAPHICS)
+            if (reg == 0x8a0u && (value & 1u)) {
+                padNotifyGpuSubmit();
+            }
+#endif
+            return 0;
+        }
+        for (unsigned poll = 0; poll < 50u && fenceCtrl != 0u; ++poll) {
+            IODelay(10);
+            if (padReadA750GmuCoreReg(REG_GMU_AO_AHB_FENCE_CTRL, fenceCtrl))
+                return 1;
+        }
+        if (fenceCtrl == 0u) {
+            (void)padWriteA750GmuCoreReg(kPadGmuRegAhbFenceStatusClr, 0x2u);
+        } else {
+            IODelay(10);
+        }
+    }
+    return 1;
+}
+
+static int padA750PreemptRead(void *cookie, uint32_t reg, uint32_t *value)
+{
+    if (!value) return 1;
+    const auto &io = *static_cast<const ShengGmuIo *>(cookie);
+    padA750KeepaliveSet(true);
+    int rc = 1;
+    if (padA750GxAwake()) {
+        rc = io.read32(io.cookie, ShengGmuGpu, reg * 4u, value);
+    }
+    padA750KeepaliveSet(false);
+    return rc;
+}
+#endif
 
 struct PadA750CpObservation {
     unsigned phase;
@@ -583,6 +668,22 @@ static IOReturn padInitializeA750Cp(PadA750CpObservation &seen, bool restarting 
     }
     if (const IOReturn gating = padEnableA750CpClockGating(io))
         return gating;
+#if defined(XNU_PAD_A750_CLIENT_VM) && defined(XNU_PAD_A750_GRAPHICS)
+    if (!restarting) {
+        unsigned preemptArg = (rendering == 1) ? 2u : 0u;
+        PE_parse_boot_argn("gpu-preempt", &preemptArg, sizeof(preemptArg));
+        padA750PreemptWanted = (rendering == 1) && (preemptArg == 1u || preemptArg == 2u) &&
+            NativeAdrenoGpuContextObject() != nullptr;
+        padA750PreemptMode = (preemptArg == 2u) ? 2u : 1u;
+    }
+    // Enable RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE (0x8e50) and clear
+    // CP_CONTEXT_SWITCH_SMMU_INFO (0x8a1/0x8a2) BEFORE packing pad_a750_cp_powerup[]
+    // so SQE restores 0x8e50=1 across every IFPC collapse/wake cycle.
+    if (padA750PreemptWanted) {
+        if (wr(0x8e50u, 1u) || wr(0x8a1u, 0u) || wr(0x8a2u, 0u) || io.barrier(io.cookie))
+            return kIOReturnIOError;
+    }
+#endif
     // Complete A750 IFPC + Preemption + Dynamic BR/BV aperture power-up restore list
     // matching stock OnePlus gen7_ifpc_pwrup_reglist + gen7_9_x_ifpc_pwrup_reglist +
     // Linux v7.0 a750_ifpc_reglist + a7xx_dyn_pwrup_reglist so CP SQE restores every
@@ -651,10 +752,8 @@ static IOReturn padInitializeA750Cp(PadA750CpObservation &seen, bool restarting 
     if (wr(PAD_CP_CP_APRIV_CNTL, 0x6f) || wr(PAD_CP_CP_BV_APRIV_CNTL, 0x0f) ||
         wr64(PAD_CP_CP_SQE_INSTR_BASE, sqe.iova))
         return kIOReturnIOError;
-    const NativeAdrenoRingIo ringIo{&io, padWriteA750Cp, padReadA750Cp, [](void *cookie) {
-        const auto &bus = *static_cast<const ShengGmuIo *>(cookie);
-        return bus.barrier(bus.cookie);
-    }, &io, padA750FenceStatus};
+    const NativeAdrenoRingIo ringIo{&io, padWriteA750Cp, padReadA750Cp, padA750RingBarrier,
+        &io, padA750FenceStatus};
     const NativeAdrenoRingCache ringCache{nullptr,
         [](void *, const volatile uint32_t *, size_t) { __asm__ volatile("dsb oshst" ::: "memory"); return 0; },
         [](void *, volatile uint32_t *, size_t) { __asm__ volatile("dmb oshld" ::: "memory"); return 0; }};
@@ -663,6 +762,22 @@ static IOReturn padInitializeA750Cp(PadA750CpObservation &seen, bool restarting 
             padA750GpuBuffers[2].cpu, fence.bytes, fence.iova);
     if (status)
         return status;
+#if defined(XNU_PAD_A750_CLIENT_VM) && defined(XNU_PAD_A750_GRAPHICS)
+    if (padA750PreemptWanted && !restarting) {
+        auto *ctx = NativeAdrenoGpuContextObject();
+        if (!ctx || !ctx->buffer(9).mapping() || !ctx->buffer(10).mapping())
+            return kIOReturnNotReady;
+        status = padA750CpRing1.attachSecondary(&ringIo, &ringCache,
+            ctx->buffer(9).mapping(), ctx->buffer(9).bytes(), GpuRing1Iova,
+            ctx->buffer(10).mapping(), ctx->buffer(10).bytes(), GpuMemptrs1Iova);
+        if (status)
+            return status;
+        const IOReturn p0 = padA750CpRing.setPreempt(GpuPreemptRecordIova, GpuPreemptSmmuIova, fence.iova + 8);
+        const IOReturn p1 = padA750CpRing1.setPreempt(GpuPreemptRecord1Iova, GpuPreemptSmmu1Iova, GpuMemptrs1Iova + 8);
+        if (p0 || p1)
+            return p0 ? p0 : p1;
+    }
+#endif
     checkpoint(4);
     uint32_t bvLow, bvHigh;
     if (wr64(PAD_CP_CP_BV_RB_RPTR_ADDR, fence.iova + 8) || io.barrier(io.cookie) ||

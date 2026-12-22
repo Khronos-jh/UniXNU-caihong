@@ -6,12 +6,15 @@
 #include <libkern/c++/OSKext.h>
 #include <libkern/c++/OSSerialize.h>
 #include <libkern/OSKextLib.h>
+#include <kern/thread_call.h>
 #include <mach/kmod.h>
 
 extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *, NativeAdrenoSubmit *, NativeAdrenoRing *,
     const NativeAdrenoRingClock *, const NativeAdrenoTimer *, const NativeAdrenoAbiDeviceInfo *, uint32_t, uint32_t);
 extern "C" void native_adreno_set_restart(NativeAdrenoRestart, void *);
 extern "C" void native_adreno_gpu_interrupt(uint32_t);
+extern "C" bool native_adreno_preempt_irq();
+extern "C" bool native_adreno_preempt_stats(uint32_t *);
 extern "C" uint32_t native_adreno_publish_stats(uint32_t *);
 extern "C" bool native_adreno_fences(uint32_t *, uint32_t *);
 extern "C" bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *);
@@ -168,6 +171,15 @@ static volatile uint32_t padA750GpuIrqCpHwFault;
 static volatile uint32_t padA750GpuIrqRbbmStatus;
 static volatile uint32_t padA750GpuIrqEmptyStreak;
 static volatile uint32_t padA750GpuIrqStormMasked;
+static thread_call_t padA750PreemptCall;
+static uint32_t padA750PreemptSetupStatus;
+static volatile uint32_t padA750PreemptIrqs;
+static volatile uint32_t padA750PreemptLastStatus;
+
+static void padA750FinishPreemption(thread_call_param_t, thread_call_param_t)
+{
+    (void)native_adreno_preempt_irq();
+}
 
 static void padA750GpuInterrupt(void *cookie)
 {
@@ -248,6 +260,14 @@ static void padA750GpuInterrupt(void *cookie)
         return;
     }
     if (ifpc) padA750KeepaliveSet(false);
+    // Defer CP_SW (bit 8) preemption completion out of hard IRQ context onto a high-priority
+    // thread_call so taking/unlocking g.lock never touches the interrupted thread's turnstile.
+    if (status & (1u << 8)) {
+        __atomic_add_fetch(&padA750PreemptIrqs, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&padA750PreemptLastStatus, status, __ATOMIC_RELAXED);
+        if (padA750PreemptCall)
+            thread_call_enter(padA750PreemptCall);
+    }
     native_adreno_gpu_interrupt(status);
     // Normal Metal fence waits have their own completion worker. Only enter
     // the fallback waitq when a ring-clock caller has registered for it.
@@ -336,8 +356,24 @@ static IOReturn padRestartA750Gpu(void *, NativeAdrenoRing *ring, uint32_t compl
     // The already authenticated ZAP remains loaded outside the GX reset.
     uint32_t mode[2]{};
     if (AdrenoPM4Type7(0x66, 1, mode) != AdrenoPM4Success || ring->submitUnfenced(mode, 2) ||
-        ring->idle(&padA750RingClock, 20000) ||
-        padWriteA750Cp(&io, PAD_CP_RBBM_INT_CLEAR_CMD, PAD_CP_A750_GPU_IRQ_MASK) ||
+        ring->idle(&padA750RingClock, 20000))
+        return finishReset(kIOReturnIOError);
+    if (padA750PreemptWanted) {
+        if (padStartA750PreemptInit())
+            return finishReset(kIOReturnIOError);
+        // Reset both rings' preemption records (NativeAdrenoSubmit::recover() zeroes Ring 1
+        // via restartSecondary() without rewriting record_cpu[0..1], so refresh them here).
+        auto *rec0 = static_cast<uint8_t *>(context->buffer(5).mapping());
+        auto *rec1 = static_cast<uint8_t *>(context->buffer(6).mapping());
+        if (rec0) (void)padA750CpRing.writePreemptRecord(rec0);
+        if (rec1) {
+            (void)NativeAdrenoPreempt::writeRecord(rec1, padA750CpRing1.ringIova(),
+                padA750CpRing1.fenceIova(), padA750CpRing1.bvRptrIova(),
+                padA750CpRing1.controlValue(), 0u);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    if (padWriteA750Cp(&io, PAD_CP_RBBM_INT_CLEAR_CMD, PAD_CP_A750_GPU_IRQ_MASK) ||
         padWriteA750Cp(&io, PAD_CP_RBBM_INT_0_MASK, PAD_CP_A750_GPU_IRQ_MASK) || io.barrier(io.cookie))
         return finishReset(kIOReturnIOError);
     return finishReset(kIOReturnSuccess);
@@ -412,6 +448,10 @@ static IOReturn padPublishA750Graphics(unsigned &stage, uint32_t &irq)
     }
 
     if (!padA750KeepaliveLock) padA750KeepaliveLock = IOSimpleLockAlloc();
+    if (!padA750PreemptCall) {
+        padA750PreemptCall = thread_call_allocate_with_priority(
+            padA750FinishPreemption, nullptr, THREAD_CALL_PRIORITY_HIGH);
+    }
     stage = 3;
     if (const auto status = padA750Submit.attach(vm, &padA750CpRing))
         return status;
@@ -425,9 +465,38 @@ static IOReturn padPublishA750Graphics(unsigned &stage, uint32_t &irq)
     static_assert(padA750GpuExtents[2].bytes >= 512 + 64 * 16);
     if (!timing) {
         padA750CpRing.setTimeline(true);
+        if (padA750PreemptWanted) padA750CpRing1.setTimeline(true);
         IOLog("OPD2404 A750: CP submission timestamps enabled\n");
     }
 #endif
+    if (padA750PreemptWanted) {
+        auto *ctx = NativeAdrenoGpuContextObject();
+        if (ctx && ctx->buffer(5).mapping() && ctx->buffer(6).mapping() &&
+            ctx->buffer(7).mapping() && ctx->buffer(8).mapping()) {
+            NativeAdrenoSubmit::PreemptSetup setup{};
+            setup.io = NativeAdrenoPreemptIo{
+                &io, padA750PreemptWrite, padA750PreemptRead, padA750RingBarrier,
+                &io, padA750GmuPreemptWrite
+            };
+            setup.pages.record[0] = GpuPreemptRecordIova;
+            setup.pages.record[1] = GpuPreemptRecord1Iova;
+            setup.pages.smmu_info[0] = GpuPreemptSmmuIova;
+            setup.pages.smmu_info[1] = GpuPreemptSmmu1Iova;
+            setup.pages.record_cpu[0] = static_cast<uint8_t *>(ctx->buffer(5).mapping());
+            setup.pages.record_cpu[1] = static_cast<uint8_t *>(ctx->buffer(6).mapping());
+            setup.pages.smmu_cpu[0] = static_cast<uint8_t *>(ctx->buffer(7).mapping());
+            setup.pages.smmu_cpu[1] = static_cast<uint8_t *>(ctx->buffer(8).mapping());
+            setup.now = padA750RingClock.now_us;
+            setup.clock = padA750RingClock.cookie;
+            setup.mode = padA750PreemptMode;
+            const IOReturn on = padA750Submit.setPreemption(&padA750CpRing, &padA750CpRing1, setup, true);
+            padA750PreemptSetupStatus = static_cast<uint32_t>(on);
+            IOLog("OPD2404 A750: dual-ring preemption mode=%u status=0x%x\n",
+                  padA750PreemptMode, padA750PreemptSetupStatus);
+        } else {
+            padA750PreemptSetupStatus = static_cast<uint32_t>(kIOReturnNotReady);
+        }
+    }
     native_adreno_wc_enabled = 0;
     if (const auto cacheStatus = padSelectGpuCoherence(vm)) return cacheStatus;
     // Turnip selects its host-cached memory type from DeviceInfo, separately

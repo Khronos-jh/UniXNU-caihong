@@ -6,6 +6,32 @@ bool padDeepAsleep = false;
 bool padDsiAsleep = false;
 unsigned padCabcMode = 0;
 bool padChangingMode = false;
+unsigned padAsyncConfirmTarget = 0;
+unsigned padAsyncConfirmFrames = 0;
+uint64_t padAutoResLastAbs = 0;
+pad_timed_present::PeriodEstimator padPeriodByHz[7]{};
+
+static unsigned padHzIndex(unsigned hz) {
+    switch (hz) {
+    case 30:  return 0;
+    case 48:  return 1;
+    case 50:  return 2;
+    case 60:  return 3;
+    case 90:  return 4;
+    case 120: return 5;
+    case 144: return 6;
+    default:  return 5;
+    }
+}
+void padAccountHzResidency(uint64_t nowAbs) {
+    if (padAutoResLastAbs && nowAbs > padAutoResLastAbs && !padBlanked) {
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(nowAbs - padAutoResLastAbs, &ns);
+        const unsigned idx = padHzIndex(padActivePanelHz ? padActivePanelHz : 120u);
+        __atomic_fetch_add(&opd2404_panel_auto_stats[6u + idx], ns / 1000000ULL, __ATOMIC_RELAXED);
+    }
+    padAutoResLastAbs = nowAbs;
+}
 
 static const PadPanelTiming *padTiming(unsigned hz) {
     for (const auto &mode : padPanelModes) if (mode.hz == hz) return &mode;
@@ -242,20 +268,97 @@ bool padConfirmPeriods(const PadPanelTiming &mode) {
     return true;
 }
 
-void padUpdateRefresh(unsigned hz) {
+void padUpdateRefresh(unsigned hz, bool notifyRefreshProperties = true) {
+    const uint64_t now = mach_absolute_time();
+    padAccountHzResidency(now);
+    const unsigned oldIdx = padHzIndex(padActivePanelHz ? padActivePanelHz : 120u);
+    const unsigned newIdx = padHzIndex(hz);
+    padPeriodByHz[oldIdx] = padPeriodEst;
     padActivePanelHz = hz;
-    padPeriodEst = {};
-    __atomic_store_n(&opd2404_display_pacing[8], 0ULL, __ATOMIC_RELAXED);
-    padLastHwVblankAbs = padLastNotify = padLastHwNotify = 0;
+    padPeriodEst = padPeriodByHz[newIdx];
+    __atomic_store_n(&opd2404_display_pacing[8], padPeriodEst.measured, __ATOMIC_RELAXED);
+    padLastHwVblankAbs = 0;
+    if (notifyRefreshProperties) {
+        padLastNotify = padLastHwNotify = 0;
+    }
     __atomic_store_n(&opd2404_panel_active_hz, int(hz), __ATOMIC_RELEASE);
     if (vsyncTimer) {
         vsyncHz = hz;
         nanoseconds_to_absolutetime(1000000000ULL / hz, &vsyncInterval);
-        vsyncNext = mach_absolute_time() + vsyncInterval;
+        vsyncNext = now + vsyncInterval;
         if (vsyncArmed) vsyncTimer->wakeAtTime(vsyncNext);
     }
-    setProperty("DPTimingModeId", padTimingId(hz), 32);
-    native_legacy_set_refresh_properties(this);
+    if (notifyRefreshProperties) {
+        setProperty("DPTimingModeId", padTimingId(hz), 32);
+        native_legacy_set_refresh_properties(this);
+    }
+}
+
+void padVerifyAsyncHz() {
+    if (!padAsyncConfirmTarget || !padAsyncConfirmFrames) return;
+    if (!padDsiHost[0] || !padDsiHost[1] || !padDpu || padBlanked || padDcsAsleep) {
+        padAsyncConfirmTarget = 0;
+        padAsyncConfirmFrames = 0;
+        return;
+    }
+    if (--padAsyncConfirmFrames > 0) return;
+    const auto *m = padTiming(padAsyncConfirmTarget);
+    padAsyncConfirmTarget = 0;
+    if (!m || m->hz != padActivePanelHz) return;
+    const uint32_t wantTotal = ((m->lines() - 1u) << 16) | (m->line() - 1u);
+    const uint32_t wantPeriod = m->line() * m->lines();
+    const uint32_t wantFetch = m->fetchStart();
+    for (unsigned i = 0; i < 2; ++i) {
+        if (padDsiHost[i][0x2c / 4] != wantTotal ||
+            padRead(0x3600c + i * 0x1000) != wantPeriod ||
+            padRead(0x36170 + i * 0x1000) != wantFetch) {
+            __atomic_fetch_add(&opd2404_panel_auto_stats[4], 1ULL, __ATOMIC_RELAXED);
+            padApplyPeriods(*m);
+            break;
+        }
+    }
+}
+
+// Zero-stall ProMotion DFPS switch: never calls padConfirmPeriods() (which slept 58-233 ms
+// inside the display IOWorkLoop) and never mutates IOMFBDisplayRefresh / DPTimingModeId.
+// Group A (120 <-> 60 <-> 30 Hz) is VFP-only with zero DCS packets (< 15 us hold time).
+// reason: 1=up(input/swap), 2=down(idle), 3=video_lock.
+IOReturn padSwitchPanelHzAsync(unsigned targetHz, unsigned reason) {
+    const auto *m = padTiming(targetHz), *old = padTiming(padActivePanelHz);
+    if (!m || !old) return kIOReturnBadArgument;
+    if (!padDsiHost[0] || !padDsiHost[1] || !padDpu || padBlanked || padDcsAsleep || padDeepAsleep ||
+        opd2404_panel_mode[1] != 120u) return kIOReturnNotReady;
+    if (m == old) return kIOReturnSuccess;
+    if (padChangingMode || padWbArmed || padWbBusy || padPending) return kIOReturnBusy;
+    if (padRead(0x16018) & (padLastFlushMask | (1u << 31))) return kIOReturnBusy;
+    const uint64_t t0 = mach_absolute_time();
+    const bool changeCmd = !padSameDcs(m->select, old->select);
+    if (changeCmd) {
+        padChangingMode = true;
+        const bool ok = padSendDcs(m->select);
+        padChangingMode = false;
+        if (!ok) {
+            __atomic_fetch_add(&opd2404_panel_auto_stats[4], 1ULL, __ATOMIC_RELAXED);
+            return kIOReturnIOError;
+        }
+    }
+    padApplyPeriods(*m);
+    padUpdateRefresh(targetHz, /*notifyRefreshProperties=*/false);
+    padAsyncConfirmTarget = targetHz;
+    padAsyncConfirmFrames = 2u;
+    __atomic_fetch_add(&opd2404_panel_hz_switches, 1u, __ATOMIC_RELAXED);
+    if (reason == 1u) __atomic_fetch_add(&opd2404_panel_auto_stats[0], 1ULL, __ATOMIC_RELAXED);
+    else if (reason == 2u) __atomic_fetch_add(&opd2404_panel_auto_stats[1], 1ULL, __ATOMIC_RELAXED);
+    else if (reason == 3u) __atomic_fetch_add(&opd2404_panel_auto_stats[2], 1ULL, __ATOMIC_RELAXED);
+    padUpdateDpuPerf(false);
+    uint64_t holdNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &holdNs);
+    const uint64_t holdUs = holdNs / 1000ULL;
+    uint64_t prevMax = __atomic_load_n(&opd2404_panel_auto_stats[3], __ATOMIC_RELAXED);
+    while (holdUs > prevMax &&
+           !__atomic_compare_exchange_n(&opd2404_panel_auto_stats[3], &prevMax, holdUs, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+    return kIOReturnSuccess;
 }
 
 IOReturn padSwitchPanelHz(unsigned targetHz) {
@@ -333,12 +436,25 @@ bool padPublishPanelTimings(OSArray *list, OSArray *colors, const uint8_t *base,
     }
     return true;
 }
+static IOReturn padEnsureInitAction(OSObject *owner, void *, void *, void *, void *) {
+    return static_cast<NativeLegacyDisplay *>(owner)->padInitialize()
+               ? kIOReturnSuccess : kIOReturnNotReady;
+}
 IOReturn padSelectTimingId(uint32_t id) {
     if (!padDsiHost[0] || !padDsiHost[1])
         return id == kDisplayTimingID ? kIOReturnSuccess : kIOReturnUnsupported;
     for (const auto &m : padPanelModes) {
         if (padTimingId(m.hz) != id) continue;
         if (m.hz == padActivePanelHz) return kIOReturnSuccess;
+        // WindowServer may apply a persisted non-120 Hz mode (e.g. 144 Hz) via
+        // setDigitalOutMode() during initial bringup before the first swap_submit
+        // has lazily called padInitialize(). Bring up padHzGate on-demand so
+        // IOMFBDisplay::update_framebuffer_locked() does not receive kIOReturnNotReady
+        // and abort WindowServer in a boot crash loop.
+        if (!padHzGate) {
+            if (auto *loop = getWorkLoop())
+                (void)loop->runAction(&NativeLegacyDisplay::padEnsureInitAction, this);
+        }
         if (!padHzGate) return kIOReturnNotReady;
         return padHzGate->runCommand(reinterpret_cast<void *>(uintptr_t(m.hz)));
     }
@@ -442,6 +558,9 @@ bool padPanelStandby(bool sleep) {
     if (sleep == padDcsAsleep) return true;
     if (!padDsiHost[0] || !padDsiHost[1]) return false;
     if (sleep) {
+        padAccountHzResidency(mach_absolute_time());
+        padAsyncConfirmTarget = 0;
+        padAsyncConfirmFrames = 0;
         if (padVblankSource && padVblank.lock) {
             const auto st = IOSimpleLockLockDisableInterrupt(padVblank.lock);
             padSetVblankLocked(false);
@@ -503,6 +622,8 @@ static void padCheckPanel(OSObject *owner, IOTimerEventSource *timer) {
         d->padWbRelease();
     if (!d->padWbBusy && !d->padWbArmed && !d->padBlanked && !d->padChangingMode &&
         !d->padDcsAsleep && !d->padDeepAsleep && d->padQualified && d->padDisplayBusLive()) {
+        d->padAccountHzResidency(mach_absolute_time());
+        d->padVerifyAsyncHz();
         d->padUpdateDpuPerf(false);
         const unsigned err = d->padPanelError();
         padPanelDiag.esdFlags = err;

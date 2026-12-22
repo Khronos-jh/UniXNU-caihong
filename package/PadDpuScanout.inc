@@ -94,11 +94,14 @@ IOInterruptEventSource *padFenceSource = nullptr;
 IOCommandGate *padFenceGate = nullptr;
 IOCommandGate *padHzGate = nullptr;
 IOTimerEventSource *padAutoHzTimer = nullptr;
+IOInterruptEventSource *padAutoWakeSource = nullptr;
 IOMemoryMap *padDsiHostMap[2] = {};
 volatile uint32_t *padDsiHost[2] = {};
 uint32_t padDsiSavedDb[2] = {};
 unsigned padActivePanelHz = 120;
 uint64_t padAutoLastSwapNs = 0, padAutoWinStartNs = 0;
+uint64_t padAutoDtRing[12] = {};
+unsigned padAutoDtHead = 0, padAutoDtCount = 0;
 uint32_t padAutoWinSwaps = 0, padAutoFastStreak = 0;
 bool padInFenceAction = false;
 uint64_t padLastNotify = 0, padLastHwNotify = 0;
@@ -671,6 +674,7 @@ void padArmVblank() {
 }
 void padHandleVblankWork(uint64_t edge, uint64_t continuous) {
     padVblankMisses = 0;
+    padVerifyAsyncHz();
     padObserveVblankPeriod(edge);
     padNoteSwapInfoTime(edge);
     padLatch();
@@ -819,14 +823,32 @@ void padInitVblank(IOWorkLoop *loop) {
             IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
         } else OSSafeReleaseNULL(hzGate);
     }
+    if (!padAutoWakeSource) {
+        if (auto *aw = IOInterruptEventSource::interruptEventSource(this, &NativeLegacyDisplay::padAutoWakeFired)) {
+            if (loop->addEventSource(aw) == kIOReturnSuccess) {
+                if (loop->getThread()) {
+                    aw->enable();
+                    state = IOSimpleLockLockDisableInterrupt(padVblank.lock);
+                    padVblank.autoWakeSource = padAutoWakeSource = aw;
+                    IOSimpleLockUnlockEnableInterrupt(padVblank.lock, state);
+                } else loop->removeEventSource(aw);
+            }
+            if (!padAutoWakeSource) aw->release();
+        }
+    }
     if (!padAutoHzTimer) {
         if (auto *t = IOTimerEventSource::timerEventSource(this, &NativeLegacyDisplay::padAutoHzIdleFired)) {
             if (loop->addEventSource(t) == kIOReturnSuccess) {
                 padAutoHzTimer = t;
-                unsigned autoEn = 0;
+                // Default ON (1 = real-Mac ProMotion 30-120 Hz); override via opd2404-panel-auto-hz=0.
+                unsigned autoEn = 1;
                 PE_parse_boot_argn("opd2404-panel-auto-hz", &autoEn, sizeof(autoEn));
-                __atomic_store_n(&opd2404_panel_auto_hz, autoEn ? 1 : 0, __ATOMIC_RELEASE);
-                if (autoEn) padAutoHzTimer->setTimeoutMS(1000);
+                const int aMode = (autoEn >= 2u) ? 2 : (autoEn ? 1 : 0);
+                __atomic_store_n(&opd2404_panel_auto_hz, aMode, __ATOMIC_RELEASE);
+                if (aMode) {
+                    native_legacy_set_refresh_properties(this);
+                    padAutoHzTimer->setTimeoutMS(1000);
+                }
             } else {
                 t->release();
             }
@@ -864,6 +886,7 @@ void padStopVblank() {
     padVblank.fenceDisplay = nullptr;
     padVblank.hzGate = nullptr;
     padVblank.hzDisplay = nullptr;
+    padVblank.autoWakeSource = nullptr;
     padVblank.source = nullptr;
     padVblank.irqSource = nullptr;
     padVblank.regs = nullptr;
@@ -884,6 +907,11 @@ void padStopVblank() {
         padAutoHzTimer->cancelTimeout();
         getWorkLoop()->removeEventSource(padAutoHzTimer);
         OSSafeReleaseNULL(padAutoHzTimer);
+    }
+    if (padAutoWakeSource) {
+        padAutoWakeSource->disable();
+        getWorkLoop()->removeEventSource(padAutoWakeSource);
+        OSSafeReleaseNULL(padAutoWakeSource);
     }
     if (padFenceSource) {
         padFenceSource->disable();
@@ -1522,16 +1550,18 @@ void padSelectRefresh() {
 #include "PadDpuDsc.inc"
 #include "PadDpuColor.inc"
 #include "PadDpuWriteback.inc"
-static unsigned padAutoNextHz(unsigned cur, unsigned maxHz, bool up) {
-    static constexpr unsigned kRates[7] = {30u, 48u, 50u, 60u, 90u, 120u, 144u};
-    if (up) {
-        if (cur < 120u && maxHz >= 120u) return 120u; // snappy ProMotion wake from idle/scroll
-        for (unsigned r : kRates) if (r > cur && r <= maxHz) return r;
-        return maxHz;
+static void padAutoWakeFired(OSObject *owner, IOInterruptEventSource *, int) {
+    auto *self = static_cast<NativeLegacyDisplay *>(owner);
+    const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+    if (!mode || self->padBlanked) return;
+    const unsigned maxHz = (mode >= 2) ? 144u : 120u;
+    if (self->padActivePanelHz < maxHz) {
+        const IOReturn rc = self->padSwitchPanelHzAsync(maxHz, 1u);
+        if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(16);
+        else if (self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(500);
+    } else if (self->padAutoHzTimer) {
+        self->padAutoHzTimer->setTimeoutMS(500);
     }
-    unsigned best = 30u;
-    for (unsigned r : kRates) if (r <= cur && r <= maxHz) best = r;
-    return best;
 }
 void padAutoHzObserveSwap(uint64_t nowAbs) {
     const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
@@ -1539,60 +1569,120 @@ void padAutoHzObserveSwap(uint64_t nowAbs) {
     const unsigned maxHz = (mode >= 2) ? 144u : 120u;
     uint64_t nowNs = 0;
     absolutetime_to_nanoseconds(nowAbs, &nowNs);
-    const unsigned curHz = padActivePanelHz ? padActivePanelHz : 120u;
-    const bool backlog = pendingSwapRequest() != nullptr;
-    const uint64_t upThreshNs = 1000000000ULL / (curHz + 10u);
     const uint64_t dtNs = (padAutoLastSwapNs && nowNs > padAutoLastSwapNs) ? (nowNs - padAutoLastSwapNs) : 0ULL;
-    if (curHz < maxHz && (backlog || (dtNs && dtNs < upThreshNs))) {
-        if (++padAutoFastStreak >= 2u) {
-            const unsigned target = padAutoNextHz(curHz, maxHz, true);
-            if (target != curHz) (void)padSwitchPanelHz(target);
-            padAutoWinStartNs = nowNs;
-            padAutoWinSwaps = 0u;
-            padAutoFastStreak = 0u;
-        }
-    } else if (!backlog && (!dtNs || dtNs >= 1000000000ULL / curHz)) {
-        padAutoFastStreak = 0u;
-    }
     padAutoLastSwapNs = nowNs;
-    if (!padAutoWinStartNs) padAutoWinStartNs = nowNs;
-    ++padAutoWinSwaps;
-    if (nowNs >= padAutoWinStartNs + 1000000000ULL) {
-        if (curHz > 30u && padAutoFastStreak == 0u) {
-            static constexpr unsigned kRates[7] = {30u, 48u, 50u, 60u, 90u, 120u, 144u};
-            unsigned want = 30u;
-            for (unsigned r : kRates) {
-                if (r > maxHz) break;
-                if (padAutoWinSwaps <= r + 2u) { want = r; break; }
-                want = r;
-            }
-            if (want < curHz) (void)padSwitchPanelHz(want);
-        }
-        padAutoWinStartNs = nowNs;
-        padAutoWinSwaps = 0u;
+    if (dtNs >= 4000000ULL && dtNs <= 100000000ULL) {
+        padAutoDtRing[padAutoDtHead] = dtNs;
+        padAutoDtHead = (padAutoDtHead + 1u) % 12u;
+        if (padAutoDtCount < 12u) ++padAutoDtCount;
+    } else if (dtNs > 250000000ULL) {
+        padAutoDtCount = 0u;
     }
-    if (padAutoHzTimer && padActivePanelHz > 30u)
-        padAutoHzTimer->setTimeoutMS(padActivePanelHz > 60u ? 500 : 1800);
+    const unsigned curHz = padActivePanelHz ? padActivePanelHz : 120u;
+    const uint64_t lastInputAbs = __atomic_load_n(&padVblank.lastInputAbs, __ATOMIC_ACQUIRE);
+    uint64_t inputAgeNs = UINT64_MAX;
+    if (lastInputAbs && nowAbs >= lastInputAbs)
+        absolutetime_to_nanoseconds(nowAbs - lastInputAbs, &inputAgeNs);
+    const bool recentInput = (inputAgeNs < 450000000ULL);
+    bool hasVideoPlane = false;
+    for (unsigned l = 0; l < kPadLayers; ++l) {
+        if (padCurVideo[l].enabled()) { hasVideoPlane = true; break; }
+    }
+    // Real-Mac ProMotion policy:
+    // 1. Any touch/keyboard/trackpad/GPU input wakes immediately to maxHz (120 Hz) on Frame 0.
+    // 2. When input has been quiet >= 600 ms and we have >= 10 steady frames of video cadence,
+    //    lock cleanly to exact integer multiples (24->48, 25->50, 30/60->60 Hz).
+    // 3. Any interactive swap while below maxHz (and not locked in steady video cadence) wakes
+    //    immediately to maxHz on Frame 0 — zero 30 Hz lock-in trap!
+    unsigned videoTarget = 0u;
+    if (!recentInput && inputAgeNs >= 600000000ULL && padAutoDtCount >= 10u) {
+        const uint32_t gpuBusy = &opd2404_gpu_busy_pct
+            ? __atomic_load_n(&opd2404_gpu_busy_pct, __ATOMIC_RELAXED) : 0u;
+        if (hasVideoPlane || gpuBusy < 35u) {
+            uint64_t sorted[12];
+            const unsigned n = padAutoDtCount;
+            for (unsigned i = 0; i < n; ++i) sorted[i] = padAutoDtRing[i];
+            for (unsigned i = 1; i < n; ++i) {
+                const uint64_t k = sorted[i];
+                unsigned j = i;
+                while (j > 0 && sorted[j - 1] > k) { sorted[j] = sorted[j - 1]; --j; }
+                sorted[j] = k;
+            }
+            const uint64_t med = sorted[n / 2u];
+            unsigned inBand = 0u;
+            for (unsigned i = 0; i < n; ++i) {
+                const uint64_t diff = sorted[i] > med ? (sorted[i] - med) : (med - sorted[i]);
+                if (diff <= 2500000ULL) ++inBand;
+            }
+            if (inBand >= n - 2u) {
+                if (med >= 40200000ULL && med <= 43000000ULL) videoTarget = 48u;
+                else if (med >= 38500000ULL && med < 40200000ULL) videoTarget = 50u;
+                else if ((med >= 31500000ULL && med <= 35500000ULL) ||
+                         (med >= 15500000ULL && med <= 17800000ULL)) videoTarget = 60u;
+            }
+        }
+    }
+    if (videoTarget && !recentInput) {
+        if (curHz != videoTarget) (void)padSwitchPanelHzAsync(videoTarget, 3u);
+    } else if (curHz < maxHz) {
+        (void)padSwitchPanelHzAsync(maxHz, 1u);
+    }
+    if (padAutoHzTimer) {
+        const int minHz = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED);
+        if (padActivePanelHz > unsigned(minHz > 30 ? minHz : 30))
+            padAutoHzTimer->setTimeoutMS(padActivePanelHz > 60u ? 450 : 1800);
+    }
 }
 static void padAutoHzIdleFired(OSObject *owner, IOTimerEventSource *) {
     auto *self = static_cast<NativeLegacyDisplay *>(owner);
-    if (!__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE) || self->padBlanked || self->padPending) return;
-    if (self->padActivePanelHz <= 30u) return;
+    const int mode = __atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE);
+    if (!mode || self->padBlanked) return;
+    const uint64_t nowAbs = mach_absolute_time();
+    self->padAccountHzResidency(nowAbs);
+    self->padVerifyAsyncHz();
+    const unsigned maxHz = (mode >= 2) ? 144u : 120u;
+    const uint64_t lastInputAbs = __atomic_load_n(&padVblank.lastInputAbs, __ATOMIC_ACQUIRE);
+    uint64_t inputIdleNs = 3000000000ULL;
+    if (lastInputAbs && nowAbs >= lastInputAbs)
+        absolutetime_to_nanoseconds(nowAbs - lastInputAbs, &inputIdleNs);
+    if (inputIdleNs < 400000000ULL) {
+        if (self->padActivePanelHz < maxHz) {
+            const IOReturn rc = self->padSwitchPanelHzAsync(maxHz, 1u);
+            if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(16);
+            else if (self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(450);
+        } else if (self->padAutoHzTimer) {
+            self->padAutoHzTimer->setTimeoutMS(450);
+        }
+        return;
+    }
+    if (self->padPending) {
+        if (self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(100);
+        return;
+    }
+    const int minCfg = __atomic_load_n(&opd2404_panel_auto_min_hz, __ATOMIC_RELAXED);
+    const unsigned minHz = (minCfg == 60) ? 60u : 30u;
+    if (self->padActivePanelHz <= minHz) return;
     uint64_t nowNs = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
-    const uint64_t idleNs = self->padAutoLastSwapNs ? (nowNs - self->padAutoLastSwapNs) : 3000000000ULL;
+    absolutetime_to_nanoseconds(nowAbs, &nowNs);
+    const uint64_t swapIdleNs = self->padAutoLastSwapNs && nowNs >= self->padAutoLastSwapNs
+        ? (nowNs - self->padAutoLastSwapNs) : 3000000000ULL;
+    const uint64_t idleNs = swapIdleNs < inputIdleNs ? swapIdleNs : inputIdleNs;
     const unsigned target = (self->padActivePanelHz > 60u) ? (idleNs >= 400000000ULL ? 60u : 0u)
-                                                           : (idleNs >= 2000000000ULL ? 30u : 0u);
-    if (target) {
-        const IOReturn rc = self->padSwitchPanelHz(target);
+                                                           : (idleNs >= 2000000000ULL ? minHz : 0u);
+    if (target && target != self->padActivePanelHz) {
+        const IOReturn rc = self->padSwitchPanelHzAsync(target, 2u);
         if (rc == kIOReturnBusy && self->padAutoHzTimer) self->padAutoHzTimer->setTimeoutMS(50);
-        else if (rc == kIOReturnSuccess && target > 30u && self->padAutoHzTimer)
+        else if (rc == kIOReturnSuccess && target > minHz && self->padAutoHzTimer)
             self->padAutoHzTimer->setTimeoutMS(1800);
     } else if (self->padAutoHzTimer) {
         self->padAutoHzTimer->setTimeoutMS(400);
     }
 }
 bool padColdBringup(bool pulseReset) {
+    if (__atomic_load_n(&opd2404_panel_auto_hz, __ATOMIC_ACQUIRE) == 1 && padActivePanelHz < 120u) {
+        padActivePanelHz = 120u;
+        __atomic_store_n(&opd2404_panel_active_hz, 120, __ATOMIC_RELEASE);
+    }
     const auto *mode = padTiming(padActivePanelHz ? padActivePanelHz : 120u);
     if (!mode) return false;
     const bool dpActive = (opd2404_dpu_power_refmask() & OPD2404_DPU_CLIENT_DP) != 0u;
@@ -1743,19 +1833,22 @@ static IOReturn padHzAction(OSObject *owner, void *arg0, void *operation, void *
         return self->padSetCabc(reqHz);
     }
     if (reqHz == 0u) {
-        if (!padTiming(self->padActivePanelHz)) {
-            IOReturn status = self->padSwitchPanelHz(120);
-            if (status != kIOReturnSuccess) return status;
-        }
         const int aMode = (self->padActivePanelHz == 144u) ? 2 : 1;
         __atomic_store_n(&opd2404_panel_auto_hz, aMode, __ATOMIC_RELEASE);
-        if (self->padAutoHzTimer && self->padActivePanelHz > 30u)
-            self->padAutoHzTimer->setTimeoutMS(self->padActivePanelHz > 60u ? 500 : 1800);
+        if (self->padActivePanelHz != (aMode >= 2 ? 144u : 120u)) {
+            IOReturn status = self->padSwitchPanelHz(aMode >= 2 ? 144u : 120u);
+            if (status != kIOReturnSuccess) return status;
+        } else {
+            native_legacy_set_refresh_properties(self);
+        }
+        if (self->padAutoHzTimer)
+            self->padAutoHzTimer->setTimeoutMS(500);
         return kIOReturnSuccess;
     }
+    __atomic_store_n(&opd2404_panel_auto_hz, 0, __ATOMIC_RELEASE);
     const auto rc = self->padSwitchPanelHz(reqHz);
-    if (rc == kIOReturnSuccess) __atomic_store_n(&opd2404_panel_auto_hz, 0, __ATOMIC_RELEASE);
-    return rc;
+    if (rc != kIOReturnSuccess) return rc;
+    return kIOReturnSuccess;
 }
 bool padInitialize() {
     if (padReady) return true;

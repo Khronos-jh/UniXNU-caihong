@@ -44,6 +44,7 @@ def build_touch_hid(device, tree, reference, namespace, root_image, pointers):
             raise SystemExit(f"IOHIDEventService ABI differs at slot {i}")
     src = out / "NativeHidInput.cpp"
     src.write_text("\n".join((source, (device / "package/PadTouchPointer.inc").read_text(),
+                              (device / "package/PadTouchDigitizer.inc").read_text(),
                               (device / "package/PadPanelPen.inc").read_text(),
                               (device / "package/PadAlsHid.inc").read_text(),
                               (device / "package/PadPogoHid.inc").read_text(),

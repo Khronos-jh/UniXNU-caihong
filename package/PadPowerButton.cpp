@@ -17,6 +17,7 @@ extern "C" IOReturn opd2404_wake_key_send(bool) __attribute__((weak_import));
 extern "C" IOReturn opd2404_volume_keys_send(bool, bool) __attribute__((weak_import));
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
+extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
 
 namespace {
 constexpr unsigned kPonPpid = 0x013u;
@@ -28,6 +29,9 @@ unsigned volUpPresses, volDownPresses, volHidSends, volErrors;
 int ponApid = -1, volDownApid = -1;
 unsigned liveMask = 0;
 volatile int32_t gKeepAwake = 0;
+volatile uint32_t *gRawObs = nullptr;
+br_arbiter gRawArb = {};
+volatile uint32_t gRawReady = 0;
 
 OSSharedPtr<IOMemoryMap> mapRegion(uint64_t address, size_t bytes, bool observer = false)
 {
@@ -78,6 +82,9 @@ void monitor(IOService *display)
     const size_t obsBytes = ((static_cast<size_t>(maxApid + 1u) * BR_OBS_APID_STRIDE) + 0xfffu) & ~static_cast<size_t>(0xfffu);
     auto observer = mapRegion(0x0c440000, obsBytes, true);
     if (!observer) { __atomic_store_n(&stage, 5, __ATOMIC_RELEASE); return; }
+    gRawObs = registers(observer);
+    gRawArb = arbiter;
+    __atomic_store_n(&gRawReady, 1u, __ATOMIC_RELEASE);
     __atomic_store_n(&stage, 6, __ATOMIC_RELEASE);
 
     // Debounce state: require two consecutive matching samples and an initial confirmed release.
@@ -88,12 +95,13 @@ void monitor(IOService *display)
     unsigned keepAwake = 1;
     PE_parse_boot_argn("opd2404-keepawake", &keepAwake, sizeof(keepAwake));
     __atomic_store_n(&gKeepAwake, keepAwake ? 1 : 0, __ATOMIC_RELEASE);
-    unsigned keepTicks = 0;
+    unsigned keepMs = 0;
 
     while (true) {
-        if (__atomic_load_n(&gKeepAwake, __ATOMIC_ACQUIRE) != 0 && (++keepTicks >= 1200u)) {
-            keepTicks = 0;
-            if ((!opd2404_gop_asleep || !opd2404_gop_asleep()) && IOService::getPMRootDomain()) {
+        if (__atomic_load_n(&gKeepAwake, __ATOMIC_ACQUIRE) != 0 && keepMs >= 30000u) {
+            keepMs = 0;
+            const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+            if (!sysSleeping && (!opd2404_gop_asleep || !opd2404_gop_asleep()) && IOService::getPMRootDomain()) {
                 IOService::getPMRootDomain()->requestUserActive(display, "Opd2404KeepAwake");
             }
         }
@@ -199,7 +207,14 @@ void monitor(IOService *display)
             }
         }
 
-        IOSleep(25);
+        const bool activeOrDebouncing =
+            pwrDown || upDown || downDown ||
+            !pwrArmed || !upArmed || (vdOk && !downArmed) ||
+            hidPwrDown || sentUp || sentDown;
+        const bool asleepNow = opd2404_gop_asleep && opd2404_gop_asleep();
+        const unsigned sleepMs = activeOrDebouncing ? 25u : (asleepNow ? 150u : 100u);
+        keepMs += sleepMs;
+        IOSleep(sleepMs);
     }
 }
 
@@ -250,6 +265,16 @@ extern "C" int opd2404_keepawake_get(void)
 extern "C" void opd2404_keepawake_set(int enable)
 {
     __atomic_store_n(&gKeepAwake, enable ? 1 : 0, __ATOMIC_RELEASE);
+}
+
+extern "C" int opd2404_power_button_pressed_raw(void)
+{
+    if (!__atomic_load_n(&gRawReady, __ATOMIC_ACQUIRE)) return 0;
+    const int pon = __atomic_load_n(&ponApid, __ATOMIC_ACQUIRE);
+    if (pon < 0 || !gRawObs) return 0;
+    uint8_t st = 0;
+    if (br_read8(gRawObs, &gRawArb, static_cast<unsigned>(pon), 0x10, &st)) return 0;
+    return (st >> 7) & 1;
 }
 
 extern "C" unsigned opd2404_power_button_report(char *out, size_t size)

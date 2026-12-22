@@ -251,6 +251,7 @@ extern "C" IOReturn opd2404_pogo_uart_write(void *se, void *txEnable, const uint
 
 extern "C" bool opd2404_gop_asleep(void) __attribute__((weak_import));
 extern "C" void opd2404_display_sleep_request(bool sleep) __attribute__((weak_import));
+extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
 
 static void pogoWakeCover(IOService *keyboard)
 {
@@ -601,26 +602,33 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
                             }
                         }
                     } else if (keyboard && rx.frame[3] == 3) {
-                        if (opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
-                            opd2404_display_sleep_request(false);
-                        }
-                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
-                        pad.update(keyboard, rx.frame + 5, rx.frame[4]);
-                        if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
-                    } else if (keyboard && rx.frame[3] == 1 && rx.frame[4] == 8) {
-                        const uint8_t *keys = rx.frame + 5;
-                        memcpy(lastKeys, keys, sizeof(lastKeys));
-                        if (submitMergedKeys(keyboard)) {
-                            POGO_COUNT(reports);
-                            bool down = keys[0] != 0 || backAsEsc;
-                            for (unsigned slot = 2; slot < 8; ++slot) down |= keys[slot] > 3;
-                            if (down && opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
+                        const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+                        if (!sysSleeping) {
+                            if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockLock(l);
+                            pad.update(keyboard, rx.frame + 5, rx.frame[4]);
+                            const bool activePad = (pad.count != 0 || pad.buttons != 0);
+                            if (IOLock *l = __atomic_load_n(&pogoPadLock, __ATOMIC_ACQUIRE)) IOLockUnlock(l);
+                            if (activePad && opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
                                 opd2404_display_sleep_request(false);
                             }
-                            if (down && !held) POGO_COUNT(presses);
-                            if (!down && held) POGO_COUNT(releases);
-                            held = down;
-                        } else POGO_COUNT(rejected);
+                        }
+                    } else if (keyboard && rx.frame[3] == 1 && rx.frame[4] == 8) {
+                        const bool sysSleeping = opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress();
+                        if (!sysSleeping) {
+                            const uint8_t *keys = rx.frame + 5;
+                            memcpy(lastKeys, keys, sizeof(lastKeys));
+                            if (submitMergedKeys(keyboard)) {
+                                POGO_COUNT(reports);
+                                bool down = keys[0] != 0 || backAsEsc;
+                                for (unsigned slot = 2; slot < 8; ++slot) down |= keys[slot] > 3;
+                                if (down && opd2404_gop_asleep && opd2404_gop_asleep() && opd2404_display_sleep_request) {
+                                    opd2404_display_sleep_request(false);
+                                }
+                                if (down && !held) POGO_COUNT(presses);
+                                if (!down && held) POGO_COUNT(releases);
+                                held = down;
+                            } else POGO_COUNT(rejected);
+                        }
                     }
                 }
             }
@@ -656,7 +664,12 @@ static void pogoServe(IOService *provider, void *se, void *dir, void *wake, void
             POGO_SET(clients, opd2404_hid_clients(keyboard));
             lastClients = now;
         }
-        if (now-lastFrame >= 3*timerHz) {
+        const bool coverSleepHold = coverLcdAsleep ||
+            (opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress());
+        if (coverSleepHold) {
+            lastFrame = now;
+        }
+        if (!coverSleepHold && now-lastFrame >= 3*timerHz) {
             if (keyboard) {
                 opd2404_pogo_close(keyboard);
                 const uint8_t released[8]{};

@@ -10,7 +10,7 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void padHidClassInit(void) __asm__("__GLOBAL__sub_I_NativeHidInput.cpp");
-extern "C" IOService *native_hid_touch_allocate(void);
+extern "C" IOService *opd2404_touch_digitizer_allocate(void);
 extern "C" void opd2404_pogo_start(IOService *);
 extern "C" void opd2404_als_start(IOService *);
 extern "C" void opd2404_sensor_hid_start(IOService *);
@@ -21,10 +21,11 @@ extern "C" void opd2404_pen_stats(unsigned *, unsigned *);
 extern "C" IOReturn opd2404_pointer_send(bool, unsigned, unsigned);
 extern "C" IOReturn opd2404_touch_wake_send(bool);
 extern "C" bool opd2404_gop_asleep();
+extern "C" void opd2404_display_input_activity(uint32_t sourceMask) __attribute__((weak_import));
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" {
 volatile uint32_t native_touch_seq, native_touch_count, native_touch_hid_reports;
-volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12];
+volatile int native_touch_xs[12], native_touch_ys[12], native_touch_ids[12], native_touch_ws[12];
 }
 namespace {
 void (*touchSink)(void *);
@@ -127,7 +128,7 @@ extern "C" void opd2404_hid_start(bool pogo)
         opd2404_pogo_start(provider);
         return;
     }
-    IOService *digitizer = native_hid_touch_allocate();
+    IOService *digitizer = opd2404_touch_digitizer_allocate();
     bool attached = digitizer && digitizer->init() && digitizer->attach(provider);
     if (attached && digitizer->start(provider)) {
         activitySource = digitizer;
@@ -149,17 +150,19 @@ static bool sendPointer(bool down, unsigned x, unsigned y)
     return sent;
 }
 
+extern "C" bool opd2404_system_sleep_in_progress(void) __attribute__((weak_import));
+
 extern "C" bool opd2404_digitizer_wake_gesture(void)
 {
     auto *power = IOService::getPMRootDomain();
+    if (opd2404_system_sleep_in_progress && opd2404_system_sleep_in_progress()) return false;
     if (!activitySource || !power || !opd2404_gop_asleep()) return false;
     power->requestUserActive(activitySource, "TouchScreen");
     return true;
 }
 
-static void trackPointer(unsigned count, const int *ids, const int *xs, const int *ys, uint64_t now)
+static bool handleTouchWake(unsigned count, uint64_t now)
 {
-    if (!__atomic_load_n(&pointerSource, __ATOMIC_ACQUIRE)) return;
     const bool asleep = opd2404_gop_asleep();
     // A new contact on a sleeping display is a physical wake gesture. Release
     // it cleanly once the finger lifts, the display finishes waking, or after
@@ -178,11 +181,18 @@ static void trackPointer(unsigned count, const int *ids, const int *xs, const in
                 wakeDeadline = 0;
                 __atomic_fetch_add(&wakeReleases, 1u, __ATOMIC_RELAXED);
             }
-            if (asleep || !count) return;
+            if (asleep || !count) return true;
         } else {
-            return;
+            return true;
         }
     }
+    return false;
+}
+
+static void trackPointer(unsigned count, const int *ids, const int *xs, const int *ys, uint64_t now)
+{
+    if (handleTouchWake(count, now)) return;
+    if (!__atomic_load_n(&pointerSource, __ATOMIC_ACQUIRE)) return;
     if (waitForLift) {
         waitForLift = count != 0;
         if (waitForLift) return;
@@ -250,7 +260,7 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
 {
     unsigned count = 0;
     unsigned used = 0;
-    int ids[10], xs[10], ys[10];
+    int ids[10], xs[10], ys[10], ws[10];
     for (unsigned i = 0; i < 10; ++i) {
         const uint8_t *p = packet + 6 * i;
         const unsigned id = p[0] >> 3, state = p[0] & 7;
@@ -264,11 +274,21 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
         ids[count] = id;
         xs[count] = y;
         ys[count] = 21199 - x;
+        // NT36532 byte 5 reports contact area/touch_major (0..60 on 60x40 grid).
+        // Map to physical contact diameter in 0.1 mm units (4.0..25.0 mm, default 8.0 mm).
+        const unsigned area = p[5];
+        unsigned diameter = area ? area * 10u : 80u;
+        if (diameter < 40u) diameter = 40u;
+        if (diameter > 250u) diameter = 250u;
+        ws[count] = static_cast<int>(diameter);
         ++count;
     }
     const uint64_t now = mach_absolute_time();
     __atomic_store_n(&lastValidFrame, now, __ATOMIC_RELAXED);
-    if (count) __atomic_store_n(&lastContact, now, __ATOMIC_RELAXED);
+    if (count) {
+        __atomic_store_n(&lastContact, now, __ATOMIC_RELAXED);
+        if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 0);
+    }
     trackPointer(count, ids, xs, ys, now);
     if (!count && !native_touch_count) return;
     // Some panel modes repeat an unchanged multitouch report at scan rate.
@@ -283,7 +303,8 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
             return;
         }
     }
-    if (count && !native_touch_count && activitySource) {
+    if (count && !native_touch_count && activitySource &&
+        (!opd2404_system_sleep_in_progress || !opd2404_system_sleep_in_progress())) {
         if (auto *power = IOService::getPMRootDomain())
             power->requestUserActive(activitySource, "TouchScreen");
     }
@@ -292,6 +313,7 @@ extern "C" void opd2404_digitizer_frame(const uint8_t *packet)
         native_touch_ids[i] = ids[i];
         native_touch_xs[i] = xs[i];
         native_touch_ys[i] = ys[i];
+        native_touch_ws[i] = ws[i];
     }
     native_touch_count = count;
     __atomic_fetch_add(&native_touch_seq, 1u, __ATOMIC_RELEASE);

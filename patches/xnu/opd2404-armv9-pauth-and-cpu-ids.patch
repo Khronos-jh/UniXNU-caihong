@@ -1,0 +1,127 @@
+OPD2404 ARMv9.2 CPU feature exposure fix & heterogeneous multi-core ID/PMUv3 probe:
+1. Compute PAuth/PAuth2/FPAC/FPACCOMBINE from MAX(ID_AA64ISAR1_EL1.API, APA, ID_AA64ISAR2_EL1.APA3)
+   so architectural QARMA PAC on SM8650 (Cortex-A520/A720/X4) properly sets gARM_FEAT_PAuth*,
+   kHasFeatPAuth, and sleh.c PAC fault decoding.
+2. Take MIN() of breakpoint/watchpoint counts across heterogeneous cores in machine_do_debugid().
+3. Snapshot per-CPU MIDR/MPIDR/ID_AA64*/PMCR_EL0/TCR_EL1/SCTLR_EL1 in cpu_init() into
+   opd2404_cpu_id_regs[8][12] for Stage 0 hardware capability verification.
+
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -3197,6 +3197,9 @@
+ #define ID_AA64ISAR2_EL1_BC_MASK        (0xfull << ID_AA64ISAR2_EL1_BC_OFFSET)
+ #define ID_AA64ISAR2_EL1_BC_EN          (1ull << ID_AA64ISAR2_EL1_BC_OFFSET)
+ 
++#define ID_AA64ISAR2_EL1_APA3_OFFSET    12
++#define ID_AA64ISAR2_EL1_APA3_MASK      (0xfull << ID_AA64ISAR2_EL1_APA3_OFFSET)
++
+ #define ID_AA64ISAR2_EL1_RPRES_OFFSET   4
+ #define ID_AA64ISAR2_EL1_RPRES_MASK     (0xfull << ID_AA64ISAR2_EL1_RPRES_OFFSET)
+ #define ID_AA64ISAR2_EL1_RPRES_EN       (1ull << ID_AA64ISAR2_EL1_RPRES_OFFSET)
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -540,18 +540,30 @@
+ 		gARM_FEAT_JSCVT = 1;
+ 		bits |= kHasFeatJSCVT;
+ 	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth_EN) {
+-		gARM_FEAT_PAuth = 1;
+-		bits |= kHasFeatPAuth;
+-	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_PAuth2_EN) {
+-		gARM_FEAT_PAuth2 = 1;
+-	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPAC_EN) {
+-		gARM_FEAT_FPAC = 1;
+-	}
+-	if ((isar1 & ID_AA64ISAR1_EL1_API_MASK) >= ID_AA64ISAR1_EL1_API_FPACCOMBINE) {
+-		gARM_FEAT_FPACCOMBINE = 1;
++	{
++		uint64_t isar2 = __builtin_arm_rsr64("ID_AA64ISAR2_EL1");
++		uint64_t pauth = (isar1 & ID_AA64ISAR1_EL1_API_MASK) >> ID_AA64ISAR1_EL1_API_OFFSET;
++		uint64_t pauth_apa = (isar1 & ID_AA64ISAR1_EL1_APA_MASK) >> ID_AA64ISAR1_EL1_APA_OFFSET;
++		uint64_t pauth_apa3 = (isar2 & ID_AA64ISAR2_EL1_APA3_MASK) >> ID_AA64ISAR2_EL1_APA3_OFFSET;
++		if (pauth_apa > pauth) {
++			pauth = pauth_apa;
++		}
++		if (pauth_apa3 > pauth) {
++			pauth = pauth_apa3;
++		}
++		if (pauth >= 1ull) {
++			gARM_FEAT_PAuth = 1;
++			bits |= kHasFeatPAuth;
++		}
++		if (pauth >= 3ull) {
++			gARM_FEAT_PAuth2 = 1;
++		}
++		if (pauth >= 4ull) {
++			gARM_FEAT_FPAC = 1;
++		}
++		if (pauth >= 5ull) {
++			gARM_FEAT_FPACCOMBINE = 1;
++		}
+ 	}
+ 	if ((isar1 & ID_AA64ISAR1_EL1_DPB_MASK) >= ID_AA64ISAR1_EL1_DPB_EN) {
+ 		gARM_FEAT_DPB = 1;
+--- a/osfmk/arm/machine_cpuid.c
++++ b/osfmk/arm/machine_cpuid.c
+@@ -79,8 +79,14 @@
+ 	__asm__ volatile ("mrs %0, ID_AA64DFR0_EL1" : "=r"(id_dfr0.value));
+ 
+ 	if (id_dfr0.debug_feature.debug_arch_version) {
+-		cpuid_debug_info.num_watchpoint_pairs = id_dfr0.debug_feature.wrps + 1;
+-		cpuid_debug_info.num_breakpoint_pairs = id_dfr0.debug_feature.brps + 1;
++		uint32_t wrps = id_dfr0.debug_feature.wrps + 1;
++		uint32_t brps = id_dfr0.debug_feature.brps + 1;
++		if (cpuid_debug_info.num_watchpoint_pairs == 0 || wrps < cpuid_debug_info.num_watchpoint_pairs) {
++			cpuid_debug_info.num_watchpoint_pairs = wrps;
++		}
++		if (cpuid_debug_info.num_breakpoint_pairs == 0 || brps < cpuid_debug_info.num_breakpoint_pairs) {
++			cpuid_debug_info.num_breakpoint_pairs = brps;
++		}
+ 	}
+ }
+ 
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -693,6 +693,30 @@
+ 	Idle_load_context();
+ }
+ 
++extern uint64_t opd2404_cpu_id_regs[8][12];
++uint64_t opd2404_cpu_id_regs[8][12];
++
++static void
++opd2404_capture_cpu_ids(int cpu_num)
++{
++	if (cpu_num < 0 || cpu_num >= 8) {
++		return;
++	}
++	uint64_t *slot = opd2404_cpu_id_regs[cpu_num];
++	slot[0] = __builtin_arm_rsr64("MIDR_EL1");
++	slot[1] = __builtin_arm_rsr64("MPIDR_EL1");
++	slot[2] = __builtin_arm_rsr64("ID_AA64ISAR0_EL1");
++	slot[3] = __builtin_arm_rsr64("ID_AA64ISAR1_EL1");
++	slot[4] = __builtin_arm_rsr64("ID_AA64ISAR2_EL1");
++	slot[5] = __builtin_arm_rsr64("ID_AA64PFR0_EL1");
++	slot[6] = __builtin_arm_rsr64("ID_AA64PFR1_EL1");
++	slot[7] = __builtin_arm_rsr64("ID_AA64MMFR0_EL1");
++	slot[8] = __builtin_arm_rsr64("ID_AA64DFR0_EL1");
++	slot[9] = (((slot[8] >> 8) & 0xfull) >= 4ull) ? __builtin_arm_rsr64("PMCR_EL0") : 0ull;
++	slot[10] = __builtin_arm_rsr64("TCR_EL1");
++	slot[11] = __builtin_arm_rsr64("SCTLR_EL1");
++}
++
+ void
+ cpu_init(void)
+ {
+@@ -721,7 +745,8 @@
+ 		do_cacheid();
+ 
+ 		/* ARM_SMP: Assuming identical cpu */
+ 		do_debugid();
++		opd2404_capture_cpu_ids(cdp->cpu_number);
+ 
+ 		cpu_info_p = cpuid_info();
+ 
+

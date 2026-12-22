@@ -286,6 +286,97 @@ extern "C" bool opd2404_rpmh_send(unsigned client, const uint32_t *addrs, const 
     return done;
 }
 
+extern "C" void opd2404_rpmh_prepare_sleep_meta(void) {
+    (void)ensureRsc();
+    (void)ensureCmdDb();
+}
+
+static uint32_t gSleepCxAddr = 0;
+static uint32_t gSleepCxWakeIdx = 0;
+static uint32_t gSleepTcsProgrammed = 0;
+
+extern "C" void opd2404_rpmh_prepare_sleep_cx(void) {
+    (void)ensureRsc();
+    Opd2404RpmhInfo cx{};
+    if (opd2404_rpmh_lookup("cx.lvl", &cx) && cx.address) {
+        gSleepCxAddr = cx.address;
+        gSleepCxWakeIdx = opd2404_rpmh_arc_index(&cx, 256u);
+    }
+}
+
+extern "C" int opd2404_rpmh_program_sleep_wake(bool enable) {
+    // IRQ-safe programming of APSS RSC DRV2 SLEEP TCS (slot 3) and WAKE TCS (slot 5).
+    // Stock SM8650 FDT qcom,tcs-config: active=0..2, sleep=3..4, wake=5..6, fastpath=7.
+    volatile uint32_t *rsc = __atomic_load_n(&gRscVa, __ATOMIC_ACQUIRE);
+    if (!rsc) return -1;
+    const QcomRscLayout layout = qcom_rsc_layout(rd32(rsc, 0u));
+    const uint32_t sleepBase = kRscTcsOff + 3u * layout.tcs_stride;
+    const uint32_t wakeBase  = kRscTcsOff + 5u * layout.tcs_stride;
+
+    // Always clear enable/control before reprogramming.
+    wr32(rsc, sleepBase + layout.control, 0u);
+    wr32(rsc, sleepBase + layout.cmd_enable, 0u);
+    wr32(rsc, sleepBase + layout.wait_for_cmpl, 0u);
+    wr32(rsc, wakeBase + layout.control, 0u);
+    wr32(rsc, wakeBase + layout.cmd_enable, 0u);
+    wr32(rsc, wakeBase + layout.wait_for_cmpl, 0u);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    if (!enable) {
+        __atomic_store_n(&gSleepTcsProgrammed, 0u, __ATOMIC_RELEASE);
+        return 0;
+    }
+
+    constexpr uint32_t kMsgWriteSleep = 8u | (1u << 16);            // fire-and-forget write
+    constexpr uint32_t kMsgWriteWake  = 8u | (1u << 8) | (1u << 16); // response-required write
+
+    uint32_t addrs[16] = {};
+    uint32_t sleepVals[16] = {};
+    uint32_t wakeVals[16] = {};
+    unsigned count = 0;
+
+    bool haveCx = false;
+    const unsigned tracked = gTrackedCount < 15u ? gTrackedCount : 15u;
+    for (unsigned i = 0; i < tracked; ++i) {
+        const auto &r = gTracked[i];
+        if (!r.addr) continue;
+        if (r.addr == gSleepCxAddr) haveCx = true;
+        addrs[count] = r.addr;
+        sleepVals[count] = (r.slave == 3u) ? 0u : (1u << 30); // ARC=0 (off), BCM=0 bw + commit
+        wakeVals[count] = r.lastAgg;
+        ++count;
+    }
+    if (!haveCx && gSleepCxAddr && count < 16u) {
+        addrs[count] = gSleepCxAddr;
+        sleepVals[count] = 0u;
+        wakeVals[count] = gSleepCxWakeIdx;
+        ++count;
+    }
+
+    if (count == 0u) return 0;
+
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t sc = sleepBase + i * layout.cmd_stride;
+        wr32(rsc, sc + layout.cmd_msgid, kMsgWriteSleep);
+        wr32(rsc, sc + layout.cmd_addr,  addrs[i]);
+        wr32(rsc, sc + layout.cmd_data,  sleepVals[i]);
+
+        const uint32_t wc = wakeBase + i * layout.cmd_stride;
+        wr32(rsc, wc + layout.cmd_msgid, kMsgWriteWake);
+        wr32(rsc, wc + layout.cmd_addr,  addrs[i]);
+        wr32(rsc, wc + layout.cmd_data,  wakeVals[i]);
+    }
+    const uint32_t mask = (count >= 32u) ? 0xffffffffu : ((1u << count) - 1u);
+    wr32(rsc, sleepBase + layout.wait_for_cmpl, 0u);
+    wr32(rsc, sleepBase + layout.cmd_enable, mask);
+    wr32(rsc, wakeBase + layout.wait_for_cmpl, mask);
+    wr32(rsc, wakeBase + layout.cmd_enable, mask);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    __atomic_store_n(&gSleepTcsProgrammed, count, __ATOMIC_RELEASE);
+    return static_cast<int>(count);
+}
+
 extern "C" unsigned opd2404_rpmh_report(char *buf, size_t size) {
     if (!buf || size < 32u) return 0u;
     size_t len = 0;

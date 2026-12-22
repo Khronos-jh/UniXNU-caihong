@@ -702,6 +702,8 @@ extern "C" void opd2404_timesync_interface_probe(void) __attribute__((weak_impor
 extern "C" void opd2404_power_button_start(IOService *) __attribute__((weak_import));
 extern "C" void opd2404_charger_start() __attribute__((weak_import));
 extern "C" void opd2404_cpufreq_start(void) __attribute__((weak_import));
+extern "C" void opd2404_cpu_idle_start(void) __attribute__((weak_import));
+extern "C" void opd2404_sleep_start(void) __attribute__((weak_import));
 extern "C" void opd2404_thermal_start(void) __attribute__((weak_import));
 extern "C" void opd2404_audio_start(void) __attribute__((weak_import));
 extern "C" void opd2404_camera_start(void) __attribute__((weak_import));
@@ -771,6 +773,8 @@ void native_legacy_display_late_probe(void) {
     if (opd2404_publish_monotonic_clock) opd2404_publish_monotonic_clock();
     if (opd2404_charger_start) opd2404_charger_start();
     if (opd2404_cpufreq_start) opd2404_cpufreq_start();
+    if (opd2404_cpu_idle_start) opd2404_cpu_idle_start();
+    if (opd2404_sleep_start) opd2404_sleep_start();
     if (opd2404_thermal_start) opd2404_thermal_start();
     if (opd2404_audio_start) opd2404_audio_start();
     if (opd2404_camera_start) opd2404_camera_start();

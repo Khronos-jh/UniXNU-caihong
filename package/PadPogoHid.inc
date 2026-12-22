@@ -5,6 +5,7 @@
 extern "C" IOReturn opd2404_pogo_uart_write(void *, void *, const uint8_t *, unsigned);
 extern "C" void opd2404_pogo_wireless_pad_update(IOService *, const uint8_t *, size_t);
 extern "C" int opd2404_backlight_step(int) __attribute__((weak_import));
+extern "C" void opd2404_display_input_activity(uint32_t sourceMask) __attribute__((weak_import));
 // The Tinno MCU sends eight-byte boot-keyboard reports on command 1, consumer
 // media keys on command 2, 5-finger trackpad coordinates on command 3, and
 // cover battery telemetry on general-command 0x3b sub-commands 0x08/0x09/0x0e.
@@ -452,6 +453,8 @@ extern "C" void opd2404_pogo_sync_status(IOService *service, const uint8_t *data
 
 static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size)
 {
+    if (size && bytes[0] != 4u && opd2404_display_input_activity)
+        opd2404_display_input_activity(1u << 1);
     auto *report = IOBufferMemoryDescriptor::withBytes(bytes, size, kIODirectionNone);
     if (!report) return false;
     IOReturn status = static_cast<PadPogoKeyboard *>(service)->handleReport(report, kIOHIDReportTypeInput, 0);
@@ -462,6 +465,7 @@ static bool pogoSubmit(IOService *service, const uint8_t *bytes, size_t size)
 extern "C" bool opd2404_pogo_touch_report(IOService *service, const uint8_t *report, size_t size)
 {
     if (!service) return false;
+    if (opd2404_display_input_activity) opd2404_display_input_activity(1u << 1);
     auto *tp = static_cast<PadPogoKeyboard *>(service)->trackpadDevice();
     return tp ? tp->submitReport(report, size) : false;
 }
