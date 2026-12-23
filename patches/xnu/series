@@ -1,6 +1,5 @@
 # Board changes follow the complete architecture and macOS series.
 opd2404-secondary-ttbr-clean.patch
-opd2404-pmap-remove-batch.patch
 opd2404-scanout-memory.patch
 opd2404-prelinked-crypto-helpers.patch
 opd2404-stack-alignment-interface.patch
