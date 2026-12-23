@@ -16,11 +16,14 @@ When music-bridge=1 (default on macOS; music-bridge=0 disables):
     is exactly "com.apple.Music".
 
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index cdad90e..9ab74c6 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -7043,6 +7043,61 @@ exec_extract_strings(struct image_params *imgp)
- 		}
+@@ -7211,6 +7211,61 @@ exec_extract_strings(struct image_params *imgp)
  	}
+ #endif
  
 +#if XNU_TARGET_OS_OSX
 +	/*
@@ -81,6 +84,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
 diff --git a/security/mac_base.c b/security/mac_base.c
+index 14228d0..da9032c 100644
 --- a/security/mac_base.c
 +++ b/security/mac_base.c
 @@ -106,6 +106,10 @@
@@ -91,13 +95,13 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +#include <sys/codesign.h>
 +#include <pexpert/pexpert.h>
 +#endif
+ #include <sys/codesign.h>
+ #include <pexpert/pexpert.h>
  
- /*
-  * define MB_DEBUG to display run-time debugging information
 @@ -1614,6 +1618,38 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
+ 		}
+ 		mac_policy_list_unbusy();
  	}
- 
- done:
 +#if XNU_TARGET_OS_OSX
 +	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {
 +		static const char kMusicArg[] __attribute__((section("__DATA_CONST,__const"))) = "music-bridge";
@@ -130,6 +134,6 @@ diff --git a/security/mac_base.c b/security/mac_base.c
 +		}
 +	}
 +#endif
- 	return error;
- }
  
+ done:
+ 	if (error == 0 && uap->call == 90 && strcmp(target, "AMFI") == 0 && p != NULL) {
