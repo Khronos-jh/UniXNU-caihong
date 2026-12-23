@@ -21,7 +21,8 @@ def main():
         raise SystemExit("Regenerate the request from the board's native APFS profile")
     tree, out = Path(request["tree"]), Path(request["output"])
     seed = Path(request["data_ramdisk"]) if request.get("data_ramdisk") else None
-    if request.get("init_data") or (not request.get("direct_ufs") and (seed is None or not seed.is_file())):
+    # --init-data creates the seed before this builder runs; accept it when the prepared seed is present.
+    if not request.get("direct_ufs") and (seed is None or not seed.is_file()):
         raise SystemExit("Pass the preserved prepared Data seed; this recipe does not regenerate installation state")
     if request.get("direct_ufs") and seed is not None:
         raise SystemExit("The direct UFS runtime uses the separate APFS partition")
