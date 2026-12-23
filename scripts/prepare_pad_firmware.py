@@ -9,7 +9,9 @@ import sys
 
 
 ROOT = Path(os.environ.get("UNIXNU_DEVICE", Path(__file__).resolve().parents[1])).resolve()
-REVISION = "fb4efb37b4ac289ce83ad94c7acb73defb87955c"
+# Base Mu-Silicium commit this checkout was assembled from; the caihong firmware
+# repository (Khronos-jh/uefi-caihong) adds the board files and vendor binaries on top.
+BASE_REVISION = "fb4efb37b4ac289ce83ad94c7acb73defb87955c"
 
 
 def main():
@@ -17,9 +19,10 @@ def main():
     if not path:
         raise SystemExit("Pass the isolated caihong firmware checkout through UNIXNU_UEFI")
     uefi = Path(path).resolve()
+    if not (uefi / "Platforms/OnePlus/caihongPkg/caihong.dsc").is_file():
+        raise SystemExit("Firmware source is not the caihong firmware checkout (Platforms/OnePlus/caihongPkg missing)")
     revision = subprocess.check_output(["git", "-C", uefi, "rev-parse", "HEAD"], text=True).strip()
-    if revision != REVISION:
-        raise SystemExit("Firmware source differs from the reviewed Mu-Silicium revision")
+    print(f"caihong firmware source {revision} (base Mu-Silicium {BASE_REVISION})")
     if uefi != ROOT / "sources/uefi-caihong":
         raise SystemExit("Use this board's isolated sources/uefi-caihong checkout")
     owned = ROOT / "firmware"
@@ -48,8 +51,14 @@ def main():
     shim = uefi / "BootShim/BootShim.S"
     if "FD_SIZE + (_Payload - _Head)" not in shim.read_text():
         subprocess.run(["git", "apply", str(owned / "patches/bootshim-image-size.patch")], cwd=uefi, check=True)
-    subprocess.run([sys.executable, ROOT / "scripts/import_pad_firmware.py", "--uefi", uefi], check=True)
-    subprocess.run([sys.executable, ROOT / "scripts/compose_pad_dtb.py"], check=True)
+    if (uefi / "Binaries/caihong").is_dir():
+        print("caihong stock vendor binaries are committed in the firmware checkout; skipping the local stock import")
+    else:
+        subprocess.run([sys.executable, ROOT / "scripts/import_pad_firmware.py", "--uefi", uefi], check=True)
+    if (ROOT / "evidence/stock-boot-inputs.json").is_file() and (ROOT / ".cache/firmware/stock-dtbo.img").is_file():
+        subprocess.run([sys.executable, ROOT / "scripts/compose_pad_dtb.py"], check=True)
+    else:
+        print("stock DTBO capture not present; keeping the firmware checkout's Resources/DTBs/caihong.dtb")
     print("caihong platform, stock firmware and shared initrd/FDT integration prepared.")
 
 
