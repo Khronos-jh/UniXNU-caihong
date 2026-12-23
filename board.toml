@@ -98,6 +98,8 @@ title = "UniXNU macOS OPD2404 (16 KiB bring-up)"
 # kern.compressor_pool_multiplier=4 aligns uncompressed input-page capacity (~25.6 GiB)
 # with macOS desktop multitasking so swap activates instead of premature Jetsam kills.
 kernel_args = ["-v", "serial=3", "vc-text=1", "exec-log=1", "smp=1", "armcpu-edge=1", "armcpu-diagnostics=1", "opd2404-page-diag=1", "timebase-hz=24000000", "vm_compression_limit=524288", "kern.compressor_pool_multiplier=4", "vm-swapin-io=1", "vmm-hide=corebrightnessd,Weather"]
+# Verified root policy bundle (VROOTB01 header set) built by build-sheng-source-storage.py.
+root_policies = "{tree}/build/sheng-source-storage/root-policies.bin"
 
 [payload.adt]
 chip_id = "6050"
