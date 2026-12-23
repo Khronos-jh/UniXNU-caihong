@@ -1,5 +1,4 @@
 # Board changes follow the complete architecture and macOS series.
-opd2404-native-16k.patch
 opd2404-secondary-ttbr-clean.patch
 opd2404-pmap-remove-batch.patch
 opd2404-scanout-memory.patch
@@ -14,7 +13,6 @@ opd2404-ufs-panic-trace.patch
 opd2404-shutdown-phase.patch
 opd2404-kernel-text-policy.patch
 opd2404-init-fault-trace.patch
-opd2404-user-va.patch
 opd2404-lockdown-state-abi.patch
 opd2404-dockchannel-match.patch
 opd2404-display-wait-trace.patch
