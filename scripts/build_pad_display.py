@@ -16,6 +16,15 @@ def main():
     if os.environ.get("XNU_SOURCE_STORAGE") != "1":
         print("OPD2404 display archive is prepared only in the storage build")
         return
+    _build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+    # The display archive is linked only when a native display backend is selected.
+    # In CI the Apple IPSW kernelcache and the local display oracle are absent, so
+    # the archive is neither built nor linked in the 16 KiB bring-up kernel.
+    if not (DEVICE / f"out/build/ipsw/{_build}/kernelcache.decompressed").is_file() or not (DEVICE / "evidence/display-oracle-source.json").is_file():
+        if os.environ.get("XNU_NATIVE_MOBILE_DISPLAY") != "1" and os.environ.get("XNU_NATIVE_LEGACY_DISPLAY") != "1":
+            print("OPD2404 display archive inputs absent; skipping unused display archive")
+            return
+        raise SystemExit("Native display selected but the IPSW kernelcache/display oracle is missing")
     sys.path.insert(0, str(TREE / "scripts"))
     sys.path.insert(0, str(TREE / "kits/XnuPrelink"))
     from kc_image import Image
