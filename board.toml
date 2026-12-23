@@ -75,7 +75,9 @@ DEVICE_MODEL = "0"
 ENABLE_SECUREBOOT = "0"
 
 [bootimg]
-dtb = ".cache/firmware/caihong.dtb"
+# Compiled from the stock DTBO capture when present; the caihong firmware checkout
+# carries the same device tree in Resources/DTBs/caihong.dtb for CI builds.
+dtb = "sources/uefi-caihong/Resources/DTBs/caihong.dtb"
 
 [bootimg.image]
 base = 0xA7100000
