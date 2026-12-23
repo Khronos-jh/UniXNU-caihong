@@ -13,6 +13,8 @@ IOFilterInterruptEventSource and AppleUSBHostPortInterruptEventSource) and
 AppleUSBRequestCompleter so USB interrupt/request completion runs cleanly
 without altering early-boot IOPM queue scheduling on OPD2404.
 
+diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
+index a050a19..9fd0c26 100644
 --- a/iokit/Kernel/IOWorkLoop.cpp
 +++ b/iokit/Kernel/IOWorkLoop.cpp
 @@ -706,6 +706,26 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
@@ -39,6 +41,6 @@ without altering early-boot IOPM queue scheduling on OPD2404.
 +	    inEventSource->metaCast("IOUserNetworkTxCompletionQueueCompat") ||
 +	    inEventSource->metaCast("IOUserNetworkTxSubmissionQueueCompat")) {
 +		result = true;
- 	} else if (controlG) {
- 		void *  ptr1;
- 		void *  ptr2;
+ #if __has_feature(ptrauth_member_function_pointer_type_discrimination)
+ 	} else if (OSDynamicCast(IOInterruptEventSource, inEventSource) ||
+ 	    inEventSource->metaCast("AppleUSBRequestCompleter")) {
