@@ -2174,3 +2174,23 @@ opd2404_format_init_fault(const char *prefix, int signal, int sender,
         fault.esr, fault.far, fault.slide, fault.tcr, fault.x0, fault.x1, fault.x16, fault.x17);
 }
 #endif
+
+/*
+ * Optional CPU idle/platform sleep hooks and state variables referenced by the
+ * shared ArmCpu driver (drivers/ArmCpu). The device does not enable deep idle
+ * or platform sleep yet, so keep every hook NULL and the state flags clear:
+ * ArmCpu then keeps its existing WFI fallback and never powers a core down.
+ */
+void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
+boolean_t (*arm64_platform_idle_enter_hook)(unsigned int cpu_id, boolean_t no_local_timer,
+    boolean_t (*migrate_local_timers)(void)) = NULL;
+void (*arm64_platform_idle_resume_hook)(unsigned int cpu_id) = NULL;
+volatile uint32_t native_legacy_panel_off = 0;
+volatile uint32_t native_external_display_active = 0;
+volatile uint32_t sheng_system_sleeping = 0;
+
+_Bool
+sheng_sched_has_active_gpu_render(void)
+{
+    return 0;
+}
