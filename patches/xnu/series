@@ -4,7 +4,6 @@ opd2404-scanout-memory.patch
 opd2404-prelinked-crypto-helpers.patch
 opd2404-stack-alignment-interface.patch
 opd2404-source-storage-start.patch
-opd2404-outside-ram-virtual-range.patch
 opd2404-ufs-data-mount.patch
 opd2404-linux-iig-dependency.patch
 opd2404-rtc-readiness.patch
