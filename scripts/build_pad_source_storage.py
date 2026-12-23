@@ -556,6 +556,17 @@ module = types.ModuleType("pad_source_storage_builder")
 module.__file__ = str(path)
 exec(compile(source, str(path), "exec"), module.__dict__)
 policy_build = os.environ.get("UNIXNU_IPSW_BUILD", "26C5035r")
+policy_dir = tree / f"build/verified-root-{policy_build}"
+if not (policy_dir / "OS/trusted-key.bin").is_file():
+    profile = os.environ.get("UNIXNU_OS_PROFILE", "")
+    profile_name = Path(profile).parent.name if profile else f"macos-27.3-{policy_build}"
+    for base in (device, tree):
+        candidate = base / "scripts/policies" / profile_name
+        if (candidate / "OS/trusted-key.bin").is_file():
+            policy_dir = candidate
+            break
+    else:
+        raise SystemExit(f"No signed macOS policy headers for {policy_build}")
 sys.argv = [str(path), "--tree", str(tree), "--device", str(view),
-            "--policy-dir", str(tree / f"build/verified-root-{policy_build}")]
+            "--policy-dir", str(policy_dir)]
 module.main()
