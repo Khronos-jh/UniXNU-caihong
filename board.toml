@@ -137,8 +137,9 @@ build = "26C62"
 data_seed_tool = "scripts/make-macos-data-seed.py"
 data_gib = 32
 skip_setup = false
-boot_shims = true
-gpu_addon = true
+boot_shims = false
+# build_pad_boot_runtime.py prepares only the profile trust bundle; it rejects GPU addon builds.
+gpu_addon = false
 trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
 
 [package]
